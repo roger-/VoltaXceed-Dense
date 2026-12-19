@@ -34,6 +34,7 @@ struct EngineConfig {
   bool force_wmma_fp16 = false; // true = force Volta sm_70 FP16 WMMA Tensor Core path even on sm_80+ (for kcheck parity)
   int kv_int8_override = -1;    // -1 = follow SplitPlan.opts.kv_fp8_or_q8, 0 = force FP16 KV, 1 = force INT8 KV
   bool fast_bench_init = false; // true = skip transpose re-encoding when benchmarking synthetic full-31B footprint
+  uint64_t reserved_vram_after_engine = 0;  // Optional VRAM reserved for post-init modules (e.g. VisionEncoder mmproj) so prefill max_batch doesn't starve them
 };
 
 struct TreeWindow {
@@ -70,6 +71,12 @@ struct SharedHeadView {
   bool fitq_sp = false;
 };
 
+struct MultimodalEmbedSpan {
+  int token_offset = 0;             // Start index inside `prompt_tokens`
+  int num_tokens = 0;               // Number of consecutive placeholder tokens to overwrite
+  const float* embeds_f32 = nullptr; // Host [num_tokens, n_embd] FP32 embeddings (already perception-normed)
+};
+
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 
 class HybridDenseEngine {
@@ -92,7 +99,10 @@ class HybridDenseEngine {
 
   // Chunked prefill of `prompt_tokens[0 .. N-1]`. Leaves KV cache committed for all `N` tokens and returns
   // greedy next token (and optionally copies final token's `[n_vocab]` logits to `last_logits_out` if non-null).
-  int32_t prefill(std::span<const int32_t> prompt_tokens, float* last_logits_out = nullptr);
+  // Optional `mm_spans` inject pre-encoded multimodal embeddings directly into `inputs_embeds` after text embedding.
+  int32_t prefill(std::span<const int32_t> prompt_tokens,
+                  float* last_logits_out = nullptr,
+                  std::span<const MultimodalEmbedSpan> mm_spans = {});
 
   // Single-token decode step (`M = 1`): commits `token_id` at `seq_len()`, returns greedy argmax next token,
   // and optionally copies `[n_vocab]` logits to `logits_out`.

@@ -34,6 +34,7 @@ struct SpecConfig {
   const tok::Tokenizer* tokenizer = nullptr;   // Optional tokenizer enabling VoltaXceed `ProseState` & special-token guard
   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
+  std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
 };
 

@@ -15,6 +15,7 @@
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
 #include "tokenizer/tokenizer.h"
+#include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
 #include "server/openai_server.h"
 #include "spec/speculative.h"
@@ -363,14 +364,14 @@ void test_openai_server_protocol_and_chat() {
 
   // 2) Multi-turn Gemma 4 chat template prefix-exactness invariant (Turn 1 prompt + reply is prefix of Turn 2!)
   std::vector<axd::server::ChatMessage> turn1 = {
-      {"user", "Write binary_search", ""},
+      {"user", "Write binary_search", "", {}},
   };
   const std::string p1 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn1, false);
   const std::string assistant_reply = "def binary_search(a, x): return 0";
   std::vector<axd::server::ChatMessage> turn2 = {
-      {"user", "Write binary_search", ""},
-      {"assistant", assistant_reply, ""},
-      {"user", "Explain complexity", ""},
+      {"user", "Write binary_search", "", {}},
+      {"assistant", assistant_reply, "", {}},
+      {"user", "Explain complexity", "", {}},
   };
   const std::string p2 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn2, false);
   const std::string expected_prefix = p1 + assistant_reply + "<turn|>\n";
@@ -385,9 +386,9 @@ void test_openai_server_protocol_and_chat() {
 
   const std::string r_thought = "Need standard O(log n) binary search.";
   std::vector<axd::server::ChatMessage> muse_think_t2 = {
-      {"user", "Write binary_search", ""},
-      {"assistant", assistant_reply, r_thought},
-      {"user", "Explain complexity", ""},
+      {"user", "Write binary_search", "", {}},
+      {"assistant", assistant_reply, r_thought, {}},
+      {"user", "Explain complexity", "", {}},
   };
   const std::string mt1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "low");
   const std::string mt2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, muse_think_t2, true, "low");
@@ -399,6 +400,22 @@ void test_openai_server_protocol_and_chat() {
   const std::string mt_xh = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "xhigh");
   AXD_EXPECT(mt_xh.find("Reasoning strength: 512.") != std::string::npos,
              "Muse Glimmer 1.5 xhigh reasoning maps to strength 512");
+
+  // 2c) Automatic domain router (`should_use_muse_thinking_auto`): prose/Q&A -> to=self, structured/code/JSON -> to=user
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({{"user", "Write a detailed step-by-step explanation of how a hash map works.", "", {}}}, false),
+             "EN prose explanation routes to to=self reasoning");
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({{"user", "\xed\x95\xb4\xec\x8b\x9c \xeb\xa7\xb5\xec\x9d\xb4 \xec\x96\xb4\xeb\x96\xbb\xea\xb2\x8c \xeb\x8f\x99\xec\x9e\x91\xed\x95\x98\xeb\x8a\x94\xec\xa7\x80 \xec\x84\xa4\xeb\xaa\x85\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.", "", {}}}, false),
+             "KO prose explanation routes to to=self reasoning");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Count from 1 to 200. Output only the numbers.", "", {}}}, false),
+             "EN structured enumeration routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "def binary_search(nums, target): Output only Python source.", "", {}}}, false),
+             "EN code-only request routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "1\xeb\xb6\x80\xed\x84\xb0 200\xea\xb9\x8c\xec\xa7\x80 \xec\x88\xab\xec\x9e\x90\xeb\xa7\x8c \xec\xb6\x9c\xeb\xa0\xa5\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.", "", {}}}, false),
+             "KO structured enumeration routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Emit only a JSON array of GPU metrics.", "", {}}}, false),
+             "Free JSON-only request routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Explain hash maps.", "", {}}}, true),
+             "Active JSON Schema grammar always forces direct to=user");
 
   // 3) Streaming StopSequenceFilter holdback across partial multi-chunk stop prefixes
   axd::server::StopSequenceFilter sf({"END_TURN", "\n---\n"});
@@ -597,6 +614,79 @@ void test_adaptive_relax_recycling_and_grammar_jump() {
 }
 #endif
 
+void test_vision_preprocessing_and_geometry() {
+  // 1) smart_resize_muse aspect-preserving grid under token cap
+  const auto [rh1, rw1] = axd::vision::smart_resize_muse(480, 640, 28, 4096);
+  AXD_EXPECT((rh1 % 28) == 0 && (rw1 % 28) == 0, "smart_resize outputs multiples of patch*merge (28)");
+  AXD_EXPECT((rh1 / 28) * (rw1 / 28) <= 4096, "smart_resize respects max_image_tokens");
+  AXD_EXPECT(std::abs(static_cast<double>(rh1) / rw1 - 480.0 / 640.0) < 0.06, "smart_resize preserves 4:3 aspect ratio");
+
+  const auto [rh2, rw2] = axd::vision::smart_resize_muse(4000, 4000, 28, 4096);
+  AXD_EXPECT(rh2 == 1792 && rw2 == 1792, "smart_resize caps 4000x4000 to 64x64 merged tokens (1792x1792)");
+
+  // 2) base64 decode
+  const auto dec = axd::vision::base64_decode("SGVsbG8h");
+  AXD_EXPECT(dec.size() == 6 && std::memcmp(dec.data(), "Hello!", 6) == 0, "base64_decode decodes ASCII cleanly");
+
+  // 3) preprocess_muse_image (T, C, P, P) temporal duplication & [-1, 1] normalization
+  axd::vision::RgbImage img;
+  img.width = 56;
+  img.height = 28;
+  img.rgb.resize(static_cast<size_t>(img.width * img.height * 3));
+  for (int y = 0; y < img.height; ++y) {
+    for (int x = 0; x < img.width; ++x) {
+      const size_t i = static_cast<size_t>(y * img.width + x) * 3u;
+      img.rgb[i + 0] = 255;  // R -> +1.0
+      img.rgb[i + 1] = 0;    // G -> -1.0
+      img.rgb[i + 2] = 128;  // B -> ~0.00392
+    }
+  }
+  const auto prep = axd::vision::preprocess_muse_image(img, 14, 2, 2, 4096);
+  AXD_EXPECT(prep.grid_h == 2 && prep.grid_w == 4 && prep.num_patches == 8 && prep.num_merged_tokens == 2,
+             "preprocess_muse_image computes exact non-square patch/merged grid");
+  AXD_EXPECT(prep.patch_dim == 1176 && prep.pixel_values.size() == 8u * 1176u, "patch_dim == 1176");
+  // Verify (t=0, c=0) == +1.0, (t=0, c=1) == -1.0, and t=1 duplicates t=0 identically:
+  AXD_EXPECT(std::abs(prep.pixel_values[0] - 1.0f) < 1e-4f, "patch (t=0, c=0) R=+1.0");
+  AXD_EXPECT(std::abs(prep.pixel_values[196] - (-1.0f)) < 1e-4f, "patch (t=0, c=1) G=-1.0");
+  AXD_EXPECT(std::abs(prep.pixel_values[588 + 0] - 1.0f) < 1e-4f && std::abs(prep.pixel_values[588 + 196] - (-1.0f)) < 1e-4f,
+             "patch layout is (T, C, P, P) with temporal duplication");
+
+  // 4) Non-square multi-window geometry (grid_h=34, grid_w=66 -> 2x3 = 6 windows)
+  const auto geo = axd::vision::build_muse_vision_geometry(34, 66, 32, 14, 2, 96, 10000.0f);
+  const int N = 34 * 66;
+  AXD_EXPECT(geo.num_patches == N && geo.num_merged_tokens == N / 4, "geometry counts match");
+  AXD_EXPECT(geo.cu_window_seqlens.size() == 7 && geo.cu_window_seqlens.back() == N,
+             "34x66 grid splits into 2x3=6 windows covering all N patches");
+  bool inv_ok = true;
+  for (int i = 0; i < N; ++i) {
+    if (geo.reverse_window_index[static_cast<size_t>(geo.window_index[static_cast<size_t>(i)])] != i) {
+      inv_ok = false;
+      break;
+    }
+  }
+  AXD_EXPECT(inv_ok, "reverse_window_index is exact inverse of window_index");
+  // Verify 2D Axial RoPE recomposition symmetry: cos[0..47] == cos[48..95] and sin[0..47] == sin[48..95]
+  bool rope_ok = true;
+  for (int d = 0; d < 48; ++d) {
+    if (std::abs(geo.rope_cos[static_cast<size_t>(d)] - geo.rope_cos[static_cast<size_t>(48 + d)]) > 1e-6f ||
+        std::abs(geo.rope_sin[static_cast<size_t>(d)] - geo.rope_sin[static_cast<size_t>(48 + d)]) > 1e-6f) {
+      rope_ok = false;
+      break;
+    }
+  }
+  AXD_EXPECT(rope_ok, "2D axial RoPE halves are identical for rotate_half");
+
+#if defined(AXD_HAVE_CUDA)
+  // 5) Sentinel-safe Muse chat template preserves real image placeholder while escaping user '<|'
+  std::vector<axd::server::ChatMessage> vm = {
+      {"user", std::string(axd::server::kImagePlaceholderSentinel) + "What is <|patch|> in this photo?", "", {"a.png"}}};
+  const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
+  AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
+             "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
+#endif
+  std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
+}
+
 }  // namespace
 
 int main() {
@@ -608,6 +698,7 @@ int main() {
     test_avx2_fitq_pool_invariance();
     test_json_schema_grammar();
     test_fitq_sp_roundtrip_and_prose_detector();
+    test_vision_preprocessing_and_geometry();
 #if defined(AXD_HAVE_CUDA)
     test_openai_server_protocol_and_chat();
     test_specinfer_multibranch_unbiasedness();

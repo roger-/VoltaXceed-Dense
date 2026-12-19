@@ -32,6 +32,7 @@
 #include "engine/hybrid_engine.h"
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
+#include "vision/vision_encoder.h"
 #endif
 
 namespace axd::server {
@@ -73,14 +74,23 @@ struct JsonValue {
   static JsonValue parse(std::string_view src);
 };
 
+inline constexpr std::string_view kImagePlaceholderSentinel = "\x1F<VXD_IMG>\x1F";
+
 struct ChatMessage {
   std::string role;
   std::string content;
   std::string reasoning_content;
+  std::vector<std::string> images;
 };
 
+// Automatic domain router for `MuseGlimmer` (`--reasoning-effort auto`):
+// Returns `false` (`to=user` direct output) for strict JSON Schema, raw/code-only/no-preamble format requests,
+// and structured enumerations; returns `true` (`to=self` official reasoning) for prose, explanations, and Q&A.
+bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
+                                   bool has_json_schema = false);
+
 // Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
-// For `MuseGlimmer`, `reasoning_effort` accepts `"low"` (8), `"medium"` (32), `"high"` (256), `"xhigh"` (512), or `"none"` (direct `to=user`).
+// For `MuseGlimmer`, `reasoning_effort` accepts `"auto"`, `"low"` (8), `"medium"` (32), `"high"` (256), `"xhigh"` (512), or `"none"` (direct `to=user`).
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  bool enable_thinking = false,
@@ -109,6 +119,14 @@ class StopSequenceFilter {
 
 #if defined(AXD_HAVE_CUDA)
 
+// Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into
+// `[image_start_token_id, N_merged x image_token_id, image_end_token_id]` and emits matching `MultimodalEmbedSpan`s.
+void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
+                                const std::vector<vision::VisionEncodeResult>& encoded_images,
+                                const vision::VisionSpec& vspec,
+                                std::vector<int32_t>& expanded_ids_out,
+                                std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
+
 struct ServerConfig {
   std::string host = "127.0.0.1";
   uint16_t port = 8080;
@@ -126,7 +144,8 @@ class OpenAIServer {
                engine::HybridDenseEngine* companion_drafter,
                spec::DFlashDrafter* dflash_drafter,
                const tok::Tokenizer& tokenizer,
-               ServerConfig cfg);
+               ServerConfig cfg,
+               vision::VisionEncoder* vision_encoder = nullptr);
   ~OpenAIServer();
 
   OpenAIServer(const OpenAIServer&) = delete;
@@ -142,6 +161,7 @@ class OpenAIServer {
   engine::HybridDenseEngine& target_;
   engine::HybridDenseEngine* companion_drafter_ = nullptr;
   spec::DFlashDrafter* dflash_drafter_ = nullptr;
+  vision::VisionEncoder* vision_encoder_ = nullptr;
   const tok::Tokenizer& tok_;
   ServerConfig cfg_;
 
@@ -153,6 +173,8 @@ class OpenAIServer {
 
   std::mutex engine_mu_;
   std::vector<int32_t> cached_kv_tokens_;
+  std::vector<uint64_t> cached_img_hashes_;
+  std::vector<vision::VisionEncodeResult> cached_img_results_;
   uint64_t req_seq_ = 0;
 
   std::atomic<bool> stop_requested_{false};

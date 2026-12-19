@@ -272,9 +272,12 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
 }
 
 // Fast Zero-SMEM Register-Only `head_dim == 128` QK-Norm + NeoX RoPE + KV Cache Write (`30` regs, `1.7x` faster!)
+// Optional `q_in != q_out` + `ld_q_in`/`ld_kv_in` supports reading directly from a single contiguous `[M, Q+K+V+Gate]`
+// prefill GEMM output buffer while writing compact `[M, n_head*128]` prepped Q for FlashPrefill.
 template <bool KV_INT8 = false>
 static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
-    float* __restrict__ q,
+    const float* __restrict__ q_in,
+    float* __restrict__ q_out,
     const float* __restrict__ k_raw,
     const float* __restrict__ v_raw,
     const float* __restrict__ q_norm_w,
@@ -287,12 +290,16 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
     void* __restrict__ k_cache_raw,
     void* __restrict__ v_cache_raw,
     __half* __restrict__ k_scale_cache = nullptr,
-    __half* __restrict__ v_scale_cache = nullptr) {
+    __half* __restrict__ v_scale_cache = nullptr,
+    int ld_q_in = 0,
+    int ld_kv_in = 0) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int total_heads = n_head + n_head_kv;
   const int work_items = M * total_heads;
+  const size_t q_stride_in = (ld_q_in > 0) ? static_cast<size_t>(ld_q_in) : static_cast<size_t>(n_head) * 128;
+  const size_t kv_stride_in = (ld_kv_in > 0) ? static_cast<size_t>(ld_kv_in) : static_cast<size_t>(n_head_kv) * 128;
 
   const float f0 = (rope_dim > 0) ? exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom) : 0.0f;
   const float f1 = (rope_dim > 0) ? exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom) : 0.0f;
@@ -304,8 +311,9 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
     const int slot = kv_slots ? kv_slots[m] : (is_sliding ? (pos % kv_cap_tokens) : pos);
 
     if (h_all < n_head) {
-      float* qh = q + (static_cast<size_t>(m) * n_head + h_all) * 128;
-      float v0 = qh[lane], v1 = qh[lane + 32], v2 = qh[lane + 64], v3 = qh[lane + 96];
+      const float* qh_in = q_in + static_cast<size_t>(m) * q_stride_in + static_cast<size_t>(h_all) * 128;
+      float* qh_out = q_out + (static_cast<size_t>(m) * n_head + h_all) * 128;
+      float v0 = qh_in[lane], v1 = qh_in[lane + 32], v2 = qh_in[lane + 64], v3 = qh_in[lane + 96];
       if (q_norm_w) {
         float sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
         sq = warp_reduce_sum(sq);
@@ -320,17 +328,17 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
         float s0, c0, s1, c1;
         __sincosf(static_cast<float>(pos) * f0, &s0, &c0);
         __sincosf(static_cast<float>(pos) * f1, &s1, &c1);
-        qh[lane]      = v0 * c0 - v2 * s0;
-        qh[lane + 64] = v2 * c0 + v0 * s0;
-        qh[lane + 32] = v1 * c1 - v3 * s1;
-        qh[lane + 96] = v3 * c1 + v1 * s1;
+        qh_out[lane]      = v0 * c0 - v2 * s0;
+        qh_out[lane + 64] = v2 * c0 + v0 * s0;
+        qh_out[lane + 32] = v1 * c1 - v3 * s1;
+        qh_out[lane + 96] = v3 * c1 + v1 * s1;
       } else {
-        qh[lane] = v0; qh[lane + 32] = v1; qh[lane + 64] = v2; qh[lane + 96] = v3;
+        qh_out[lane] = v0; qh_out[lane + 32] = v1; qh_out[lane + 64] = v2; qh_out[lane + 96] = v3;
       }
     } else {
       const int hkv = h_all - n_head;
-      const float* kh_in = k_raw + (static_cast<size_t>(m) * n_head_kv + hkv) * 128;
-      const float* vh_in = v_raw + (static_cast<size_t>(m) * n_head_kv + hkv) * 128;
+      const float* kh_in = k_raw + static_cast<size_t>(m) * kv_stride_in + static_cast<size_t>(hkv) * 128;
+      const float* vh_in = v_raw + static_cast<size_t>(m) * kv_stride_in + static_cast<size_t>(hkv) * 128;
       const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
       const size_t elem_off = head_idx * 128;
 
@@ -405,14 +413,16 @@ inline void launch_qkv_prep_and_cache_write(
     bool k_eq_v, bool has_v_norm, bool is_sliding, int kv_cap_tokens,
     const int32_t* positions, const int32_t* kv_slots,
     void* k_cache_raw, void* v_cache_raw,
-    __half* k_scale_cache = nullptr, __half* v_scale_cache = nullptr) {
+    __half* k_scale_cache = nullptr, __half* v_scale_cache = nullptr,
+    const float* q_in_override = nullptr, int ld_q_in = 0, int ld_kv_in = 0) {
   if (head_dim == 128 && (rope_dim == 0 || rope_dim == 128) && rope_neox && !rope_proportional &&
       !bq && !bk && !bv && !k_eq_v && !has_v_norm && v_raw != nullptr) {
     const float neg_log2 = (rope_dim > 0 && rope_base > 0.0f) ? (-std::log2(rope_base) / 128.0f) : 0.0f;
     k_qkv_prep_d128_fast<KV_INT8><<<prep_grid, 256, 0, stream>>>(
-        q, k_raw, v_raw, q_norm_w, k_norm_w, M, n_head, n_head_kv, rope_dim,
+        q_in_override ? q_in_override : q, q, k_raw, v_raw, q_norm_w, k_norm_w, M, n_head, n_head_kv, rope_dim,
         neg_log2, rms_eps, norm_add_unit, is_sliding, kv_cap_tokens,
-        positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache);
+        positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
+        ld_q_in, ld_kv_in);
     return;
   }
   k_qkv_prep_and_cache_write<KV_INT8><<<prep_grid, 256, 0, stream>>>(
@@ -658,22 +668,22 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
   }
 }
 
-// Fast 0x6400 PRMT vector INT8 -> scaled FP16x8 conversion (exact bit-for-bit, 4x fewer instructions than scalar I2F/F2H!)
+// Fast 0x6400 PRMT + Fused HFMA2 vector INT8 -> scaled FP16x8 conversion (5 FP16x2 ops instead of 8!).
 __device__ __forceinline__ uint4 int8x8_to_half8_scaled(uint2 raw8, __half2 sc_h2) {
   const uint32_t u0 = raw8.x ^ 0x80808080u;
   const uint32_t u1 = raw8.y ^ 0x80808080u;
   const uint32_t exp64 = 0x64006400u;
-  const uint32_t b_u = 0x64806480u;  // FP16(1024 + 128) = 1152.0
-  const __half2 bias = *reinterpret_cast<const __half2*>(&b_u);
+  const uint32_t nb_u = 0xE480E480u;  // FP16(-1152.0 = -(1024 + 128))
+  const __half2 neg_bias_sc = __hmul2(*reinterpret_cast<const __half2*>(&nb_u), sc_h2);
   const uint32_t p0 = __byte_perm(u0, exp64, 0x5150u);
   const uint32_t p1 = __byte_perm(u0, exp64, 0x5352u);
   const uint32_t p2 = __byte_perm(u1, exp64, 0x5150u);
   const uint32_t p3 = __byte_perm(u1, exp64, 0x5352u);
   union { uint4 u4; __half2 h2[4]; } out;
-  out.h2[0] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p0), bias), sc_h2);
-  out.h2[1] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p1), bias), sc_h2);
-  out.h2[2] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p2), bias), sc_h2);
-  out.h2[3] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p3), bias), sc_h2);
+  out.h2[0] = __hfma2(*reinterpret_cast<const __half2*>(&p0), sc_h2, neg_bias_sc);
+  out.h2[1] = __hfma2(*reinterpret_cast<const __half2*>(&p1), sc_h2, neg_bias_sc);
+  out.h2[2] = __hfma2(*reinterpret_cast<const __half2*>(&p2), sc_h2, neg_bias_sc);
+  out.h2[3] = __hfma2(*reinterpret_cast<const __half2*>(&p3), sc_h2, neg_bias_sc);
   return out.u4;
 }
 
@@ -696,9 +706,33 @@ __device__ __forceinline__ void fa_mma_m8n8k4_rr(
 }
 #endif
 
-// ---- 3a. Volta sm_70 Native `mma.sync.aligned.m8n8k4` FlashPrefill GQA (`head_dim == 128`, `kBQ=64, kBK=64`) ----
-// Zero-SMEM register O rescale, 100% in-register softmax, 1x2 Q-reuse with LDS.128, fast 0x6400 INT8 KV dequant,
-// and unmasked full-window fast path (`2.0x` faster than WMMA on V100 4K/16K/32K prefill!).
+// ---- 3a. Volta sm_70 Zero-Spill (`STACK:0`) XOR-Swizzled `m8n8k4` FlashPrefill GQA (`head_dim == 128`, `kBQ=128, kBK=32`, 8 warps) ----
+// 8 warps x 16 Q rows/warp = 128 Q rows/CTA (2x less HBM2 KV traffic, 16 warps/SM occupancy!),
+// Reverse causal tile scheduling (longest tiles launch first -> zero tail-wave idling),
+// XOR-swizzled exact 48.0 KiB SMEM (0-way bank conflicts on Q, K, V, and P -> 2 CTAs/SM on Volta 96 KiB SMEM).
+__device__ __forceinline__ int fa_sw128(int r) {
+  return (r & 1) | (((r >> 3) & 3) << 1) | (((r >> 1) & 1) << 3);
+}
+__device__ __forceinline__ int fa_a128(int r, int k) {
+  return r * 128 + ((((k >> 2) ^ fa_sw128(r)) << 2) | (k & 3));
+}
+__device__ __forceinline__ int fa_a32(int r, int k) {
+  return r * 32 + ((((k >> 2) ^ ((r >> 1) & 1)) << 2) | (k & 3));
+}
+__device__ __forceinline__ uint2 fa_l128(const __half* base, int r, int k) {
+  return *reinterpret_cast<const uint2*>(base + fa_a128(r, k));
+}
+__device__ __forceinline__ uint2 fa_l32(const __half* base, int r, int k) {
+  return *reinterpret_cast<const uint2*>(base + fa_a32(r, k));
+}
+
+struct alignas(16) FlashPrefillSm70D128Smem {
+  __half q[128 * 128];   // 32,768 B (fa_a128)
+  __half kv[32 * 128];   //  8,192 B (fa_a128)
+  __half p[128 * 32];    //  8,192 B (fa_a32)
+};
+static_assert(sizeof(FlashPrefillSm70D128Smem) == 49152, "FlashPrefillSm70D128Smem must be exact 48 KiB for 2 CTAs/SM");
+
 template <bool KV_INT8 = false>
 static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm70(
     const float* __restrict__ q,
@@ -712,30 +746,25 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
     const __half* __restrict__ k_scale_cache = nullptr,
     const __half* __restrict__ v_scale_cache = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
-  static constexpr int kBQ = 64;
-  static constexpr int kBK = 64;
+  static constexpr int kBQ = 128;
+  static constexpr int kBK = 32;
   static constexpr int kD = 128;
-  static constexpr int kPadD = 136;
-  static constexpr int kPadK = 72;
 
-  __shared__ alignas(16) __half s_q[kBQ][kPadD];
-  __shared__ alignas(16) __half s_kv[kBK][kPadD];
-  __shared__ alignas(16) __half s_p[8][8][kPadK];
+  __shared__ FlashPrefillSm70D128Smem sm;
 
   const int hkv = static_cast<int>(blockIdx.x);
   const int gqa = n_head / n_head_kv;
   const int total_q = M * gqa;
-  const int base_flat_q = static_cast<int>(blockIdx.y) * kBQ;
+  // Reverse Y-block schedule: launch longest causal Q tiles first so short tiles fill the tail wave!
+  const int rev_by = static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y);
+  const int base_flat_q = rev_by * kBQ;
   if (base_flat_q >= total_q) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int qp = (lane >> 2) & 3;
-  const int j_row = (lane & 3) + 4 * (lane >> 4);
-  const int ra = (lane & 1) + 4 * (lane >> 4);
-  const int rb = ra + 2;
 
+  // Stage Q[128][128] into XOR-swizzled sm.q (16 iterations/thread, 0 bank conflicts).
   for (int idx = tid; idx < kBQ * (kD / 4); idx += 256) {
     const int rq = idx >> 5;
     const int d4 = (idx & 31) << 2;
@@ -751,7 +780,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
       dst_u2.x = *reinterpret_cast<const uint32_t*>(&h0);
       dst_u2.y = *reinterpret_cast<const uint32_t*>(&h1);
     }
-    *reinterpret_cast<uint2*>(&s_q[rq][d4]) = dst_u2;
+    *reinterpret_cast<uint2*>(sm.q + fa_a128(rq, d4)) = dst_u2;
   }
 
   const int first_pos = prefix_len + (base_flat_q / gqa);
@@ -760,219 +789,239 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
   const int cta_t_start = is_sliding ? max(0, first_pos - sliding_window + 1) : 0;
   const int cta_t_end = min(prefix_len + M, last_pos + 1);
   const int cta_full_min_t = is_sliding ? max(0, last_pos - sliding_window + 1) : 0;
+  const int warp_flat_base = base_flat_q + warp * 16;
+  const bool all_valid_warp = (warp_flat_base + 15 < total_q);
 
-  const int flat_qa = base_flat_q + warp * 8 + ra;
-  const int flat_qb = base_flat_q + warp * 8 + rb;
-  const bool valid_qa = (flat_qa < total_q);
-  const bool valid_qb = (flat_qb < total_q);
-  const int pos_qa = valid_qa ? (prefix_len + (flat_qa / gqa)) : -1;
-  const int pos_qb = valid_qb ? (prefix_len + (flat_qb / gqa)) : -1;
-  const int min_pa = is_sliding ? max(0, pos_qa - sliding_window + 1) : 0;
-  const int min_pb = is_sliding ? max(0, pos_qb - sliding_window + 1) : 0;
-
-  float o_acc[4][8];
+  float o_acc[2][4][8];
 #pragma unroll
-  for (int g = 0; g < 4; ++g)
+  for (int qh = 0; qh < 2; ++qh)
 #pragma unroll
-    for (int i = 0; i < 8; ++i) o_acc[g][i] = 0.0f;
+    for (int g = 0; g < 4; ++g)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) o_acc[qh][g][i] = 0.0f;
 
-  float row_ma = -1e30f, row_la = 0.0f;
-  float row_mb = -1e30f, row_lb = 0.0f;
+  float row_ma[2] = {-1e30f, -1e30f};
+  float row_la[2] = {0.0f, 0.0f};
+  float row_mb[2] = {-1e30f, -1e30f};
+  float row_lb[2] = {0.0f, 0.0f};
 
   const int t_begin = (cta_t_start / kBK) * kBK;
-  const int total_kv_vecs8 = kBK * (kD / 8);
   const bool no_softcap = (softcap <= 0.0f);
 
   for (int t0 = t_begin; t0 < cta_t_end; t0 += kBK) {
-    for (int v_idx = tid; v_idx < total_kv_vecs8; v_idx += 256) {
-      const int k = v_idx >> 4;
-      const int d8 = (v_idx & 15) << 3;
+    const int v_d8 = (tid & 15) << 3;
+    // 1. Load K[32][128] into XOR-swizzled sm.kv (2 vectors/thread, 0 bank conflicts).
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int k = (tid >> 4) + u * 16;
       const int t = t0 + k;
-      uint4* kd = reinterpret_cast<uint4*>(&s_kv[k][d8]);
+      uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (t < cta_t_end) {
         const int slot = is_sliding ? (t % kv_ring_cap) : t;
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + d8;
+        const size_t elem_off = head_idx * kD + v_d8;
         if constexpr (KV_INT8) {
           const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[head_idx]));
           const uint2 rk = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(k_cache_raw) + elem_off));
-          *kd = int8x8_to_half8_scaled(rk, ks2);
+          kv4 = int8x8_to_half8_scaled(rk, ks2);
         } else {
-          *kd = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
+          kv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
         }
-      } else {
-        *kd = make_uint4(0u, 0u, 0u, 0u);
       }
+      *reinterpret_cast<uint2*>(sm.kv + fa_a128(k, v_d8))     = make_uint2(kv4.x, kv4.y);
+      *reinterpret_cast<uint2*>(sm.kv + fa_a128(k, v_d8 + 4)) = make_uint2(kv4.z, kv4.w);
     }
     __syncthreads();
 
-    float s0[8] = {}, s1[8] = {};
-    const __half* qp_row = &s_q[warp * 8 + j_row][0];
-    const __half* kp0_row = &s_kv[qp * 8 + j_row][0];
-    const __half* kp1_row = &s_kv[32 + qp * 8 + j_row][0];
+    // 2. Q * K^T (2x1 K-reuse across qh=0,1; 0 bank conflicts).
+    const int qp = (lane >> 2) & 3;
+    const int j_row = (lane & 3) + 4 * (lane >> 4);
+    float s_acc[2][8] = {};
+#pragma unroll 8
+    for (int ks = 0; ks < kD / 4; ++ks) {
+      const int kk = ks * 4;
+      const uint2 kb  = fa_l128(sm.kv, qp * 8 + j_row, kk);
+      const uint2 qa0 = fa_l128(sm.q, warp * 16 + j_row, kk);
+      const uint2 qa1 = fa_l128(sm.q, warp * 16 + 8 + j_row, kk);
+      fa_mma_m8n8k4_rc(s_acc[0], qa0.x, qa0.y, kb.x, kb.y);
+      fa_mma_m8n8k4_rc(s_acc[1], qa1.x, qa1.y, kb.x, kb.y);
+    }
+    __syncthreads();
+
+    // 3. Load V[32][128] into sm.kv right before softmax.
 #pragma unroll
-    for (int kk = 0; kk < kD; kk += 8) {
-      const uint4 qa = *reinterpret_cast<const uint4*>(qp_row + kk);
-      const uint4 kb0 = *reinterpret_cast<const uint4*>(kp0_row + kk);
-      const uint4 kb1 = *reinterpret_cast<const uint4*>(kp1_row + kk);
-      fa_mma_m8n8k4_rc(s0, qa.x, qa.y, kb0.x, kb0.y);
-      fa_mma_m8n8k4_rc(s1, qa.x, qa.y, kb1.x, kb1.y);
-      fa_mma_m8n8k4_rc(s0, qa.z, qa.w, kb0.z, kb0.w);
-      fa_mma_m8n8k4_rc(s1, qa.z, qa.w, kb1.z, kb1.w);
-    }
-
-    __syncthreads();
-    for (int v_idx = tid; v_idx < total_kv_vecs8; v_idx += 256) {
-      const int k = v_idx >> 4;
-      const int d8 = (v_idx & 15) << 3;
+    for (int u = 0; u < 2; ++u) {
+      const int k = (tid >> 4) + u * 16;
       const int t = t0 + k;
-      uint4* vd = reinterpret_cast<uint4*>(&s_kv[k][d8]);
+      uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (t < cta_t_end) {
         const int slot = is_sliding ? (t % kv_ring_cap) : t;
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + d8;
+        const size_t elem_off = head_idx * kD + v_d8;
         if constexpr (KV_INT8) {
           const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[head_idx]));
           const uint2 rv = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(v_cache_raw) + elem_off));
-          *vd = int8x8_to_half8_scaled(rv, vs2);
+          vv4 = int8x8_to_half8_scaled(rv, vs2);
         } else {
-          *vd = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
+          vv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
         }
-      } else {
-        *vd = make_uint4(0u, 0u, 0u, 0u);
       }
+      *reinterpret_cast<uint2*>(sm.kv + fa_a128(k, v_d8))     = make_uint2(vv4.x, vv4.y);
+      *reinterpret_cast<uint2*>(sm.kv + fa_a128(k, v_d8 + 4)) = make_uint2(vv4.z, vv4.w);
     }
 
-    const bool all_in_win = no_softcap && (t0 >= cta_full_min_t) && (t0 + kBK <= first_pos) && valid_qa && valid_qb;
-    float sa_v[8], sb_v[8];
-    float local_ma = -1e30f, local_mb = -1e30f;
-    if (all_in_win) {
-      sa_v[0] = s0[0] * attn_scale; sa_v[1] = s0[1] * attn_scale; sa_v[2] = s0[4] * attn_scale; sa_v[3] = s0[5] * attn_scale;
-      sa_v[4] = s1[0] * attn_scale; sa_v[5] = s1[1] * attn_scale; sa_v[6] = s1[4] * attn_scale; sa_v[7] = s1[5] * attn_scale;
-      sb_v[0] = s0[2] * attn_scale; sb_v[1] = s0[3] * attn_scale; sb_v[2] = s0[6] * attn_scale; sb_v[3] = s0[7] * attn_scale;
-      sb_v[4] = s1[2] * attn_scale; sb_v[5] = s1[3] * attn_scale; sb_v[6] = s1[6] * attn_scale; sb_v[7] = s1[7] * attn_scale;
+    // 4. Online Softmax + write XOR-swizzled sm.p[128][32].
+    const bool all_in_win = no_softcap && (t0 >= cta_full_min_t) && (t0 + kBK <= first_pos) && all_valid_warp;
+    const int ra = (lane & 1) + 4 * (lane >> 4);
+    const int p_c0 = qp * 8 + (lane & 2);
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        local_ma = fmaxf(local_ma, sa_v[k]);
-        local_mb = fmaxf(local_mb, sb_v[k]);
-      }
-    } else {
-      const int c_base = t0 + qp * 8 + (lane & 2);
-      const int c_off[4] = {0, 1, 4, 5};
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const float* sf = (h == 0) ? s0 : s1;
+    for (int qh = 0; qh < 2; ++qh) {
+      float sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3;
+      float lma, lmb;
+      if (all_in_win) {
+        sa0 = s_acc[qh][0] * attn_scale; sa1 = s_acc[qh][1] * attn_scale;
+        sa2 = s_acc[qh][4] * attn_scale; sa3 = s_acc[qh][5] * attn_scale;
+        sb0 = s_acc[qh][2] * attn_scale; sb1 = s_acc[qh][3] * attn_scale;
+        sb2 = s_acc[qh][6] * attn_scale; sb3 = s_acc[qh][7] * attn_scale;
+        lma = fmaxf(fmaxf(sa0, sa1), fmaxf(sa2, sa3));
+        lmb = fmaxf(fmaxf(sb0, sb1), fmaxf(sb2, sb3));
+      } else {
+        const int fqa = warp_flat_base + qh * 8 + ra;
+        const int fqb = fqa + 2;
+        const bool vqa = (fqa < total_q);
+        const bool vqb = (fqb < total_q);
+        const int pqa = vqa ? (prefix_len + (fqa / gqa)) : -1;
+        const int pqb = vqb ? (prefix_len + (fqb / gqa)) : -1;
+        const int mpa = is_sliding ? max(0, pqa - sliding_window + 1) : 0;
+        const int mpb = is_sliding ? max(0, pqb - sliding_window + 1) : 0;
+        const int c_base = t0 + p_c0;
+        const int c_off[4] = {0, 1, 4, 5};
+        float sa_t[4], sb_t[4];
+        lma = -1e30f; lmb = -1e30f;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
           const int idx_a = (k < 2) ? k : (k + 2);
-          const int t = c_base + h * 32 + c_off[k];
-          if (valid_qa && t < cta_t_end && t >= min_pa && t <= pos_qa) {
-            float v = sf[idx_a] * attn_scale;
+          const int t = c_base + c_off[k];
+          if (vqa && t < cta_t_end && t >= mpa && t <= pqa) {
+            float v = s_acc[qh][idx_a] * attn_scale;
             if (!no_softcap) v = softcap * tanhf(v / softcap);
-            sa_v[h * 4 + k] = v;
-            local_ma = fmaxf(local_ma, v);
+            sa_t[k] = v; lma = fmaxf(lma, v);
           } else {
-            sa_v[h * 4 + k] = -1e30f;
+            sa_t[k] = -1e30f;
           }
-          if (valid_qb && t < cta_t_end && t >= min_pb && t <= pos_qb) {
-            float v = sf[idx_a + 2] * attn_scale;
+          if (vqb && t < cta_t_end && t >= mpb && t <= pqb) {
+            float v = s_acc[qh][idx_a + 2] * attn_scale;
             if (!no_softcap) v = softcap * tanhf(v / softcap);
-            sb_v[h * 4 + k] = v;
-            local_mb = fmaxf(local_mb, v);
+            sb_t[k] = v; lmb = fmaxf(lmb, v);
           } else {
-            sb_v[h * 4 + k] = -1e30f;
+            sb_t[k] = -1e30f;
           }
         }
+        sa0 = sa_t[0]; sa1 = sa_t[1]; sa2 = sa_t[2]; sa3 = sa_t[3];
+        sb0 = sb_t[0]; sb1 = sb_t[1]; sb2 = sb_t[2]; sb3 = sb_t[3];
       }
-    }
-    local_ma = fmaxf(local_ma, __shfl_xor_sync(0xFFFFFFFFu, local_ma, 2));
-    local_ma = fmaxf(local_ma, __shfl_xor_sync(0xFFFFFFFFu, local_ma, 4));
-    local_ma = fmaxf(local_ma, __shfl_xor_sync(0xFFFFFFFFu, local_ma, 8));
-    local_mb = fmaxf(local_mb, __shfl_xor_sync(0xFFFFFFFFu, local_mb, 2));
-    local_mb = fmaxf(local_mb, __shfl_xor_sync(0xFFFFFFFFu, local_mb, 4));
-    local_mb = fmaxf(local_mb, __shfl_xor_sync(0xFFFFFFFFu, local_mb, 8));
+      lma = fmaxf(lma, __shfl_xor_sync(0xFFFFFFFFu, lma, 2));
+      lma = fmaxf(lma, __shfl_xor_sync(0xFFFFFFFFu, lma, 4));
+      lma = fmaxf(lma, __shfl_xor_sync(0xFFFFFFFFu, lma, 8));
+      lmb = fmaxf(lmb, __shfl_xor_sync(0xFFFFFFFFu, lmb, 2));
+      lmb = fmaxf(lmb, __shfl_xor_sync(0xFFFFFFFFu, lmb, 4));
+      lmb = fmaxf(lmb, __shfl_xor_sync(0xFFFFFFFFu, lmb, 8));
 
-    const float new_ma = fmaxf(row_ma, local_ma);
-    const float new_mb = fmaxf(row_mb, local_mb);
-    const float alpha_a = (new_ma > row_ma && row_la > 0.0f) ? __expf(row_ma - new_ma) : 1.0f;
-    const float alpha_b = (new_mb > row_mb && row_lb > 0.0f) ? __expf(row_mb - new_mb) : 1.0f;
-    if (alpha_a != 1.0f || alpha_b != 1.0f) {
+      const float new_ma = fmaxf(row_ma[qh], lma);
+      const float new_mb = fmaxf(row_mb[qh], lmb);
+      const float alpha_a = (new_ma > row_ma[qh] && row_la[qh] > 0.0f) ? __expf(row_ma[qh] - new_ma) : 1.0f;
+      const float alpha_b = (new_mb > row_mb[qh] && row_lb[qh] > 0.0f) ? __expf(row_mb[qh] - new_mb) : 1.0f;
+      if (alpha_a != 1.0f || alpha_b != 1.0f) {
 #pragma unroll
-      for (int g = 0; g < 4; ++g) {
-        o_acc[g][0] *= alpha_a; o_acc[g][1] *= alpha_a; o_acc[g][4] *= alpha_a; o_acc[g][5] *= alpha_a;
-        o_acc[g][2] *= alpha_b; o_acc[g][3] *= alpha_b; o_acc[g][6] *= alpha_b; o_acc[g][7] *= alpha_b;
+        for (int g = 0; g < 4; ++g) {
+          o_acc[qh][g][0] *= alpha_a; o_acc[qh][g][1] *= alpha_a; o_acc[qh][g][4] *= alpha_a; o_acc[qh][g][5] *= alpha_a;
+          o_acc[qh][g][2] *= alpha_b; o_acc[qh][g][3] *= alpha_b; o_acc[qh][g][6] *= alpha_b; o_acc[qh][g][7] *= alpha_b;
+        }
       }
-    }
-    float pa_sum = 0.0f, pb_sum = 0.0f;
-    const int p_c0 = qp * 8 + (lane & 2);
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const float pa0 = (sa_v[h * 4 + 0] > -1e29f && new_ma > -1e29f) ? __expf(sa_v[h * 4 + 0] - new_ma) : 0.0f;
-      const float pa1 = (sa_v[h * 4 + 1] > -1e29f && new_ma > -1e29f) ? __expf(sa_v[h * 4 + 1] - new_ma) : 0.0f;
-      const float pa2 = (sa_v[h * 4 + 2] > -1e29f && new_ma > -1e29f) ? __expf(sa_v[h * 4 + 2] - new_ma) : 0.0f;
-      const float pa3 = (sa_v[h * 4 + 3] > -1e29f && new_ma > -1e29f) ? __expf(sa_v[h * 4 + 3] - new_ma) : 0.0f;
-      pa_sum += (pa0 + pa1) + (pa2 + pa3);
-      *reinterpret_cast<__half2*>(&s_p[warp][ra][h * 32 + p_c0])     = __floats2half2_rn(pa0, pa1);
-      *reinterpret_cast<__half2*>(&s_p[warp][ra][h * 32 + p_c0 + 4]) = __floats2half2_rn(pa2, pa3);
+      float pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3;
+      if (all_in_win) {
+        pa0 = __expf(sa0 - new_ma); pa1 = __expf(sa1 - new_ma);
+        pa2 = __expf(sa2 - new_ma); pa3 = __expf(sa3 - new_ma);
+        pb0 = __expf(sb0 - new_mb); pb1 = __expf(sb1 - new_mb);
+        pb2 = __expf(sb2 - new_mb); pb3 = __expf(sb3 - new_mb);
+      } else {
+        pa0 = (sa0 > -1e29f && new_ma > -1e29f) ? __expf(sa0 - new_ma) : 0.0f;
+        pa1 = (sa1 > -1e29f && new_ma > -1e29f) ? __expf(sa1 - new_ma) : 0.0f;
+        pa2 = (sa2 > -1e29f && new_ma > -1e29f) ? __expf(sa2 - new_ma) : 0.0f;
+        pa3 = (sa3 > -1e29f && new_ma > -1e29f) ? __expf(sa3 - new_ma) : 0.0f;
+        pb0 = (sb0 > -1e29f && new_mb > -1e29f) ? __expf(sb0 - new_mb) : 0.0f;
+        pb1 = (sb1 > -1e29f && new_mb > -1e29f) ? __expf(sb1 - new_mb) : 0.0f;
+        pb2 = (sb2 > -1e29f && new_mb > -1e29f) ? __expf(sb2 - new_mb) : 0.0f;
+        pb3 = (sb3 > -1e29f && new_mb > -1e29f) ? __expf(sb3 - new_mb) : 0.0f;
+      }
+      const int pr_a = warp * 16 + qh * 8 + ra;
+      const int pr_b = pr_a + 2;
+      *reinterpret_cast<__half2*>(sm.p + fa_a32(pr_a, p_c0))     = __floats2half2_rn(pa0, pa1);
+      *reinterpret_cast<__half2*>(sm.p + fa_a32(pr_a, p_c0 + 4)) = __floats2half2_rn(pa2, pa3);
+      *reinterpret_cast<__half2*>(sm.p + fa_a32(pr_b, p_c0))     = __floats2half2_rn(pb0, pb1);
+      *reinterpret_cast<__half2*>(sm.p + fa_a32(pr_b, p_c0 + 4)) = __floats2half2_rn(pb2, pb3);
 
-      const float pb0 = (sb_v[h * 4 + 0] > -1e29f && new_mb > -1e29f) ? __expf(sb_v[h * 4 + 0] - new_mb) : 0.0f;
-      const float pb1 = (sb_v[h * 4 + 1] > -1e29f && new_mb > -1e29f) ? __expf(sb_v[h * 4 + 1] - new_mb) : 0.0f;
-      const float pb2 = (sb_v[h * 4 + 2] > -1e29f && new_mb > -1e29f) ? __expf(sb_v[h * 4 + 2] - new_mb) : 0.0f;
-      const float pb3 = (sb_v[h * 4 + 3] > -1e29f && new_mb > -1e29f) ? __expf(sb_v[h * 4 + 3] - new_mb) : 0.0f;
-      pb_sum += (pb0 + pb1) + (pb2 + pb3);
-      *reinterpret_cast<__half2*>(&s_p[warp][rb][h * 32 + p_c0])     = __floats2half2_rn(pb0, pb1);
-      *reinterpret_cast<__half2*>(&s_p[warp][rb][h * 32 + p_c0 + 4]) = __floats2half2_rn(pb2, pb3);
+      float pa_sum = (pa0 + pa1) + (pa2 + pa3);
+      float pb_sum = (pb0 + pb1) + (pb2 + pb3);
+      pa_sum += __shfl_xor_sync(0xFFFFFFFFu, pa_sum, 2);
+      pa_sum += __shfl_xor_sync(0xFFFFFFFFu, pa_sum, 4);
+      pa_sum += __shfl_xor_sync(0xFFFFFFFFu, pa_sum, 8);
+      pb_sum += __shfl_xor_sync(0xFFFFFFFFu, pb_sum, 2);
+      pb_sum += __shfl_xor_sync(0xFFFFFFFFu, pb_sum, 4);
+      pb_sum += __shfl_xor_sync(0xFFFFFFFFu, pb_sum, 8);
+      row_ma[qh] = new_ma; row_la[qh] = row_la[qh] * alpha_a + pa_sum;
+      row_mb[qh] = new_mb; row_lb[qh] = row_lb[qh] * alpha_b + pb_sum;
     }
-    pa_sum += __shfl_xor_sync(0xFFFFFFFFu, pa_sum, 2);
-    pa_sum += __shfl_xor_sync(0xFFFFFFFFu, pa_sum, 4);
-    pa_sum += __shfl_xor_sync(0xFFFFFFFFu, pa_sum, 8);
-    pb_sum += __shfl_xor_sync(0xFFFFFFFFu, pb_sum, 2);
-    pb_sum += __shfl_xor_sync(0xFFFFFFFFu, pb_sum, 4);
-    pb_sum += __shfl_xor_sync(0xFFFFFFFFu, pb_sum, 8);
-    row_ma = new_ma; row_la = row_la * alpha_a + pa_sum;
-    row_mb = new_mb; row_lb = row_lb * alpha_b + pb_sum;
-
     __syncthreads();
 
+    // 5. P * V (2x4 V-reuse across qh=0,1; 0 bank conflicts on both sm.p and sm.kv!).
     const int bk_row = lane & 3;
     const int bn_off = 4 * (lane >> 4);
 #pragma unroll
-    for (int kk = 0; kk < kBK; kk += 8) {
-      const uint4 pa = *reinterpret_cast<const uint4*>(&s_p[warp][j_row][kk]);
+    for (int ks = 0; ks < kBK / 4; ++ks) {
+      const int kk = ks * 4;
+      const uint2 pa0 = fa_l32(sm.p, warp * 16 + j_row, kk);
+      const uint2 pa1 = fa_l32(sm.p, warp * 16 + 8 + j_row, kk);
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
         const int d_col = g * 32 + qp * 8 + bn_off;
-        const uint2 vb0 = *reinterpret_cast<const uint2*>(&s_kv[kk + bk_row][d_col]);
-        fa_mma_m8n8k4_rr(o_acc[g], pa.x, pa.y, vb0.x, vb0.y);
-      }
-#pragma unroll
-      for (int g = 0; g < 4; ++g) {
-        const int d_col = g * 32 + qp * 8 + bn_off;
-        const uint2 vb1 = *reinterpret_cast<const uint2*>(&s_kv[kk + 4 + bk_row][d_col]);
-        fa_mma_m8n8k4_rr(o_acc[g], pa.z, pa.w, vb1.x, vb1.y);
+        const uint2 vb = fa_l128(sm.kv, kk + bk_row, d_col);
+        fa_mma_m8n8k4_rr(o_acc[0][g], pa0.x, pa0.y, vb.x, vb.y);
+        fa_mma_m8n8k4_rr(o_acc[1][g], pa1.x, pa1.y, vb.x, vb.y);
       }
     }
     __syncthreads();
   }
 
-  const float inv_la = (row_la > 0.0f) ? (1.0f / row_la) : 0.0f;
-  const float inv_lb = (row_lb > 0.0f) ? (1.0f / row_lb) : 0.0f;
-  const int qa_m = valid_qa ? (flat_qa / gqa) : 0;
-  const int qa_h = valid_qa ? (hkv * gqa + (flat_qa - qa_m * gqa)) : 0;
-  const int qb_m = valid_qb ? (flat_qb / gqa) : 0;
-  const int qb_h = valid_qb ? (hkv * gqa + (flat_qb - qb_m * gqa)) : 0;
-  float* out_a = attn_out + (static_cast<size_t>(qa_m) * n_head + qa_h) * kD;
-  float* out_b = attn_out + (static_cast<size_t>(qb_m) * n_head + qb_h) * kD;
+  // Epilogue: normalize and store both Q-halves.
+  const int qp_e = (lane >> 2) & 3;
+  const int ra_e = (lane & 1) + 4 * (lane >> 4);
+  const int pc0_e = qp_e * 8 + (lane & 2);
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
-    const int c0 = g * 32 + qp * 8 + (lane & 2);
-    if (valid_qa) {
-      out_a[c0 + 0] = o_acc[g][0] * inv_la; out_a[c0 + 1] = o_acc[g][1] * inv_la;
-      out_a[c0 + 4] = o_acc[g][4] * inv_la; out_a[c0 + 5] = o_acc[g][5] * inv_la;
-    }
-    if (valid_qb) {
-      out_b[c0 + 0] = o_acc[g][2] * inv_lb; out_b[c0 + 1] = o_acc[g][3] * inv_lb;
-      out_b[c0 + 4] = o_acc[g][6] * inv_lb; out_b[c0 + 5] = o_acc[g][7] * inv_lb;
+  for (int qh = 0; qh < 2; ++qh) {
+    const float inv_la = (row_la[qh] > 0.0f) ? (1.0f / row_la[qh]) : 0.0f;
+    const float inv_lb = (row_lb[qh] > 0.0f) ? (1.0f / row_lb[qh]) : 0.0f;
+    const int fqa = warp_flat_base + qh * 8 + ra_e;
+    const int fqb = fqa + 2;
+    const bool vqa = (fqa < total_q);
+    const bool vqb = (fqb < total_q);
+    const int qa_m = vqa ? (fqa / gqa) : 0;
+    const int qa_h = vqa ? (hkv * gqa + (fqa - qa_m * gqa)) : 0;
+    const int qb_m = vqb ? (fqb / gqa) : 0;
+    const int qb_h = vqb ? (hkv * gqa + (fqb - qb_m * gqa)) : 0;
+    float* out_a = attn_out + (static_cast<size_t>(qa_m) * n_head + qa_h) * kD;
+    float* out_b = attn_out + (static_cast<size_t>(qb_m) * n_head + qb_h) * kD;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const int c0 = g * 32 + pc0_e;
+      if (vqa) {
+        out_a[c0 + 0] = o_acc[qh][g][0] * inv_la; out_a[c0 + 1] = o_acc[qh][g][1] * inv_la;
+        out_a[c0 + 4] = o_acc[qh][g][4] * inv_la; out_a[c0 + 5] = o_acc[qh][g][5] * inv_la;
+      }
+      if (vqb) {
+        out_b[c0 + 0] = o_acc[qh][g][2] * inv_lb; out_b[c0 + 1] = o_acc[qh][g][3] * inv_lb;
+        out_b[c0 + 4] = o_acc[qh][g][6] * inv_lb; out_b[c0 + 5] = o_acc[qh][g][7] * inv_lb;
+      }
     }
   }
 #else
@@ -1279,7 +1328,9 @@ inline void launch_flash_attention(
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         sm70_attr_set = true;
       }
-      k_flash_prefill_m8n8k4_d128_sm70<KV_INT8><<<grid, 256, 0, stream>>>(
+      const dim3 sm70_grid(static_cast<unsigned>(n_head_kv),
+                           static_cast<unsigned>((total_q + 127) / 128));
+      k_flash_prefill_m8n8k4_d128_sm70<KV_INT8><<<sm70_grid, 256, 0, stream>>>(
           d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
           attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
           d_attn_out, d_k_scale, d_v_scale);

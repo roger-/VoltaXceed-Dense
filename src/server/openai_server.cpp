@@ -361,8 +361,12 @@ JsonValue JsonValue::parse(std::string_view src) {
 std::string escape_muse_text(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 8);
+  const size_t slen = kImagePlaceholderSentinel.size();
   for (size_t i = 0; i < s.size(); ++i) {
-    if (i + 1 < s.size() && s[i] == '<' && s[i + 1] == '|') {
+    if (i + slen <= s.size() && s.substr(i, slen) == kImagePlaceholderSentinel) {
+      out += "<|patch|>";
+      i += slen - 1;
+    } else if (i + 1 < s.size() && s[i] == '<' && s[i + 1] == '|') {
       out += "< |";
       ++i;
     } else {
@@ -370,6 +374,57 @@ std::string escape_muse_text(std::string_view s) {
     }
   }
   return out;
+}
+
+bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
+                                   bool has_json_schema) {
+  if (has_json_schema) return false;
+  std::string last_user;
+  for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+    if (it->role == "user") {
+      last_user = it->content;
+      break;
+    }
+  }
+  if (last_user.empty()) return true;
+
+  std::string low;
+  low.reserve(last_user.size());
+  for (unsigned char c : last_user) {
+    low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+  }
+
+  auto has = [&](std::string_view pat) -> bool {
+    return low.find(pat) != std::string::npos;
+  };
+
+  // Direct raw/structured/code-only/no-preamble requests perform much faster (`+20% to +50%`) and cleaner in `to=user`.
+  static constexpr std::string_view kDirectCues[] = {
+      "output only", "emit only", "return only", "print only", "only the numbers",
+      "only python", "only code", "only json", "only a json", "json only",
+      "no other text", "no markdown", "no explanation", "without explanation",
+      "no comments", "csv only", "yaml only", "sql only", "count from ",
+      "def ", "class ", "#include", "```",
+      // Korean direct raw/code/structured/JSON output cues (UTF-8)
+      "\xeb\xa7\x8c \xec\xb6\x9c\xeb\xa0\xa5",                         // 만 출력
+      "\xeb\xa7\x8c \xec\x9e\x91\xec\x84\xb1",                         // 만 작성
+      "\xeb\xa7\x8c \xeb\xb0\x98\xed\x99\x98",                         // 만 반환
+      "\xec\xbd\x94\xeb\x93\x9c\xeb\xa7\x8c",                          // 코드만
+      "\xec\x88\xab\xec\x9e\x90\xeb\xa7\x8c",                          // 숫자만
+      "\xeb\xb0\xb0\xec\x97\xb4\xeb\xa7\x8c",                          // 배열만
+      "\xec\x84\xa4\xeb\xaa\x85 \xec\x97\x86\xec\x9d\xb4",             // 설명 없이
+      "\xec\x84\xa4\xeb\xaa\x85\xec\x97\x86\xec\x9d\xb4",              // 설명없이
+      "\xeb\xa7\x88\xed\x81\xac\xeb\x8b\xa4\xec\x9a\xb4 \xec\xbd\x94\xeb\x93\x9c \xeb\xb8\x94\xeb\xa1\x9d \xec\x97\x86\xec\x9d\xb4",  // 마크다운 코드 블록 없이
+      "\xec\xa0\x88\xeb\x8c\x80 \xec\x93\xb0\xec\xa7\x80",             // 절대 쓰지
+  };
+  for (std::string_view cue : kDirectCues) {
+    if (has(cue)) return false;
+  }
+  // Korean numeric enumeration ("1부터 200까지")
+  if (has("\xeb\xb6\x80\xed\x84\xb0 ") && has("\xea\xb9\x8c\xec\xa7\x80")) {
+    return false;
+  }
+  return true;
 }
 
 std::string format_chat_messages(model::Family family,
@@ -690,7 +745,7 @@ bool read_http_request(NativeSock s, HttpRequest& req) {
     size_t p = 0;
     auto ensure_bytes = [&](size_t need_more_until) -> bool {
       while (rem_buf.size() < need_more_until) {
-        if (rem_buf.size() > (16u << 20)) return false;
+        if (rem_buf.size() > (64u << 20)) return false;
 #if defined(_WIN32)
         const int n = ::recv(s, buf, sizeof(buf), 0);
 #else
@@ -710,12 +765,12 @@ bool read_http_request(NativeSock s, HttpRequest& req) {
       const std::string hex_str(trim_sv(std::string_view(rem_buf).substr(p, crlf - p)));
       char* endp = nullptr;
       const unsigned long chunk_sz = std::strtoul(hex_str.c_str(), &endp, 16);
-      if (endp == hex_str.c_str() || chunk_sz > (16u << 20)) return false;
+      if (endp == hex_str.c_str() || chunk_sz > (64u << 20)) return false;
       p = crlf + 2;
       if (!ensure_bytes(p + chunk_sz + 2)) return false;
       if (chunk_sz == 0) break;
       req.body.append(rem_buf.data() + p, chunk_sz);
-      if (req.body.size() > (16u << 20)) return false;
+      if (req.body.size() > (64u << 20)) return false;
       p += chunk_sz + 2;
     }
     return true;
@@ -724,7 +779,7 @@ bool read_http_request(NativeSock s, HttpRequest& req) {
   const std::string cl_str = req.header("content-length");
   if (!cl_str.empty()) {
     const long long cl = std::atoll(cl_str.c_str());
-    if (cl < 0 || cl > (16ll << 20)) return false;
+    if (cl < 0 || cl > (64ll << 20)) return false;
     const size_t target_len = static_cast<size_t>(cl);
     while (rem_buf.size() < target_len) {
 #if defined(_WIN32)
@@ -863,6 +918,7 @@ details textarea{width:100%;min-height:64px;font-family:ui-monospace,Consolas,mo
       <textarea id="schemaBox" placeholder='{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}'></textarea>
     </details>
     <div class="row">
+      <input id="imgFile" type="file" accept="image/*" style="max-width:170px;align-self:center;color:var(--muted);font-size:11px"/>
       <textarea id="promptBox" placeholder="Send a message... (Enter to send, Shift+Enter for newline)"></textarea>
       <button id="sendBtn">Send</button>
     </div>
@@ -899,11 +955,22 @@ promptEl.addEventListener("keydown", e => {
 
 sendBtn.onclick = async () => {
   const text = promptEl.value.trim();
-  if(!text || sendBtn.disabled) return;
+  const imgInput = document.getElementById("imgFile");
+  const imgFile = imgInput && imgInput.files && imgInput.files[0] ? imgInput.files[0] : null;
+  if((!text && !imgFile) || sendBtn.disabled) return;
   promptEl.value = "";
+  if(imgInput) imgInput.value = "";
   sendBtn.disabled = true;
-  history.push({role:"user", content:text});
-  addMsg("user", text);
+  if(imgFile){
+    const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload=()=>res(r.result); r.onerror=rej; r.readAsDataURL(imgFile); });
+    const parts = [{type:"image_url", image_url:{url:dataUrl}}];
+    if(text) parts.push({type:"text", text});
+    history.push({role:"user", content:parts});
+    addMsg("user", "[Image: " + imgFile.name + "]\n" + text);
+  } else {
+    history.push({role:"user", content:text});
+    addMsg("user", text);
+  }
 
   const cur = addMsg("assistant", "");
   let thoughtEl = null;
@@ -1014,37 +1081,102 @@ sendBtn.onclick = async () => {
   return html;
 }
 
-std::string extract_message_text(const JsonValue* content_val) {
-  if (!content_val || content_val->is_null()) return {};
-  if (content_val->is_string()) return content_val->str;
+uint64_t fnv1a_hash_str(std::string_view s) {
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : s) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void extract_message_content(const JsonValue* content_val,
+                             std::string& out_text,
+                             std::vector<std::string>& out_images) {
+  out_text.clear();
+  out_images.clear();
+  if (!content_val || content_val->is_null()) return;
+  if (content_val->is_string()) {
+    out_text = content_val->str;
+    return;
+  }
   if (content_val->is_array()) {
-    std::string joined;
     for (const auto& part : content_val->arr) {
       if (part.is_string()) {
-        joined += part.str;
+        out_text += part.str;
       } else if (part.is_object()) {
         const auto* tp = part.find("type");
-        const auto* tx = part.find("text");
-        if ((!tp || tp->as_string() == "text") && tx && tx->is_string()) {
-          joined += tx->str;
+        const std::string tstr = tp ? tp->as_string("text") : "text";
+        if (tstr == "text" || tstr == "input_text" || tstr == "output_text") {
+          const auto* tx = part.find("text");
+          if (tx && tx->is_string()) out_text += tx->str;
+        } else if (tstr == "image_url" || tstr == "image" || tstr == "input_image") {
+          std::string src;
+          if (const auto* iu = part.find("image_url")) {
+            if (iu->is_string()) src = iu->str;
+            else if (iu->is_object()) {
+              if (const auto* u = iu->find("url"); u && u->is_string()) src = u->str;
+            }
+          }
+          if (src.empty()) {
+            if (const auto* u = part.find("url"); u && u->is_string()) src = u->str;
+            else if (const auto* im = part.find("image"); im && im->is_string()) src = im->str;
+          }
+          if (!src.empty()) {
+            out_text += kImagePlaceholderSentinel;
+            out_images.push_back(std::move(src));
+          }
         }
       }
     }
-    return joined;
   }
-  return {};
 }
 
 }  // namespace
+
+void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
+                                const std::vector<vision::VisionEncodeResult>& encoded_images,
+                                const vision::VisionSpec& vspec,
+                                std::vector<int32_t>& expanded_ids_out,
+                                std::vector<engine::MultimodalEmbedSpan>& mm_spans_out) {
+  expanded_ids_out.clear();
+  mm_spans_out.clear();
+  size_t total_extra = 0;
+  for (const auto& img : encoded_images) total_extra += static_cast<size_t>(img.num_merged_tokens + 2);
+  expanded_ids_out.reserve(raw_prompt_ids.size() + total_extra);
+
+  size_t img_cursor = 0;
+  for (int32_t id : raw_prompt_ids) {
+    if (id == vspec.image_token_id && img_cursor < encoded_images.size()) {
+      const auto& img = encoded_images[img_cursor++];
+      expanded_ids_out.push_back(vspec.image_start_token_id);
+      const int span_off = static_cast<int>(expanded_ids_out.size());
+      expanded_ids_out.insert(expanded_ids_out.end(), static_cast<size_t>(img.num_merged_tokens), vspec.image_token_id);
+      expanded_ids_out.push_back(vspec.image_end_token_id);
+      mm_spans_out.push_back(engine::MultimodalEmbedSpan{
+          span_off,
+          img.num_merged_tokens,
+          img.embeds_f32.data(),
+      });
+    } else {
+      expanded_ids_out.push_back(id);
+    }
+  }
+  if (img_cursor != encoded_images.size()) {
+    vx::fail("vision: placeholder count ({}) != attached image count ({})", img_cursor, encoded_images.size());
+  }
+}
 
 OpenAIServer::OpenAIServer(engine::HybridDenseEngine& target,
                            engine::HybridDenseEngine* companion_drafter,
                            spec::DFlashDrafter* dflash_drafter,
                            const tok::Tokenizer& tokenizer,
-                           ServerConfig cfg)
+                           ServerConfig cfg,
+                           vision::VisionEncoder* vision_encoder)
     : target_(target),
       companion_drafter_(companion_drafter),
       dflash_drafter_(dflash_drafter),
+      vision_encoder_(vision_encoder),
       tok_(tokenizer),
       cfg_(std::move(cfg)) {
   const auto fam = target_.spec().family;
@@ -1215,6 +1347,12 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     jw.key("model").value(cfg_.model_id);
     jw.key("family").value(model::family_name(target_.spec().family));
     jw.key("dflash").value(dflash_drafter_ != nullptr);
+    jw.key("vision").value(vision_encoder_ != nullptr);
+    if (vision_encoder_) {
+      jw.key("vision_mode").value(vision::vision_mode_name(vision_encoder_->placement().effective_mode));
+      jw.key("vision_vram_layers").value(vision_encoder_->placement().vram_layers);
+      jw.key("vision_total_layers").value(vision_encoder_->placement().total_layers);
+    }
     jw.key("spec_window").value(cfg_.default_spec_window);
     jw.key("max_context").value(cfg_.max_context);
     jw.end_object();
@@ -1277,7 +1415,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     }
     ChatMessage cm;
     cm.role = role_v->str;
-    cm.content = extract_message_text(item.find("content"));
+    extract_message_content(item.find("content"), cm.content, cm.images);
     if (const JsonValue* rc = item.find("reasoning_content"); rc && rc->is_string()) {
       cm.reasoning_content = rc->str;
     }
@@ -1312,20 +1450,31 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   }
 
   const bool is_muse = (target_.spec().family == model::Family::MuseGlimmer);
-  bool enable_thinking = is_muse;
-  std::string reasoning_effort = is_muse ? "low" : "";
+  bool enable_thinking = false;
+  bool explicit_thinking = false;
+  std::string reasoning_effort = is_muse ? "auto" : "";
   if (const JsonValue* re = body.find("reasoning_effort"); re && re->is_string() && !re->str.empty()) {
     reasoning_effort = re->str;
-    enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+    if (reasoning_effort != "auto") {
+      enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+      explicit_thinking = true;
+    }
   }
   if (const JsonValue* ctk = body.find("chat_template_kwargs"); ctk && ctk->is_object()) {
     if (const JsonValue* re = ctk->find("reasoning_effort"); re && re->is_string() && !re->str.empty()) {
       reasoning_effort = re->str;
-      enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+      if (reasoning_effort != "auto") {
+        enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+        explicit_thinking = true;
+      }
     }
-    if (const JsonValue* et = ctk->find("enable_thinking")) enable_thinking = et->as_bool(enable_thinking);
+    if (const JsonValue* et = ctk->find("enable_thinking")) {
+      enable_thinking = et->as_bool(enable_thinking);
+      explicit_thinking = true;
+    }
   } else if (const JsonValue* reas = body.find("enable_thinking"); reas && reas->is_bool()) {
     enable_thinking = reas->b;
+    explicit_thinking = true;
   }
 
   std::vector<std::string> stop_seqs;
@@ -1369,12 +1518,57 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     }
   }
 
+  std::vector<std::string> all_image_sources;
+  for (const auto& m : messages) {
+    for (const auto& src : m.images) all_image_sources.push_back(src);
+  }
+  if (!all_image_sources.empty() && !vision_encoder_) {
+    send_json_error(csock, 400, "Bad Request",
+                    "Image inputs require starting vxd serve with --mmproj <vision.gguf>");
+    return;
+  }
+
+  if (is_muse && !explicit_thinking && schema_json.empty()) {
+    enable_thinking = should_use_muse_thinking_auto(messages, /*has_json_schema=*/false);
+  }
   const std::string formatted_prompt =
       format_chat_messages(target_.spec().family, messages, enable_thinking, reasoning_effort);
-  const std::vector<int32_t> prompt_ids = tok_.encode(formatted_prompt);
-  if (prompt_ids.empty()) {
+  const std::vector<int32_t> raw_prompt_ids = tok_.encode(formatted_prompt);
+  if (raw_prompt_ids.empty()) {
     send_json_error(csock, 400, "Bad Request", "Encoded prompt is empty");
     return;
+  }
+
+  // Serialize GPU/CPU hybrid engine & vision encoder access across requests.
+  std::lock_guard<std::mutex> lock(engine_mu_);
+  const uint64_t req_num = ++req_seq_;
+  const std::string cmpl_id = "chatcmpl-axd-" + std::to_string(req_num);
+  const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+
+  std::vector<int32_t> prompt_ids;
+  std::vector<uint64_t> req_img_hashes;
+  std::vector<vision::VisionEncodeResult> req_img_results;
+  std::vector<engine::MultimodalEmbedSpan> mm_spans;
+  if (!all_image_sources.empty()) {
+    req_img_hashes.reserve(all_image_sources.size());
+    req_img_results.reserve(all_image_sources.size());
+    try {
+      for (size_t i = 0; i < all_image_sources.size(); ++i) {
+        const uint64_t h = fnv1a_hash_str(all_image_sources[i]);
+        req_img_hashes.push_back(h);
+        if (i < cached_img_hashes_.size() && cached_img_hashes_[i] == h) {
+          req_img_results.push_back(cached_img_results_[i]);
+        } else {
+          req_img_results.push_back(vision_encoder_->encode_source(all_image_sources[i]));
+        }
+      }
+      expand_vision_placeholders(raw_prompt_ids, req_img_results, vision_encoder_->spec(), prompt_ids, mm_spans);
+    } catch (const std::exception& e) {
+      send_json_error(csock, 400, "Bad Request", std::string("Vision encoding failed: ") + e.what());
+      return;
+    }
+  } else {
+    prompt_ids = raw_prompt_ids;
   }
 
   const int prompt_len = static_cast<int>(prompt_ids.size());
@@ -1386,12 +1580,6 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     return;
   }
   max_tokens = std::min(max_tokens, avail_gen);
-
-  // Serialize GPU/CPU hybrid engine access across requests.
-  std::lock_guard<std::mutex> lock(engine_mu_);
-  const uint64_t req_num = ++req_seq_;
-  const std::string cmpl_id = "chatcmpl-axd-" + std::to_string(req_num);
-  const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
   std::unique_ptr<spec::JsonSchemaGrammar> grammar;
   if (!schema_json.empty()) {
@@ -1405,8 +1593,22 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   }
 
   // Compute Longest-Common-Prefix against committed KV cache state (`[0 .. prompt_len - 1)` so >= 1 token prefills).
+  // When images are present, only reuse prefix up to the first image whose content hash differs!
   size_t lcp = 0;
-  const size_t max_lcp = std::min(cached_kv_tokens_.size(), prompt_ids.size() - 1);
+  size_t img_safe_limit = prompt_ids.size() - 1;
+  if (!req_img_hashes.empty() || !cached_img_hashes_.empty()) {
+    size_t match_imgs = 0;
+    while (match_imgs < req_img_hashes.size() && match_imgs < cached_img_hashes_.size() &&
+           req_img_hashes[match_imgs] == cached_img_hashes_[match_imgs]) {
+      ++match_imgs;
+    }
+    if (match_imgs < mm_spans.size()) {
+      img_safe_limit = std::min(img_safe_limit, static_cast<size_t>(std::max(0, mm_spans[match_imgs].token_offset - 1)));
+    } else if (match_imgs < cached_img_hashes_.size()) {
+      img_safe_limit = 0;
+    }
+  }
+  const size_t max_lcp = std::min(cached_kv_tokens_.size(), img_safe_limit);
   while (lcp < max_lcp && cached_kv_tokens_[lcp] == prompt_ids[lcp]) {
     ++lcp;
   }
@@ -1500,6 +1702,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   scfg.tokenizer = &tok_;
   scfg.reuse_prefix_len = static_cast<int>(lcp);
   scfg.preserve_kv_on_exit = true;
+  scfg.mm_spans = std::move(mm_spans);
   scfg.on_token = [&](int32_t tok_id) -> bool {
     if (in_thinking) {
       if (tok_id == thought_end_tok_id_) {
@@ -1539,6 +1742,8 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   };
 
   cached_kv_tokens_.clear();
+  cached_img_hashes_.clear();
+  cached_img_results_.clear();
   spec::SpecResult res;
   try {
     res = spec::generate_speculative(
@@ -1557,6 +1762,8 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     cached_kv_tokens_.insert(cached_kv_tokens_.end(), res.tokens.begin(), res.tokens.end());
     if (static_cast<size_t>(res.committed_kv_len) <= cached_kv_tokens_.size()) {
       cached_kv_tokens_.resize(static_cast<size_t>(res.committed_kv_len));
+      cached_img_hashes_ = std::move(req_img_hashes);
+      cached_img_results_ = std::move(req_img_results);
     } else {
       cached_kv_tokens_.clear();
     }

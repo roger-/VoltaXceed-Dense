@@ -780,7 +780,25 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   res.reused_prefix_tokens = reuse_n;
   res.prefilled_tokens = static_cast<int>(pf_span.size());
   std::vector<float> first_logits(need_host_logits ? static_cast<size_t>(V) : 0);
-  int32_t cur_tok = target.prefill(pf_span, need_host_logits ? first_logits.data() : nullptr);
+  std::vector<engine::MultimodalEmbedSpan> pf_mm_spans;
+  if (!cfg.mm_spans.empty()) {
+    const int pf_lo = reuse_n;
+    const int pf_hi = static_cast<int>(prompt.size());
+    const int embd = target.spec().n_embd;
+    for (const auto& sp : cfg.mm_spans) {
+      if (sp.num_tokens <= 0 || !sp.embeds_f32) continue;
+      const int lo = std::max(pf_lo, sp.token_offset);
+      const int hi = std::min(pf_hi, sp.token_offset + sp.num_tokens);
+      if (lo < hi) {
+        pf_mm_spans.push_back(engine::MultimodalEmbedSpan{
+            lo - pf_lo,
+            hi - lo,
+            sp.embeds_f32 + static_cast<size_t>(lo - sp.token_offset) * static_cast<size_t>(embd),
+        });
+      }
+    }
+  }
+  int32_t cur_tok = target.prefill(pf_span, need_host_logits ? first_logits.data() : nullptr, pf_mm_spans);
   if (has_grammar) {
     const int32_t g_top = cfg.grammar->mask_logits(g_state, first_logits.data(), V);
     if (greedy) cur_tok = g_top;

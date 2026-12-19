@@ -115,8 +115,18 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
   // `vpmaddubsw` INT8 AVX2 read rate is ~66% of unloaded raw DRAM stream BW (~35 GB/s on 2970WX {0,2}).
   env.cpu_avx2_bw_gbs = std::max(18.0, (raw_ram_bw > 5.0 ? raw_ram_bw : 50.0) * 0.66);
 
-  if (gpu_idx >= 0 && static_cast<size_t>(gpu_idx) < pr.gpus.size()) {
-    const auto& g = pr.gpus[gpu_idx];
+  const vx::probe::GpuInfo* found_gpu = nullptr;
+  for (const auto& g : pr.gpus) {
+    if (g.index == gpu_idx) { found_gpu = &g; break; }
+  }
+  if (!found_gpu && gpu_idx >= 0 && static_cast<size_t>(gpu_idx) < pr.gpus.size()) {
+    found_gpu = &pr.gpus[gpu_idx];
+  }
+  if (!found_gpu && !pr.gpus.empty()) {
+    found_gpu = &pr.gpus[0];
+  }
+  if (found_gpu) {
+    const auto& g = *found_gpu;
     env.gpu_name = std::format("{} (sm_{}{})", g.name, g.cc_major, g.cc_minor);
     env.cc_major = g.cc_major;
     env.cc_minor = g.cc_minor;

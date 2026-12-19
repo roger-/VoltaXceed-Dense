@@ -91,8 +91,9 @@ add_library(vxdhost STATIC
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
   src/ref/dense_ref.cpp
+  src/vision/vision_image.cpp
 )
-target_include_directories(vxdhost PUBLIC src)
+target_include_directories(vxdhost PUBLIC src third_party)
 if(WIN32)
   target_link_libraries(vxdhost PUBLIC synchronization ws2_32)
 else()
@@ -107,6 +108,7 @@ if(VXD_CUDA)
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
     src/engine/hybrid_engine.cu
+    src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
     src/server/openai_server.cpp
