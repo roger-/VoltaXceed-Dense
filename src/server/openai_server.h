@@ -1,0 +1,160 @@
+#pragma once
+// Zero-dependency OpenAI-Compatible Local HTTP/1.1 + SSE Inference Server for AmpereXceed-Dense (`axd serve`).
+//
+// Features:
+//   - Endpoints:
+//       * `GET /`                    : Built-in zero-dependency Dark-Mode Browser Chat Playground (live SSE + telemetry)
+//       * `GET /health`              : Health & engine status JSON
+//       * `GET /v1/models`           : OpenAI-compatible model listing
+//       * `POST /v1/chat/completions`: Non-streaming (`application/json`) & streaming (`text/event-stream` SSE)
+//       * `OPTIONS *`                : CORS preflight (`204 No Content`)
+//   - Multi-Turn Zero-Reprefill KV Prefix Cache Reuse:
+//       * Computes Longest-Common-Prefix (`LCP`) against the synchronized target + DFlash KV cache state,
+//         safely rewinding/reusing SWA circular ring + global KV slots and reporting `cached_tokens`.
+//   - OpenAI Structured Outputs (`response_format`):
+//       * Compiles `response_format.json_schema.schema` (or `json_object`) into `axd::spec::JsonSchemaGrammar`
+//         for 100% lossless speculative Byte-Trie constrained decoding.
+//   - Multi-family Chat Templates (Gemma 4 `<|turn>...<turn|>` + `<|channel>thought\n<channel|>`, Qwen ChatML, Llama 3).
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "model/dense_model.h"
+#include "spec/json_grammar.h"
+#include "tokenizer/tokenizer.h"
+
+#if defined(AXD_HAVE_CUDA)
+#include "engine/hybrid_engine.h"
+#include "spec/dflash_drafter.h"
+#include "spec/speculative.h"
+#endif
+
+namespace axd::server {
+
+// Minimal RFC 8259 JSON DOM value + serializer (`parse` & `dump`) for HTTP request bodies and nested JSON Schemas.
+struct JsonValue {
+  enum class Kind : uint8_t {
+    Null = 0,
+    Bool = 1,
+    Number = 2,
+    String = 3,
+    Array = 4,
+    Object = 5,
+  };
+
+  Kind kind = Kind::Null;
+  bool b = false;
+  double num = 0.0;
+  int64_t i64 = 0;
+  bool is_int = false;
+  std::string str;
+  std::vector<JsonValue> arr;
+  std::vector<std::pair<std::string, JsonValue>> obj;
+
+  bool is_null() const { return kind == Kind::Null; }
+  bool is_bool() const { return kind == Kind::Bool; }
+  bool is_number() const { return kind == Kind::Number; }
+  bool is_string() const { return kind == Kind::String; }
+  bool is_array() const { return kind == Kind::Array; }
+  bool is_object() const { return kind == Kind::Object; }
+
+  const JsonValue* find(std::string_view key) const;
+  std::string as_string(std::string_view def = "") const;
+  double as_double(double def = 0.0) const;
+  int64_t as_int64(int64_t def = 0) const;
+  bool as_bool(bool def = false) const;
+
+  std::string dump() const;
+  static JsonValue parse(std::string_view src);
+};
+
+struct ChatMessage {
+  std::string role;
+  std::string content;
+  std::string reasoning_content;
+};
+
+// Formats multi-turn chat messages according to the target model family (`Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
+std::string format_chat_messages(model::Family family,
+                                 const std::vector<ChatMessage>& messages,
+                                 bool enable_thinking = false);
+
+// Streaming string stop-sequence holdback filter:
+// Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,
+// flushing safe bytes immediately and returning `true` the instant any stop sequence matches.
+class StopSequenceFilter {
+ public:
+  explicit StopSequenceFilter(std::vector<std::string> stops);
+
+  // Appends `chunk`, writes safe non-matching prefix bytes to `emit_out`, and returns `true` if a stop string matched.
+  bool push(std::string_view chunk, std::string& emit_out);
+
+  // Flushes any remaining held-back partial prefix when generation ends naturally without hitting a stop string.
+  std::string flush();
+
+  bool hit_stop() const { return hit_; }
+
+ private:
+  std::vector<std::string> stops_;
+  std::string pending_;
+  bool hit_ = false;
+};
+
+#if defined(AXD_HAVE_CUDA)
+
+struct ServerConfig {
+  std::string host = "127.0.0.1";
+  uint16_t port = 8080;
+  std::string model_id = "gemma-4-31b-fitq";
+  int default_spec_window = 16;
+  int max_context = 4096;
+  std::string api_key;
+};
+
+class OpenAIServer {
+ public:
+  OpenAIServer(engine::HybridDenseEngine& target,
+               engine::HybridDenseEngine* companion_drafter,
+               spec::DFlashDrafter* dflash_drafter,
+               const tok::Tokenizer& tokenizer,
+               ServerConfig cfg);
+  ~OpenAIServer();
+
+  OpenAIServer(const OpenAIServer&) = delete;
+  OpenAIServer& operator=(const OpenAIServer&) = delete;
+
+  // Binds listening TCP socket and serves HTTP/1.1 + SSE requests until `request_stop()` or process termination.
+  void serve_forever();
+  void request_stop();
+
+ private:
+  void handle_client(uintptr_t sock_handle);
+
+  engine::HybridDenseEngine& target_;
+  engine::HybridDenseEngine* companion_drafter_ = nullptr;
+  spec::DFlashDrafter* dflash_drafter_ = nullptr;
+  const tok::Tokenizer& tok_;
+  ServerConfig cfg_;
+
+  std::vector<int32_t> extra_eos_ids_;
+  std::vector<int32_t> all_end_toks_;
+  int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
+  int32_t content_start_tok_id_ = -1;  // `<|message|>` after `<|eom|>` on Muse Glimmer
+  std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
+
+  std::mutex engine_mu_;
+  std::vector<int32_t> cached_kv_tokens_;
+  uint64_t req_seq_ = 0;
+
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<uintptr_t> listen_sock_{~static_cast<uintptr_t>(0)};
+};
+
+#endif  // AXD_HAVE_CUDA
+
+}  // namespace axd::server

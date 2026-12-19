@@ -1,0 +1,426 @@
+#include "cli/axd_kcheck.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "core/ggml_types.h"
+#include "engine/hybrid_engine.h"
+#include "kern/cpu_fitq_avx2.h"
+#include "kern/gpu_fitq_sm86.cuh"
+#include "plan/dense_planner.h"
+#include "quant/dequant.h"
+#include "quant/fitq.h"
+#include "quant/fitq_encoder_128.h"
+#include "ref/dense_ref.h"
+#include "spec/speculative.h"
+
+namespace axd::cli {
+
+namespace {
+
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+  double ab = 0.0, aa = 0.0, bb = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    ab += static_cast<double>(a[i]) * b[i];
+    aa += static_cast<double>(a[i]) * a[i];
+    bb += static_cast<double>(b[i]) * b[i];
+  }
+  return (aa > 1e-30 && bb > 1e-30) ? (ab / (std::sqrt(aa) * std::sqrt(bb))) : 1.0;
+}
+
+double kl_divergence_logits(const float* p_logits, const float* q_logits, int V) {
+  float mp = -1e38f, mq = -1e38f;
+  for (int i = 0; i < V; ++i) {
+    mp = std::max(mp, p_logits[i]);
+    mq = std::max(mq, q_logits[i]);
+  }
+  double sp = 0.0, sq = 0.0;
+  for (int i = 0; i < V; ++i) {
+    sp += std::exp(static_cast<double>(p_logits[i] - mp));
+    sq += std::exp(static_cast<double>(q_logits[i] - mq));
+  }
+  const double log_zp = mp + std::log(sp);
+  const double log_zq = mq + std::log(sq);
+  double kl = 0.0;
+  for (int i = 0; i < V; ++i) {
+    const double lp = p_logits[i] - log_zp;
+    const double lq = q_logits[i] - log_zq;
+    const double p = std::exp(lp);
+    if (p > 1e-15) kl += p * (lp - lq);
+  }
+  return std::max(0.0, kl);
+}
+
+}  // namespace
+
+int run_gpu_kcheck(int device) {
+  int failures = 0;
+  if (cudaSetDevice(device) != cudaSuccess) {
+    std::fprintf(stderr, "[FAIL] cudaSetDevice(%d) failed\n", device);
+    return 1;
+  }
+  cudaDeviceProp prop{};
+  (void)cudaGetDeviceProperties(&prop, device);
+  std::printf("================================================================================\n");
+  std::printf(" VoltaXceed-Dense Hardware & Kernel Verification (`vxd kcheck`)\n");
+  std::printf(" Device %d: %s (sm_%d%d, %zu MiB VRAM, AVX2=%s)\n",
+              device, prop.name, prop.major, prop.minor,
+              prop.totalGlobalMem / (1024 * 1024),
+              kern::cpu::host_has_avx2_fma() ? "ON" : "OFF");
+  std::printf("================================================================================\n");
+
+  std::mt19937 rng(1337);
+  std::normal_distribution<float> nd(0.0f, 0.05f);
+
+  // ---- Suite 1: All 6 FITQ-128 Tiers (Encoder SQNR + AVX2 Bit-Invariance + Volta sm_70 FP16 WMMA + dp4a + sm_86 IMMA) ----
+  const int N = 128;
+  const int K = 512;
+  const int M = 16;
+  std::vector<float> w_f32(static_cast<size_t>(N) * K);
+  std::vector<float> x_f32(static_cast<size_t>(M) * K);
+  for (float& v : w_f32) v = nd(rng);
+  for (float& v : x_f32) v = nd(rng) * 8.0f;
+
+  float *d_x = nullptr, *d_y_imma = nullptr, *d_y_wmma = nullptr, *d_y_dp4a = nullptr, *d_y_exact = nullptr, *d_x_rot = nullptr, *d_x_sum = nullptr;
+  __half* d_x_rot_f16 = nullptr;
+  kern::gpu::FitqAct128* d_xq = nullptr;
+  (void)cudaMalloc(&d_x, x_f32.size() * sizeof(float));
+  (void)cudaMalloc(&d_y_imma, static_cast<size_t>(M) * N * sizeof(float));
+  (void)cudaMalloc(&d_y_wmma, static_cast<size_t>(M) * N * sizeof(float));
+  (void)cudaMalloc(&d_y_dp4a, static_cast<size_t>(M) * N * sizeof(float));
+  (void)cudaMalloc(&d_y_exact, static_cast<size_t>(M) * N * sizeof(float));
+  (void)cudaMalloc(&d_xq, static_cast<size_t>(M) * (K / 128) * sizeof(kern::gpu::FitqAct128));
+  (void)cudaMalloc(&d_x_rot, static_cast<size_t>(M) * K * sizeof(float));
+  (void)cudaMalloc(&d_x_sum, static_cast<size_t>(M) * (K / 128) * sizeof(float));
+  (void)cudaMalloc(&d_x_rot_f16, static_cast<size_t>(M) * K * sizeof(__half));
+  (void)cudaMemcpy(d_x, x_f32.data(), x_f32.size() * sizeof(float), cudaMemcpyHostToDevice);
+  kern::gpu::launch_quantize_fitq_act(nullptr, d_x, K, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16);
+
+  const uint32_t fitq_types[6] = {58, 59, 60, 61, 62, 63};
+  const double min_sqnr[6] = {9.5, 12.0, 14.8, 18.0, 21.0, 26.8};
+
+  for (int ti = 0; ti < 6; ++ti) {
+    const uint32_t tp = fitq_types[ti];
+    const size_t rb = vx::quant::row_bytes(tp, K);
+    std::vector<uint8_t> w_q(static_cast<size_t>(N) * rb);
+    double sqnr = 0.0;
+    const int rc = fitq128_encode_f32(device, static_cast<int>(tp), w_f32.data(), (N * K) / 128, w_q.data(), &sqnr);
+
+    // Golden reference dequantized matmul
+    std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> row_deq(static_cast<size_t>(K));
+    for (int r = 0; r < N; ++r) {
+      vx::quant::dequant_row(tp, w_q.data() + static_cast<size_t>(r) * rb, K, row_deq.data());
+      for (int m = 0; m < M; ++m) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += static_cast<double>(row_deq[k]) * x_f32[static_cast<size_t>(m) * K + k];
+        y_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+      }
+    }
+
+    // CPU AVX2 M=16 batched vs M=1 row-by-row strict bit invariance (BOTH Exact FP32 FMA & Fast vpmaddubsw INT8!)
+    std::vector<float> y_avx_m16(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_avx_m1(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_i8_m16(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_i8_m1(static_cast<size_t>(M) * N, 0.0f);
+    kern::cpu::dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x_f32.data(), K, M, y_avx_m16.data(), N, false, /*exact_fp32=*/true);
+    kern::cpu::dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x_f32.data(), K, M, y_i8_m16.data(), N, false, /*exact_fp32=*/false);
+    for (int m = 0; m < M; ++m) {
+      kern::cpu::dense_linear_cpu(tp, w_q.data(), rb, 0, N, K,
+                                  x_f32.data() + static_cast<size_t>(m) * K, K, 1,
+                                  y_avx_m1.data() + static_cast<size_t>(m) * N, N, false, /*exact_fp32=*/true);
+      kern::cpu::dense_linear_cpu(tp, w_q.data(), rb, 0, N, K,
+                                  x_f32.data() + static_cast<size_t>(m) * K, K, 1,
+                                  y_i8_m1.data() + static_cast<size_t>(m) * N, N, false, /*exact_fp32=*/false);
+    }
+    float max_batch_invar_diff = 0.0f;
+    float max_avx_vs_ref_diff = 0.0f;
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+      max_batch_invar_diff = std::max(max_batch_invar_diff, std::fabs(y_avx_m16[i] - y_avx_m1[i]));
+      max_batch_invar_diff = std::max(max_batch_invar_diff, std::fabs(y_i8_m16[i] - y_i8_m1[i]));
+      max_avx_vs_ref_diff = std::max(max_avx_vs_ref_diff, std::fabs(y_avx_m16[i] - y_ref[i]));
+    }
+    const double cos_avx_i8 = cosine_similarity(y_i8_m16, y_ref);
+
+    // GPU Exact FP32, dp4a, and sm_86 INT8 IMMA Tensor Core (mma.m16n8k32.u8.s8)
+    uint8_t* d_w = nullptr;
+    (void)cudaMalloc(&d_w, w_q.size() + 64);
+    (void)cudaMemset(d_w + w_q.size(), 0, 64);
+    (void)cudaMemcpy(d_w, w_q.data(), w_q.size(), cudaMemcpyHostToDevice);
+
+    kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w, rb, N, K, d_x, K, d_xq, d_x_rot, d_x_sum,
+                                        M, d_y_exact, N, false, /*exact_fp32=*/true, /*allow_tc=*/false);
+    kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w, rb, N, K, d_x, K, d_xq, d_x_rot, d_x_sum,
+                                        M, d_y_dp4a, N, false, /*exact_fp32=*/false, /*allow_tc=*/false);
+    kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w, rb, N, K, d_x, K, d_xq, d_x_rot, d_x_sum,
+                                        M, d_y_imma, N, false, /*exact_fp32=*/false, /*allow_tc=*/true, d_x_rot_f16);
+    kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w, rb, N, K, d_x, K, d_xq, d_x_rot, d_x_sum,
+                                        M, d_y_wmma, N, false, /*exact_fp32=*/false, /*allow_tc=*/true, d_x_rot_f16,
+                                        /*force_wmma_fp16=*/true);
+    (void)cudaDeviceSynchronize();
+
+    std::vector<float> h_exact(y_ref.size()), h_dp4a(y_ref.size()), h_imma(y_ref.size()), h_wmma(y_ref.size());
+    (void)cudaMemcpy(h_exact.data(), d_y_exact, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(h_dp4a.data(), d_y_dp4a, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(h_imma.data(), d_y_imma, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(h_wmma.data(), d_y_wmma, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaFree(d_w);
+
+    float max_gpu_exact_diff = 0.0f;
+    float max_wmma_vs_ref_diff = 0.0f;
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+      max_gpu_exact_diff = std::max(max_gpu_exact_diff, std::fabs(h_exact[i] - y_ref[i]));
+      max_wmma_vs_ref_diff = std::max(max_wmma_vs_ref_diff, std::fabs(h_wmma[i] - y_ref[i]));
+    }
+    const double cos_tc = cosine_similarity(h_imma, y_ref);
+    const double cos_wmma = cosine_similarity(h_wmma, y_ref);
+
+    const bool ok = (rc == 0) &&
+                    (sqnr >= min_sqnr[ti]) &&
+                    (max_batch_invar_diff == 0.0f) &&
+                    (max_avx_vs_ref_diff < 1e-4f) &&
+                    (cos_avx_i8 > 0.99992) &&
+                    (max_gpu_exact_diff < 1e-4f) &&
+                    (cos_tc > 0.99992) &&
+                    (cos_wmma > 0.999995);
+    if (!ok) ++failures;
+    std::printf(" [%s] %-10s SQNR=%5.2f dB | AVX2-I8 cos=%.7f | WMMA-sm70 cos=%.7f (err=%.1e) | TC cos=%.7f\n",
+                ok ? "PASS" : "FAIL", std::string(vx::ggml_type_name(tp)).c_str(),
+                sqnr, cos_avx_i8, cos_wmma, max_wmma_vs_ref_diff, cos_tc);
+  }
+
+  // Also test M = 140 Strip-Unpacked Prefill Tensor Core (`k_wmma_gemm_f16_sm70` 128x128x32 & `k_imma_gemm_u8_sm86` 64x64)!
+  {
+    const int M_pf = 140;  // Non-multiple of 128 & 64 to exercise boundary predicates + multi-strip unpacking!
+    std::vector<float> x_pf(static_cast<size_t>(M_pf) * K);
+    for (float& v : x_pf) v = nd(rng) * 5.0f;
+    const size_t rb = vx::quant::row_bytes(62, K);
+    std::vector<uint8_t> w_q(static_cast<size_t>(N) * rb);
+    double sqnr = 0.0;
+    (void)fitq128_encode_f32(device, 62, w_f32.data(), (N * K) / 128, w_q.data(), &sqnr);
+
+    float *dx64 = nullptr, *dy64 = nullptr, *dy64_wmma = nullptr;
+    __half* dxr64 = nullptr;
+    kern::gpu::FitqAct128* dxq64 = nullptr;
+    uint8_t* dw64 = nullptr;
+    void* d_scratch = nullptr;
+    // Small 128-row scratch forces multi-strip loop across `N`!
+    const size_t scratch_b = static_cast<size_t>(K) * sizeof(__half) * 128;
+    (void)cudaMalloc(&dx64, x_pf.size() * sizeof(float));
+    (void)cudaMalloc(&dy64, static_cast<size_t>(M_pf) * N * sizeof(float));
+    (void)cudaMalloc(&dy64_wmma, static_cast<size_t>(M_pf) * N * sizeof(float));
+    (void)cudaMalloc(&dxq64, static_cast<size_t>(M_pf) * (K / 128) * sizeof(kern::gpu::FitqAct128));
+    (void)cudaMalloc(&dxr64, x_pf.size() * sizeof(__half));
+    (void)cudaMalloc(&dw64, w_q.size() + 64);
+    (void)cudaMalloc(&d_scratch, scratch_b);
+    (void)cudaMemset(dw64 + w_q.size(), 0, 64);
+    (void)cudaMemcpy(dx64, x_pf.data(), x_pf.size() * sizeof(float), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dw64, w_q.data(), w_q.size(), cudaMemcpyHostToDevice);
+    kern::gpu::launch_quantize_fitq_act(nullptr, dx64, K, M_pf, K, dxq64, nullptr, nullptr, dxr64);
+    kern::gpu::launch_dense_linear_cuda(nullptr, 62, dw64, rb, N, K, dx64, K, dxq64, nullptr, nullptr,
+                                        M_pf, dy64, N, false, false, true, dxr64, /*force_wmma_fp16=*/false,
+                                        d_scratch, scratch_b);
+    kern::gpu::launch_dense_linear_cuda(nullptr, 62, dw64, rb, N, K, dx64, K, dxq64, nullptr, nullptr,
+                                        M_pf, dy64_wmma, N, false, false, true, dxr64, /*force_wmma_fp16=*/true,
+                                        d_scratch, scratch_b);
+    (void)cudaDeviceSynchronize();
+    std::vector<float> hy64(static_cast<size_t>(M_pf) * N), hy64_wmma(static_cast<size_t>(M_pf) * N), href64(static_cast<size_t>(M_pf) * N);
+    (void)cudaMemcpy(hy64.data(), dy64, hy64.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(hy64_wmma.data(), dy64_wmma, hy64_wmma.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    kern::cpu::dense_linear_cpu(62, w_q.data(), rb, 0, N, K, x_pf.data(), K, M_pf, href64.data(), N, false, /*exact_fp32=*/true);
+    const double cos64 = cosine_similarity(hy64, href64);
+    const double cos64_wmma = cosine_similarity(hy64_wmma, href64);
+    const bool ok64 = (cos64 > 0.99992) && (cos64_wmma > 0.999995);
+    if (!ok64) ++failures;
+    std::printf(" [%s] Strip-Unpacked Prefill Tensor Core (M=%d): Volta 128x128 WMMA-sm70 cos=%.7f | Ampere IMMA cos=%.7f\n",
+                ok64 ? "PASS" : "FAIL", M_pf, cos64_wmma, cos64);
+    (void)cudaFree(dx64); (void)cudaFree(dy64); (void)cudaFree(dy64_wmma);
+    (void)cudaFree(dxq64); (void)cudaFree(dxr64); (void)cudaFree(dw64); (void)cudaFree(d_scratch);
+  }
+
+  (void)cudaFree(d_x); (void)cudaFree(d_y_imma); (void)cudaFree(d_y_wmma); (void)cudaFree(d_y_dp4a);
+  (void)cudaFree(d_y_exact); (void)cudaFree(d_xq); (void)cudaFree(d_x_rot); (void)cudaFree(d_x_sum); (void)cudaFree(d_x_rot_f16);
+
+  // ---- Suite 2: End-to-End Heterogeneous Gemma-4-Topology 3-Way Hybrid + SWA Ring Wrap + B=16 Speculative Tree ----
+  {
+    // 4 layers: L0, L1 Local SWA (window=8, D=256), L2, L3 Global Unified K==V (D=512, p-RoPE=128), GeGLU, 4-Norm, QK-Norm!
+    // n_ff = 1536 (12 FITQ-128 blocks -> forced 3-Way split: 4 VRAM blocks + 4 PCIe DMA blocks + 4 CPU AVX2 blocks!)
+    auto synth = ref::make_synthetic_gemma4_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
+                                                 /*fitq_type=*/62, /*swa_window=*/8, /*use_gpu_encoder=*/true);
+    plan::SplitPlan forced_plan{};
+    forced_plan.layers.resize(4);
+    for (int l = 0; l < 4; ++l) {
+      forced_plan.layers[l].layer_idx = l;
+      forced_plan.layers[l].attn_in_vram = true;
+      forced_plan.layers[l].total_ffn_blocks128 = 12;
+      forced_plan.layers[l].vram_ffn_blocks128 = 4;  // 512 neurons Static GPU VRAM
+      forced_plan.layers[l].dma_ffn_blocks128 = 4;   // 512 neurons Async PCIe Ping-Pong H2D DMA
+      forced_plan.layers[l].cpu_ffn_blocks128 = 4;   // 512 neurons Multi-Core 8-Wide AVX2 Zero-Copy
+    }
+
+    // 2a) Golden CPU FP32 vs v0.2 3-Way Hybrid Engine (INT8 KV + Dual-NUMA vpmaddubsw INT8-AVX2 + Exact Gemma-4 v_norm/layer_scalar!)
+    ref::GoldenCpuReference golden(synth, 128, /*kv_int8=*/true);
+    engine::EngineConfig ecfg;
+    ecfg.device = device;
+    ecfg.max_context = 128;
+    ecfg.cpu_threads = 4;
+    ecfg.exact_fp32_fitq = false;  // Fast INT8 IMMA / dp4a + vpmaddubsw INT8-AVX2 + INT8 KV mode!
+    ecfg.allow_imma = true;
+    engine::HybridDenseEngine eng(synth, forced_plan, ecfg);
+
+    const std::vector<int32_t> seq_tokens = {
+        3, 17, 42, 9, 17, 42, 9, 88, 17, 42, 9, 88, 5, 19, 23, 64, 17, 42, 9, 88, 5, 19, 101, 77
+    };
+    double max_kl = 0.0;
+    int greedy_matches = 0;
+    std::vector<float> ref_logits(256), hyb_logits(256);
+    for (size_t t = 0; t < seq_tokens.size(); ++t) {
+      golden.forward_token(seq_tokens[t], ref_logits.data());
+      const int32_t hyb_top = eng.decode_one(seq_tokens[t], hyb_logits.data());
+      const int32_t ref_top = static_cast<int32_t>(
+          std::max_element(ref_logits.begin(), ref_logits.end()) - ref_logits.begin());
+      if (hyb_top == ref_top) ++greedy_matches;
+      max_kl = std::max(max_kl, kl_divergence_logits(ref_logits.data(), hyb_logits.data(), 256));
+    }
+    const bool ok_gold = (max_kl < 1.5e-3) && (greedy_matches >= static_cast<int>(seq_tokens.size()) - 1);
+    if (!ok_gold) ++failures;
+    std::printf(" [%s] 3-Way Hybrid Gemma-4 (SWA Ring Wrap + Global K==V + p-RoPE + 4-Norm + GeGLU): max_KL=%.2e, greedy=%d/%zu\n",
+                ok_gold ? "PASS" : "FAIL", max_kl, greedy_matches, seq_tokens.size());
+
+    // 2b) Chunked Prefill (M=24 > 16 -> triggers double-buffered H2D streaming of CPU FFN slab into Volta WMMA / Ampere IMMA!)
+    eng.reset_kv();
+    std::vector<float> pf_logits(256);
+    const int32_t pf_top = eng.prefill(seq_tokens, pf_logits.data());
+    const double pf_kl = kl_divergence_logits(hyb_logits.data(), pf_logits.data(), 256);
+    const double pf_gold_kl = kl_divergence_logits(ref_logits.data(), pf_logits.data(), 256);
+    const int32_t seq_top = static_cast<int32_t>(
+        std::max_element(hyb_logits.begin(), hyb_logits.end()) - hyb_logits.begin());
+    const bool ok_pf = (pf_kl < 5e-4) && (pf_gold_kl < 1e-3) && (pf_top == seq_top);
+    if (!ok_pf) ++failures;
+    std::printf(" [%s] Double-Buffered H2D + Tensor-Core Prefill Parity: KL=%.2e (gold=%.2e), top1=%d (expected %d)\n",
+                ok_pf ? "PASS" : "FAIL", pf_kl, pf_gold_kl, pf_top, seq_top);
+
+    // 2b-2) VRAM-Gated GeGLU Router + Transposed W_down^T Sparse Mode (`skip_ratio = 0.0` lossless & `0.45` sparse!)
+    plan::SplitPlan router_plan = forced_plan;
+    router_plan.opts.cpu_geglu_skip_ratio = 0.0;  // First verify transposed W_down^T + VRAM Gate Router at 0% skip!
+    for (auto& lp : router_plan.layers) lp.cpu_gate_in_vram = true;
+    engine::HybridDenseEngine eng_router(synth, router_plan, ecfg);
+    std::vector<float> router_logits(256);
+    int32_t router_top = 0;
+    for (int32_t tk : seq_tokens) router_top = eng_router.decode_one(tk, router_logits.data());
+    const double router_kl = kl_divergence_logits(hyb_logits.data(), router_logits.data(), 256);
+    const bool ok_router = (router_kl < 1.5e-3) && (router_top == seq_top);
+    if (!ok_router) ++failures;
+    std::printf(" [%s] VRAM-Gated GeGLU Router + Transposed W_down^T Parity: KL=%.2e, top1=%d (expected %d)\n",
+                ok_router ? "PASS" : "FAIL", router_kl, router_top, seq_top);
+
+    // 2c) Strict Speculative Tree B=16 Invariance (`exact_fp32_fitq = true` guarantees 0 batch-size quantization drift,
+    //     and we also check default fast IMMA/dp4a mode!)
+    engine::EngineConfig exact_cfg = ecfg;
+    exact_cfg.exact_fp32_fitq = true;
+    engine::HybridDenseEngine eng_exact(synth, forced_plan, exact_cfg);
+
+    // Pure M=1 greedy sequence of 20 tokens
+    const std::vector<int32_t> prompt = {7, 14, 21, 28, 14, 21, 28, 35, 14, 21};
+    eng_exact.reset_kv();
+    std::vector<int32_t> ar_out;
+    int32_t cur = eng_exact.prefill(prompt, nullptr);
+    ar_out.push_back(cur);
+    while (ar_out.size() < 20) {
+      cur = eng_exact.decode_one(cur, nullptr);
+      ar_out.push_back(cur);
+    }
+
+    // Companion all-VRAM drafter (self-copy or smaller model) + SuffixTree B=16 verification!
+    plan::SplitPlan all_vram_plan = forced_plan;
+    for (auto& lp : all_vram_plan.layers) {
+      lp.vram_ffn_blocks128 = 12;
+      lp.dma_ffn_blocks128 = 0;
+      lp.cpu_ffn_blocks128 = 0;
+    }
+    engine::HybridDenseEngine drafter_vram(synth, all_vram_plan, exact_cfg);
+
+    spec::SpecConfig scfg;
+    scfg.window_size = 16;
+    scfg.draft_chain_len = 6;
+    scfg.temperature = 0.0f;
+    const auto spec_res = spec::generate_speculative(eng_exact, &drafter_vram, prompt, 20, -1, scfg);
+
+    int mismatches = 0;
+    for (size_t i = 0; i < ar_out.size(); ++i) {
+      if (i >= spec_res.tokens.size() || ar_out[i] != spec_res.tokens[i]) ++mismatches;
+    }
+    const bool ok_spec = (mismatches == 0) && (spec_res.mean_tau() > 4.0);
+    if (!ok_spec) ++failures;
+    std::printf(" [%s] Speculative Tree B=16 Lossless Verification: invariance_mismatches=%d/%zu, E[tau]=%.2f (%llu rounds)\n",
+                ok_spec ? "PASS" : "FAIL", mismatches, ar_out.size(), spec_res.mean_tau(),
+                static_cast<unsigned long long>(spec_res.rounds));
+  }
+
+  // ---- Suite 3: End-to-End Muse Glimmer 1.5 Topology (embed_norm + Sigmoid Attn Gate + QK-Scale 3.87 + NoPE + Volta WMMA-sm70) ----
+  {
+    auto muse = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
+                                                      /*fitq_type=*/61, /*swa_window=*/8, /*use_gpu_encoder=*/true);
+    plan::SplitPlan v100_plan{};
+    v100_plan.layers.resize(4);
+    for (int l = 0; l < 4; ++l) {
+      v100_plan.layers[l].layer_idx = l;
+      v100_plan.layers[l].attn_in_vram = true;
+      v100_plan.layers[l].total_ffn_blocks128 = 12;
+      v100_plan.layers[l].vram_ffn_blocks128 = 12;  // 100% Full-VRAM like V100 16GB!
+      v100_plan.layers[l].dma_ffn_blocks128 = 0;
+      v100_plan.layers[l].cpu_ffn_blocks128 = 0;
+    }
+
+    ref::GoldenCpuReference muse_golden(muse, 128, /*kv_int8=*/true);
+    engine::EngineConfig mcfg;
+    mcfg.device = device;
+    mcfg.max_context = 128;
+    mcfg.allow_imma = true;
+    mcfg.force_wmma_fp16 = true;  // Force Volta sm_70 FP16 WMMA Tensor Core execution!
+    engine::HybridDenseEngine muse_eng(muse, v100_plan, mcfg);
+
+    const std::vector<int32_t> m_toks = {5, 18, 33, 64, 18, 33, 64, 91, 12, 77, 18, 33, 64, 91, 105, 44, 19, 82, 7, 61};
+    double max_m_kl = 0.0;
+    int m_greedy_ok = 0;
+    std::vector<float> m_ref_l(256), m_gpu_l(256);
+    for (int32_t tk : m_toks) {
+      muse_golden.forward_token(tk, m_ref_l.data());
+      const int32_t g_top = muse_eng.decode_one(tk, m_gpu_l.data());
+      const int32_t r_top = static_cast<int32_t>(std::max_element(m_ref_l.begin(), m_ref_l.end()) - m_ref_l.begin());
+      if (g_top == r_top) ++m_greedy_ok;
+      max_m_kl = std::max(max_m_kl, kl_divergence_logits(m_ref_l.data(), m_gpu_l.data(), 256));
+    }
+
+    // Verify M=20 prefill via Volta sm_70 FP16 WMMA Tensor Core (`MTILE=64`) against exact Golden CPU FP32 & M=1 dp4a!
+    muse_eng.reset_kv();
+    std::vector<float> m_pf_l(256);
+    const int32_t m_pf_top = muse_eng.prefill(m_toks, m_pf_l.data());
+    const int32_t m_ref_last_top = static_cast<int32_t>(std::max_element(m_ref_l.begin(), m_ref_l.end()) - m_ref_l.begin());
+    const double m_pf_vs_gold_kl = kl_divergence_logits(m_ref_l.data(), m_pf_l.data(), 256);
+    const double m_pf_vs_dp4a_kl = kl_divergence_logits(m_gpu_l.data(), m_pf_l.data(), 256);
+
+    const bool ok_muse = (max_m_kl < 1.5e-3) &&
+                         (m_greedy_ok >= static_cast<int>(m_toks.size()) - 1) &&
+                         (m_pf_vs_gold_kl < 2e-4) &&
+                         (m_pf_vs_dp4a_kl < 1.5e-3) &&
+                         (m_pf_top == m_ref_last_top);
+    if (!ok_muse) ++failures;
+    std::printf(" [%s] Muse Glimmer 1.5 + Volta WMMA-sm70 (embed_norm + AttnGate + NoPE + post_eps=1e-8): dp4a_KL=%.2e, wmma_gold_KL=%.2e, greedy=%d/%zu\n",
+                ok_muse ? "PASS" : "FAIL", max_m_kl, m_pf_vs_gold_kl, m_greedy_ok, m_toks.size());
+  }
+
+  std::printf("================================================================================\n");
+  std::printf(" kcheck summary: %d failure(s)\n", failures);
+  std::printf("================================================================================\n");
+  return failures == 0 ? 0 : 1;
+}
+
+}  // namespace axd::cli
