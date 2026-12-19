@@ -89,6 +89,7 @@ add_library(vxdhost STATIC
   src/plan/dense_planner.cpp
   src/kern/cpu_fitq_avx2.cpp
   src/spec/json_grammar.cpp
+  src/spec/prose.cpp
   src/ref/dense_ref.cpp
 )
 target_include_directories(vxdhost PUBLIC src)

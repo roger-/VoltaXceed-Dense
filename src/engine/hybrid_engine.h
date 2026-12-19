@@ -61,6 +61,7 @@ struct SharedHeadView {
   size_t row_bytes = 0;
   int n_vocab = 0;
   int n_embd = 0;
+  bool fitq_sp = false;
 };
 
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;

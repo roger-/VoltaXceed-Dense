@@ -1,16 +1,12 @@
 #pragma once
-// Native Volta `sm_70` / Ampere `sm_86` GPU Block-Diffusion Speculative Drafter (`DFlashDraftModel` & `DFlash2DraftModel`)
-// for VoltaXceed-Dense (`vxd`).
+// Native Volta `sm_70` / Turing `sm_75` / Ampere `sm_86` GPU Block-Diffusion Speculative Drafter
+// (`DFlashDraftModel` & `DFlash2DraftModel`) for VoltaXceed-Dense (`vxd`).
 //
-// Supports BOTH generations of `z-lab/dflash`:
-//   1. `DFlash2DraftModel` (e.g. `meta-models/Muse-Glimmer-1.5-30B-assistant`):
-//      - 5 non-causal (`is_causal = false`) sliding-window (`W = 2048`) layers (`H=6656, FFN=19968, 32Q/8KV`)
-//      - `GroupedDynamicCausalConv` (`kernel_size=2, group_size=16`) bracketing BOTH `self_attn` and `mlp`
-//      - `CandidateSelector` (`rank=256, top_k=16`): two-stage GPU Top-16 + trilinear predecessor/hidden/successor
-//        sequential path walk on GPU supporting both `T = 0.0` greedy and `T > 0` lossless sparse rejection sampling!
-//   2. `DFlashDraftModel` v1 (e.g. `z-lab/gemma-4-31B-it-DFlash`, `Qwen3.5-DFlash`):
-//      - Layers `0..3` causal SWA + Layer `4` bidirectional non-causal full attention.
-//   - Shares target's host `token_embd` (raw unnormalized lookup) and VRAM `d_output_head` (`0` duplicate vocab VRAM!).
+// Volta `sm_70` optimizations ported from VoltaXceed:
+//   - Matrix-level Split-Plane (`FITQ-SP`) + native `mma.sync.aligned.m8n8k4` (`0` weight SMEM, `0` extra VRAM)
+//   - Concatenated `WKV` (`[wk; wv]`) & `GateUp` (`[ffn_gate; ffn_up]`) + fused `RMSNorm/SwiGLU + FWHT128`
+//   - 16-byte aligned Split-Q8 `CandidateSelector` codebooks + 512-thread (`16`-warp) parallel trilinear scorer
+//   - Full-vocab log-sum-exp `row_mass` (`Z_top16 / Z_full`) calibration + multi-branch Rank-2/Rank-3 continuations
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -56,6 +52,30 @@ struct DFlashSpec {
   int conv_proj_dim() const { return 2 * conv_kernel_size * conv_groups(); }
 };
 
+// Rich calibrated multi-branch proposal emitted by the 512-thread DFlash-2 parallel CandidateSelector (< 1 KiB D2H).
+struct DFlashProposal {
+  static constexpr int kMaxDraft = engine::kMaxSpecWindow - 1;  // 31
+  int32_t n_draft = 0;
+
+  // Primary chain (`0 .. n_draft - 1`) + `Z_full`-calibrated confidence probabilities
+  int32_t toks[kMaxDraft] = {};
+  float probs[kMaxDraft] = {};
+
+  // Per-position Rank-2 backup fork + up to 2-step trilinear-conditioned continuations
+  int32_t alt_tok[kMaxDraft] = {};
+  float alt_prob[kMaxDraft] = {};
+  int32_t alt_cont1[kMaxDraft] = {};
+  float alt_cont1_prob[kMaxDraft] = {};
+  int32_t alt_cont2[kMaxDraft] = {};
+  float alt_cont2_prob[kMaxDraft] = {};
+
+  // Root (`pos = 0`) Rank-3 backup fork + 1-step trilinear-conditioned continuation
+  int32_t root_r3_tok = -1;
+  float root_r3_prob = 0.0f;
+  int32_t root_r3_cont1 = -1;
+  float root_r3_cont1_prob = 0.0f;
+};
+
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context);
 
@@ -75,6 +95,7 @@ class DFlashDrafter {
   int selector_top_k() const;
   int committed_len() const;
   double total_draft_ms() const;
+  double last_propose_ms() const;
   uint64_t draft_calls() const;
 
   void reset_kv();
@@ -89,9 +110,8 @@ class DFlashDrafter {
 
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs
-  // to `draft_tokens_out[0 .. verify_size - 2]`.
-  // On DFlash-2 at `temperature > 0.0f`, `sparse_cand_ids_out` and `sparse_cand_probs_out` (`[verify_size - 1, top_k]`)
-  // return the exact Top-K candidate IDs and softmax probabilities `q` for lossless sparse rejection sampling!
+  // to `draft_tokens_out[0 .. verify_size - 2]`, plus optional `DFlashProposal` multi-branch tree proposals
+  // and `T > 0` Top-K candidate softmax probabilities for lossless SpecInfer rejection sampling.
   void propose_block(int32_t root_token,
                      int verify_size,
                      int32_t* draft_tokens_out,
@@ -99,7 +119,8 @@ class DFlashDrafter {
                      float temperature = 0.0f,
                      uint64_t rng_seed = 0,
                      int32_t* sparse_cand_ids_out = nullptr,
-                     float* sparse_cand_probs_out = nullptr);
+                     float* sparse_cand_probs_out = nullptr,
+                     DFlashProposal* proposal_out = nullptr);
 
  private:
   struct Impl;

@@ -956,6 +956,7 @@ int cmd_run(int argc, char** argv) {
       scfg.temperature = temp;
       scfg.extra_eos_ids = extra_eos;
       scfg.grammar = grammar.get();
+      scfg.tokenizer = &tok;
 
       if (reps > 1) {
         scfg.seed = 999;

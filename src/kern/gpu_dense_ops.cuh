@@ -975,7 +975,120 @@ static __global__ void __launch_bounds__(256) k_sublayer_postnorm_residual(
   }
 }
 
-// ---- 7. Final Logit Multiplier + Softcap + Device Argmax per Row ----
+// ---- 7. Final Logit Multiplier + Softcap + Fast Multi-CTA Device Argmax per Row ----
+inline constexpr int kFastArgmaxChunks = 64;
+
+static __global__ void __launch_bounds__(256) k_fast_argmax_stage1(
+    float* __restrict__ logits, int n_vocab, float softcap, float output_multiplier,
+    bool write_scaled_logits,
+    float* __restrict__ part_val, int32_t* __restrict__ part_idx) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  const int chunk_id = static_cast<int>(blockIdx.x);
+  const int m = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  float* row = logits + static_cast<size_t>(m) * n_vocab;
+  float best_v = -1e38f;
+  int32_t best_i = 0x7FFFFFFF;
+  const bool modify_inplace = write_scaled_logits && ((output_multiplier != 1.0f) || (softcap > 0.0f));
+  const int stride = kFastArgmaxChunks * 256;
+
+  if (!modify_inplace && (n_vocab & 3) == 0) {
+    // Pure read-only argmax fast path (softcap * tanh(v * mult / softcap) is strictly monotonic for mult > 0!):
+    // Zero `tanhf()` calls, zero HBM2 stores, 128-bit coalesced `float4` loads across 64 CTAs/row!
+    const int n4 = n_vocab >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (int i4 = chunk_id * 256 + tid; i4 < n4; i4 += stride) {
+      const float4 v4 = __ldg(row4 + i4);
+      const int base = i4 << 2;
+      if (v4.x > best_v || (v4.x == best_v && base + 0 < best_i)) { best_v = v4.x; best_i = base + 0; }
+      if (v4.y > best_v || (v4.y == best_v && base + 1 < best_i)) { best_v = v4.y; best_i = base + 1; }
+      if (v4.z > best_v || (v4.z == best_v && base + 2 < best_i)) { best_v = v4.z; best_i = base + 2; }
+      if (v4.w > best_v || (v4.w == best_v && base + 3 < best_i)) { best_v = v4.w; best_i = base + 3; }
+    }
+  } else {
+    for (int i = chunk_id * 256 + tid; i < n_vocab; i += stride) {
+      float v = row[i] * output_multiplier;
+      if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+      if (modify_inplace) row[i] = v;
+      if (v > best_v || (v == best_v && i < best_i)) {
+        best_v = v;
+        best_i = i;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, mask);
+    const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, mask);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  if (lane == 0) {
+    s_val[warp] = best_v;
+    s_idx[warp] = best_i;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    float v = (lane < 8) ? s_val[lane] : -1e38f;
+    int32_t idx = (lane < 8) ? s_idx[lane] : 0x7FFFFFFF;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+      const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, mask);
+      if (ov > v || (ov == v && oi < idx)) {
+        v = ov;
+        idx = oi;
+      }
+    }
+    if (lane == 0) {
+      const size_t out_off = static_cast<size_t>(m) * kFastArgmaxChunks + chunk_id;
+      part_val[out_off] = v;
+      part_idx[out_off] = (idx == 0x7FFFFFFF) ? 0 : idx;
+    }
+  }
+}
+
+static __global__ void __launch_bounds__(64) k_fast_argmax_stage2(
+    const float* __restrict__ part_val, const int32_t* __restrict__ part_idx,
+    int32_t* __restrict__ argmax_out) {
+  __shared__ float s_val[2];
+  __shared__ int32_t s_idx[2];
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  float v = part_val[static_cast<size_t>(m) * kFastArgmaxChunks + tid];
+  int32_t idx = part_idx[static_cast<size_t>(m) * kFastArgmaxChunks + tid];
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+    const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, mask);
+    if (ov > v || (ov == v && oi < idx)) {
+      v = ov;
+      idx = oi;
+    }
+  }
+  if (lane == 0) {
+    s_val[warp] = v;
+    s_idx[warp] = idx;
+  }
+  __syncthreads();
+  if (tid == 0 && argmax_out) {
+    const float v0 = s_val[0], v1 = s_val[1];
+    const int32_t i0 = s_idx[0], i1 = s_idx[1];
+    argmax_out[m] = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
+  }
+}
+
 static __global__ void __launch_bounds__(256) k_logit_softcap_and_argmax(
     float* __restrict__ logits, int n_vocab, float softcap,
     int32_t* __restrict__ argmax_out,
@@ -1033,6 +1146,28 @@ static __global__ void __launch_bounds__(256) k_logit_softcap_and_argmax(
     }
     if (lane == 0 && argmax_out) argmax_out[m] = idx;
   }
+}
+
+inline void launch_logit_softcap_and_argmax(cudaStream_t stream,
+                                            float* d_logits, int logit_rows, int n_vocab,
+                                            float softcap, int32_t* d_argmax,
+                                            float output_multiplier,
+                                            bool need_scaled_logits,
+                                            float* d_part_val = nullptr,
+                                            int32_t* d_part_idx = nullptr) {
+  if (logit_rows <= 0) return;
+  if (d_part_val != nullptr && d_part_idx != nullptr && n_vocab >= 4096 && output_multiplier > 0.0f) {
+    const dim3 g1(static_cast<unsigned>(kFastArgmaxChunks), static_cast<unsigned>(logit_rows));
+    k_fast_argmax_stage1<<<g1, 256, 0, stream>>>(
+        d_logits, n_vocab, softcap, output_multiplier, need_scaled_logits, d_part_val, d_part_idx);
+    if (d_argmax != nullptr) {
+      k_fast_argmax_stage2<<<static_cast<unsigned>(logit_rows), 64, 0, stream>>>(
+          d_part_val, d_part_idx, d_argmax);
+    }
+    return;
+  }
+  k_logit_softcap_and_argmax<<<static_cast<unsigned>(logit_rows), 256, 0, stream>>>(
+      d_logits, n_vocab, softcap, d_argmax, output_multiplier);
 }
 
 }  // namespace axd::kern::gpu

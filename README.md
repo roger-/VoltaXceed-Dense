@@ -14,8 +14,8 @@ With **`FITQ-128` Recipe A** (`Attn/Head FITQ_T4` `4.125 bpw` + `FFN FITQ_T3P5` 
 | 52-Layer SwiGLU FFN (`gate, up, down`, `19968` dim) | `FITQ_T3P5` (`3.625 bpw`, ~18.6 dB SQNR) | **8.75** |
 | Official 5-Layer **`DFlash-2`** Drafter + `CandidateSelector` | `FITQ_T3P5` + `Q8_0` codebooks + FP16 SWA KV | **1.45** |
 | 32K Context Target KV Cache (`16:1 GQA`, `39` SWA Ring + `13` Global NoPE) | Per-head symmetric `INT8` + `FP16` scale | **0.26** |
-| Activation Workspace & Volta `HMMA.884` Strip Buffer | Volta `sm_70` WMMA FP16 + DP4A scratch | **0.51** |
-| **Total on Single `Tesla V100-SXM2-16GB` (`sm_70`)** | **100% HBM2 Resident (`0.00 GiB` Offload)** | **13.50 / 15.77 GiB** |
+| Activation Workspace & Volta `HMMA.884` Strip Buffer | Volta `sm_70` `m8n8k4` + Strip-Unpack Scratch | **0.26** |
+| **Total on Single `Tesla V100-SXM2-16GB` (`sm_70`)** | **100% HBM2 Resident (`0.00 GiB` Offload)** | **13.51 / 15.51 GiB** |
 
 On 8 GB – 12 GB GPUs (e.g. `RTX 3060 12GB`), `vxd` automatically engages its **3-Way Hardware Overlap Engine** (`Static VRAM || Async PCIe H2D DMA || Dual-NUMA INT8-AVX2`).
 
@@ -29,40 +29,41 @@ Directly measured on **`1× Tesla V100-SXM2-16GB`** (`sm_70`, factory stock `300
 
 | Context Length | Best-of-3 Latency (`ms`) | Pure Prefill Throughput (`tok/s`) |
 |---|---:|---:|
-| **`4K` (`4,096` tokens)** | `3,798.16` | **`1,078.4 tok/s`** |
-| **`16K` (`16,384` tokens)** | `20,743.27` | **`789.8 tok/s`** |
-| **`32K` (`32,768` tokens)** | `46,921.34` | **`698.4 tok/s`** |
+| **`4K` (`4,096` tokens)** | `3,545.12` | **`1,155.4 tok/s`** |
+| **`16K` (`16,384` tokens)** | `17,692.91` | **`926.0 tok/s`** |
+| **`32K` (`32,768` tokens)** | `43,438.15` | **`754.4 tok/s`** |
 
 ### 2. Decode & `DFlash-2` (`B = 16`) Speculative Decoding (`sparkDash` EN + `sparkDash-KO`, Best-of-3)
 
-All `DFlash-2` runs below are **100% Lossless** (`T = 0.0` exact token-for-token greedy match against `M = 1` target; `T = 0.7` exact sparse rejection sampling with Byte-Trie JSON Schema residual renormalization on `json_guided_c1`). Pure `M = 1` AR (`--drafter none`) runs at **`20.49 tok/s`** end-to-end (`26.22 tok/s` / `38.14 ms/tok` steady kernel speedbench).
+All `DFlash-2` runs below are **100% Lossless** (`T = 0.0` exact token-for-token greedy match against `M = 1` target across multi-branch `SpecInfer` trees; `T = 0.7` exact multi-branch residual rejection sampling [`KL == 0`] with Byte-Trie JSON Schema renormalization on `json_guided_c1`). Pure `M = 1` AR (`--drafter none`, `T = 0.0`) runs at **`29.05 – 30.50 tok/s`** end-to-end.
 
 | Benchmark Suite & Domain | **`T = 0.0` Lossless** (`tok/s`) | **`T = 0.0` `E[τ]`** | **`T = 0.7` Lossless** (`tok/s`) | **`T = 0.7` `E[τ]`** | Speedup vs `M=1` AR |
 |---|---:|---:|---:|---:|---:|
-| **`sparkDash` EN — `structured_c1`** | **`113.03`** | `15.88` | **`103.16`** | `15.88` | **`5.52×`** |
-| **`sparkDash` EN — `code_c1` (`binary_search`)** | **`103.47`** | `14.50` | **`94.96`** | `14.50` | **`5.29×`** |
-| **`sparkDash` EN — `json_c1` (Free JSON)** | **`60.33`** | `8.47` | **`71.00`** | `10.58` | **`3.47×`** |
-| **`sparkDash` EN — `json_guided_c1` (Schema-Guided)** | **`59.31`** | `8.47` | **`70.98`** | `10.58` | **`3.46×`** |
-| **`sparkDash` EN — `prose_c1` (Hash-Map)** | **`21.20`** | `2.95` | **`22.16`** | `3.17` | **`1.14×`** |
-| **`sparkDash-KO` — `structured_c1`** | **`112.11`** | `15.88` | **`102.65`** | `15.88` | **`5.47×`** |
-| **`sparkDash-KO` — `code_c1` (`binary_search`)** | **`103.04`** | `14.50` | **`83.04`** | `12.57` | **`5.27×`** |
-| **`sparkDash-KO` — `json_c1` (Free JSON)** | **`60.57`** | `8.47` | **`65.86`** | `9.77` | **`3.21×`** |
-| **`sparkDash-KO` — `json_guided_c1` (Schema-Guided)** | **`59.53`** | `8.47` | **`71.58`** | `10.58` | **`3.49×`** |
-| **`sparkDash-KO` — `prose_c1` (Hash-Map)** | **`14.07`** | `1.95` | **`17.76`** | `2.54` | **`0.91×`** |
+| **`sparkDash` EN — `structured_c1`** | **`288.54`** | `15.88` | **`209.67`** | `15.88` | **`9.46×`** |
+| **`sparkDash` EN — `code_c1` (`binary_search`)** | **`239.85`** | `14.50` | **`188.45`** | `14.50` | **`8.19×`** |
+| **`sparkDash` EN — `json_c1` (Free JSON)** | **`140.38`** | `7.47` | **`146.87`** | `10.58` | **`4.82×`** |
+| **`sparkDash` EN — `json_guided_c1` (Schema-Guided)** | **`136.26`** | `7.47` | **`146.80`** | `10.58` | **`4.81×`** |
+| **`sparkDash` EN — `prose_c1` (Hash-Map)** | **`71.37`** | `3.34` | **`62.95`** | `3.10` | **`2.46×`** |
+| **`sparkDash-KO` — `structured_c1`** | **`255.39`** | `15.88` | **`208.16`** | `15.88` | **`8.37×`** |
+| **`sparkDash-KO` — `code_c1` (`binary_search`)** | **`231.98`** | `14.50` | **`170.66`** | `12.57` | **`7.92×`** |
+| **`sparkDash-KO` — `json_c1` (Free JSON)** | **`152.90`** | `8.47` | **`138.16`** | `9.77` | **`5.01×`** |
+| **`sparkDash-KO` — `json_guided_c1` (Schema-Guided)** | **`146.90`** | `8.47` | **`146.11`** | `10.58` | **`4.82×`** |
+| **`sparkDash-KO` — `prose_c1` (Hash-Map)** | **`50.02`** | `2.31` | **`45.48`** | `2.19` | **`1.72×`** |
 
 ---
 
 ## Key Volta `sm_70` & Engine Architecture Features
 
-- **Volta `sm_70`-Specialized `HMMA.884` Tensor Core & 4-Block Coalesced `FITQ-128` Kernels**:
-  - **`k_fitq_wmma_4blk_m16_sm70` (`M = 2..16` `DFlash-2` Drafting & Verification)**: `512`-thread (`16` warps/CTA, `32` warps/SM on V100 `96 KiB` SMEM, `48` regs/thread, `STACK:0`) Split-K=16 Volta `HMMA.884` kernel where all 16 warps issue simultaneous 4-block (`232–264 B`) coalesced HBM2 bursts (`stage_fitq_bytes_warp` + `decode_4steps_smem`) and execute `16×16×16` FP16→FP32 Tensor Core accumulation.
-  - **4-Block Strip-Unpacked `cuBLAS` `HMMA.884` Prefill + Zero-Spill GQA FlashAttention-2**: `k_unpack_fitq_strip_f16` unpacks 512 weights/warp via 128-bit `uint4` stores into dynamic runtime-loaded `libcublas.so.12` (`cublasGemmEx` `CUDA_R_16F -> CUDA_R_32F`, seamless fallback to built-in `128×128×32` `k_wmma_gemm_f16_sm70`), paired with `STACK:0` vectorized `64×` KV-reuse Tensor Core `k_flash_prefill_wmma_gqa`.
-  - **Barrier-Free `M = 1` 4-Block `dp4a.u32.s32` GEMV**: Independent 32-warp/SM execution (`40` regs/thread, `0` CTA barriers, L1 `__ldg` activation reads).
+- **Volta `sm_70`-Specialized `FITQ-SP8` Super-Tiles & Direct-Register `mma.sync.aligned.m8n8k4` Tensor Core Kernels**:
+  - **`FITQ-SP8` `[8-Row × 1-Block]` 16B-Aligned Warp Super-Tiles (`0` Extra VRAM Bytes)**: Groups every 8 output rows × 1 128-weight block into a contiguous `8 × BB` (`272 – 656 B`) 16B-aligned super-tile (`1.00×` 32B HBM2 sector utilization, collapsing 16 scattered row streams per warp into 1 sequential stream).
+  - **`k_fitq_sp_tc_sm70<FTYPE, NP>` (`M = 1..16` Decode, Drafting & Tree Verify)**: Zero-weight-SMEM, software-pipelined register prefetch ring (`kDepth = 3`), `0x6400` exact integer-to-FP16 conversion, native Volta PTX `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` (`NP = 1` for `M = 1..8` at `3` CTAs/SM, `NP = 2` for `M = 9..16` at `2` CTAs/SM, `STACK:0`), batch-invariant Split-K (`M=1` vs `M=16` diff `== 0.0f`), concatenated `QKVG` & `Gate+Up`, fused `RMSNorm/GLU/Gate + FWHT-128`, 1-launch 52-layer `commit_tree_path`, and 64-CTA parallel `float4` argmax.
+  - **256B Full-Sector Coalesced Strip-Unpack `cuBLAS` `HMMA.884` Prefill + Zero-Spill GQA FlashAttention-2**: `k_unpack_fitq_sp_strip_f16` (`4` CTAs/SM, `STACK:0`) decodes `FITQ-SP8` super-tiles via XOR-swizzled SMEM into 256B full-sector HBM2 burst stores (`0` L2 Read-Modify-Write) feeding `libcublas.so.12` `cublasGemmEx` (`CUDA_R_16F -> CUDA_R_32F`, with built-in `128×128×32` `k_wmma_gemm_f16_sm70` fallback) and `STACK:0` `64×` KV-reuse `k_flash_prefill_wmma_gqa`.
   - Zero `<cuda_bf16.h>` / `__nv_bfloat16` dependency for clean `-DVXD_CUDA_ARCH=70-real` compilation on CUDA 12.8 / 12.9 (`-Werror` clean).
 - **First-Class `Muse-Glimmer-1.5-30B` & `Gemma-4-31B` Support**:
   - Exact `MuseGlimmerTextNormedEmbedding` (`embed_norm` on target while preserving raw unnormalized embeddings for `DFlash-2`), multiplicative sigmoid `attn_gate`, weightless QK-Norm (`qk_scale_factor = 3.87`), `39` SWA (`W = 2048`) + `13` Global `NoPE` layers, `post_norm_eps = 1e-8`, `output_multiplier = 0.196116` + `final_logit_softcap = 20.0`, and `o200k_base` 202K Byte-BPE tokenizer + `<|start|>...<|message|>...<|eot|>` chat template.
-- **Native `DFlash-2` (`DFlash2DraftModel`) & `DFlash v1` Block-Diffusion Speculative Decoding**:
-  - Exact `GroupedDynamicCausalConv` (`prepare` / `finish` around `self_attn` & `mlp`), non-causal sliding-window attention (`W = 2048`), and two-stage GPU Top-16 + trilinear `CandidateSelector` sequential walk (`T = 0.0` exact lossless greedy & `T > 0` lossless sparse rejection sampling).
+- **Native `DFlash-2` (`DFlash2DraftModel`) + `ProseState` & Multi-Branch `SpecInfer` Lossless Tree Verification**:
+  - Always executes `DFlash-2` at its native trained `B = 16` non-causal block-diffusion window (`FITQ-SP8` + Split-Q8 codebooks + full-vocab LSE `row_mass` + 512-thread parallel `k_dflash2_selector_parallel` emitting primary chain + per-position Rank-2 & root Rank-3 branches in `< 1 KiB`).
+  - Live `ProseState` fence/domain detector + `TargetBucketEwma` (`R ∈ {2, 4, 8, 16}`, `NP = 1` vs `NP = 2`) chooses throughput-optimal `(B, L)` cutoffs (`gamma = 1.35` on prose, `1.12` on code/JSON) and packs unused budget slots with Rank-2/Rank-3 backup branches, verified **100% losslessly** at both `T = 0.0` (exact greedy tree walk) and `T > 0` (`SpecInfer` multi-branch residual rejection sampling, `KL == 0`).
 - **Zero-Dependency OpenAI-Compatible HTTP/SSE Server (`vxd serve`)**:
   - `/v1/chat/completions` (streaming SSE & non-streaming JSON), built-in dark-mode Web Playground (`/`), Multi-Turn Zero-Reprefill KV Prefix Reuse, and Byte-Trie JSON Schema Structured Outputs (`response_format: json_schema`).
 

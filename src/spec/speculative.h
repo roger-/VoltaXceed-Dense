@@ -1,15 +1,13 @@
 #pragma once
-// Lossless Speculative Decoding Controller (`T=0.0` Exact Greedy & `T>0` Rejection Sampling)
-// for AmpereXceed-Dense.
+// Lossless Speculative Decoding Controller (`T=0.0` Exact Greedy & `T>0` SpecInfer Multi-Branch Rejection Sampling)
+// for VoltaXceed-Dense (`vxd`).
 //
-// Supports TWO pluggable VRAM-friendly drafting strategies:
-//   1. Companion VRAM-Resident Draft Model (`HybridDenseEngine* drafter`, e.g. Gemma 4 E2B / -it-assistant / Qwen-0.6B):
-//      Runs 100% inside VRAM (`host_pinned_dma_bytes == 0, host_avx2_ram_bytes == 0`) to propose up to `B = 16` tokens
-//      (chain or Top-2 branching tree), then verifies all `B` nodes in ONE 3-Way target forward pass!
-//   2. Zero-VRAM Online Suffix / N-Gram Tree Drafter (`SuffixTreeDrafter`):
-//      Matches context suffixes of length `3..1` against prompt + generated history to build a `B = 16` branching
-//      candidate tree with `0 bytes` of VRAM and `< 20 us` draft overhead (huge wins on code, JSON, structured text!).
-//   (Can also combine BOTH: primary companion draft chain + suffix tree side-branches filling remaining budget up to `M=16`!)
+// Supports:
+//   1. `DFlashDrafter` (`DFlash-2` / `DFlash` v1): Volta `sm_70` block-diffusion drafter with `ProseState`
+//      regime detection, live EWMA hardware bucket-cost optimizer (`cutoff_mode = 2`, `R in {2, 4, 8, 16}`),
+//      and multi-branch Rank-2/Rank-3 trilinear-walked tree packing.
+//   2. Companion VRAM-Resident AR Draft Model (`HybridDenseEngine* companion_drafter`).
+//   3. Zero-VRAM Online Suffix / N-Gram Tree Drafter (`SuffixTreeDrafter`).
 #include <cstdint>
 #include <functional>
 #include <random>
@@ -19,16 +17,18 @@
 #include "engine/hybrid_engine.h"
 #include "spec/dflash_drafter.h"
 #include "spec/json_grammar.h"
+#include "tokenizer/tokenizer.h"
 
 namespace axd::spec {
 
 struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
   int draft_chain_len = 8;   // Depth when using a companion VRAM draft model
-  float temperature = 0.0f;  // 0.0f = strict lossless greedy; > 0.0f = lossless speculative rejection sampling
+  float temperature = 0.0f;  // 0.0f = strict lossless greedy; > 0.0f = lossless SpecInfer rejection sampling
   uint64_t seed = 42;
-  std::vector<int32_t> extra_eos_ids;          // Additional stop tokens (e.g. `<turn|>` = 106 on Gemma 4)
+  std::vector<int32_t> extra_eos_ids;          // Additional stop tokens (e.g. `<|eot|>`, `<turn|>`)
   const JsonSchemaGrammar* grammar = nullptr;  // Optional Grammar-Guided JSON Schema constraint
+  const tok::Tokenizer* tokenizer = nullptr;   // Optional tokenizer enabling VoltaXceed `ProseState` detector
   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
@@ -56,17 +56,32 @@ class SuffixTreeDrafter {
   void reset(std::span<const int32_t> prompt);
   void append(int32_t tok);
 
-  // Builds an adaptive candidate tree of up to `max_nodes` (`<= 32`), rooted at `root_token` (index 0).
-  // Matches `6-gram .. 2-gram` context suffixes (never noisy `1-gram`), sizing `M` to `NR = 4` hardware tiles
-  // (`M = 1` if no >=2-gram match; `M <= 4` on 2-gram; `M <= 8` on >=3-gram; single linear chain when `linear_only`).
   engine::TreeWindow draft_tree(int32_t root_token, int max_nodes, bool linear_only = false) const;
 
  private:
   std::vector<int32_t> history_;
 };
 
-// Generates `max_new_tokens` losslessly using 3-Way Hybrid Target Engine + DFlash Block-Diffusion Drafter
-// (or Companion AR Drafter) + Adaptive Suffix Tree!
+// Lossless SpecInfer Multi-Branch Tree Rejection Sampler (`T > 0`, Miao et al. ASPLOS 2024 Theorem 3.1).
+// Guarantees exact target distribution (`KL == 0.0`) for arbitrary trees combining a stochastic primary child
+// (`node_stoch_step[m] >= 0`) and any number of deterministic point-mass backup branches (`node_stoch_step[m] < 0`).
+void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
+                                  const float* target_logits,
+                                  int V,
+                                  float temperature,
+                                  const int32_t* node_stoch_step,
+                                  const int32_t* sparse_ids,
+                                  const float* sparse_probs,
+                                  int sel_top_k,
+                                  const float* dense_chain_probs,
+                                  int early_reject_leaf_node,
+                                  int early_reject_step,
+                                  int max_accept_draft,
+                                  const std::function<bool(int32_t)>& is_stop_tok,
+                                  std::mt19937_64& rng,
+                                  std::vector<int32_t>& accepted_nodes,
+                                  int32_t& bonus_tok);
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,

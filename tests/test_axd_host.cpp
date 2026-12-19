@@ -9,10 +9,13 @@
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
+#include "kern/fitq_sp.cuh"
 #include "spec/json_grammar.h"
+#include "spec/prose.h"
 #include "tokenizer/tokenizer.h"
 #if defined(AXD_HAVE_CUDA)
 #include "server/openai_server.h"
+#include "spec/speculative.h"
 #endif
 
 namespace {
@@ -247,6 +250,77 @@ void test_json_schema_grammar() {
   std::printf(" [PASS] Byte-Trie JSON Schema Grammar (UTF-8 Hangul byte splits + additionalProperties:false)\n");
 }
 
+void test_fitq_sp_roundtrip_and_prose_detector() {
+  // 1) Bit-exact FITQ-SP Split-Plane concat pack + row unpack across all 6 FITQ tiers (58..63)
+  const int K = 256;
+  const int nb = K / 128;
+  const int N0 = 5, N1 = 7, N = N0 + N1;
+  std::mt19937 rng(777);
+  std::normal_distribution<float> nd(0.0f, 0.25f);
+  std::vector<float> f0(static_cast<size_t>(N0 * K)), f1(static_cast<size_t>(N1 * K));
+  for (float& v : f0) v = nd(rng);
+  for (float& v : f1) v = nd(rng);
+
+  for (uint32_t tp : {58u, 59u, 60u, 61u, 62u, 63u}) {
+    const size_t rb = vx::quant::row_bytes(tp, K);
+    std::vector<uint8_t> q0(static_cast<size_t>(N0) * rb), q1(static_cast<size_t>(N1) * rb);
+    for (int r = 0; r < N0; ++r) vx::quant::encode_fitq128_host_test(tp, f0.data() + r * K, K, q0.data() + r * rb);
+    for (int r = 0; r < N1; ++r) vx::quant::encode_fitq128_host_test(tp, f1.data() + r * K, K, q1.data() + r * rb);
+
+    std::vector<uint8_t> sp(static_cast<size_t>(N) * rb);
+    const std::pair<const uint8_t*, int> segs[2] = {{q0.data(), N0}, {q1.data(), N1}};
+    axd::kern::fitq_sp::pack_fitq_concat_sp(tp, segs, rb, sp.data(), nb);
+
+    std::vector<uint8_t> row_out(rb);
+    bool exact = true;
+    for (int r = 0; r < N; ++r) {
+      axd::kern::fitq_sp::unpack_fitq_row_sp(tp, sp.data(), N, nb, r, row_out.data());
+      const uint8_t* exp_row = (r < N0) ? (q0.data() + r * rb) : (q1.data() + (r - N0) * rb);
+      if (std::memcmp(row_out.data(), exp_row, rb) != 0) exact = false;
+    }
+    AXD_EXPECT(exact, "FITQ-SP pack_fitq_concat_sp + unpack_fitq_row_sp is 100% bit-exact");
+  }
+
+  // 2) VoltaXceed ProseState classifier across English, Korean Hangul, Fenced Code, and JSON braces
+  axd::tok::VocabConfig vc;
+  vc.model = "llama";
+  vc.tokens = {"<pad>", "<bos>", "<eos>", "<unk>",
+               "\xE2\x96\x81" "Hash", "\xE2\x96\x81" "tables", "\xE2\x96\x81" "provide", "\xE2\x96\x81" "fast",
+               "\xE2\x96\x81" "lookup", ".",
+               "\xE2\x96\x81\xED\x95\xB4\xEC\x8B\x9C",
+               "\xE2\x96\x81\xED\x85\x8C\xEC\x9D\xB4\xEB\xB8\x94",
+               "\xE2\x96\x81\xEC\x84\xA4\xEB\xAA\x85",
+               "```", "python", "\n", "{", "}", "\"k\":", "|"};
+  vc.scores.assign(vc.tokens.size(), -1.0f);
+  vc.types = {3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  vc.bos_id = 1;
+  vc.eos_id = 2;
+  axd::tok::Tokenizer tok(vc);
+  auto ptab = axd::spec::ProseTable::from_tokenizer(tok);
+
+  axd::spec::ProseState ps_en(ptab);
+  for (int i = 0; i < 20; ++i) ps_en.push(4 + (i % 6));
+  AXD_EXPECT(ps_en.prose(), "English natural prose classified as prose() == true");
+
+  axd::spec::ProseState ps_ko(ptab);
+  for (int i = 0; i < 20; ++i) ps_ko.push(10 + (i % 3));
+  AXD_EXPECT(ps_ko.prose(), "Korean Hangul natural prose classified as prose() == true");
+
+  ps_en.push(13);  // ```
+  ps_en.push(14);  // python (completes backtick run -> enters fence)
+  AXD_EXPECT(!ps_en.prose(), "Fenced code block immediately switches prose() == false");
+  ps_en.push(13);  // ```
+  ps_en.push(15);  // \n (completes closing backtick run -> exits fence)
+  AXD_EXPECT(ps_en.prose(), "Closing code fence restores prose() == true");
+
+  ps_ko.push(16);  // {
+  AXD_EXPECT(!ps_ko.prose(), "Open JSON brace depth > 0 switches prose() == false");
+  ps_ko.push(17);  // }
+  AXD_EXPECT(ps_ko.prose(), "Closing JSON brace restores prose() == true");
+
+  std::printf(" [PASS] FITQ-SP 6-Tier Concat Roundtrip & VoltaXceed ProseState (EN/KO/Fence/JSON)\n");
+}
+
 #if defined(AXD_HAVE_CUDA)
 void test_openai_server_protocol_and_chat() {
   // 1) JSON DOM parse & dump roundtrip (nested JSON Schema + Hangul UTF-8 + integer preservation)
@@ -322,6 +396,89 @@ void test_openai_server_protocol_and_chat() {
 
   std::printf(" [PASS] OpenAI HTTP/SSE JSON DOM, Gemma 4 Multi-Turn Prefix Template & StopSequenceFilter\n");
 }
+
+void test_specinfer_multibranch_unbiasedness() {
+  // Verify Theorem 3.1 exact target distribution (`KL == 0`) on a 5-node hybrid multi-branch tree:
+  //   node 0 (root) -> child 1 (stochastic primary), child 2 (deterministic Rank-2) -> child 4 (det cont), child 3 (det Rank-3)
+  const int V = 6;
+  axd::engine::TreeWindow tree;
+  tree.tokens = {0, 1, 2, 3, 4};
+  tree.parent = {-1, 0, 0, 0, 2};
+  const int32_t node_stoch[5] = {-1, 0, -1, -1, -1};
+
+  const float logits[5 * V] = {
+      // node 0: true P proportional to varied logits
+      1.10f, 1.45f, 1.30f, 0.95f, 0.40f, -0.20f,
+      // node 1
+      0.20f, 0.80f, 1.50f, 0.10f, -0.30f, 0.60f,
+      // node 2 (has det child 4)
+      -0.10f, 0.50f, 0.30f, 1.10f, 1.40f, 0.00f,
+      // node 3
+      0.50f, 0.40f, 0.30f, 0.20f, 0.10f, 0.00f,
+      // node 4
+      0.00f, 0.10f, 0.20f, 0.30f, 0.40f, 0.50f,
+  };
+  const float temp = 0.7f;
+  // Intentionally miscalibrated Top-3 draft probabilities at step 0 (overestimates tok 1, underestimates tok 2 & 3!):
+  const int32_t sparse_ids[3] = {1, 2, 5};
+  const float sparse_probs[3] = {0.62f, 0.13f, 0.25f};
+
+  auto exact_softmax = [&](const float* row) {
+    std::vector<double> p(V);
+    double mx = -1e30, s = 0.0;
+    for (int i = 0; i < V; ++i) mx = std::max(mx, static_cast<double>(row[i]) / temp);
+    for (int i = 0; i < V; ++i) { p[i] = std::exp(static_cast<double>(row[i]) / temp - mx); s += p[i]; }
+    for (int i = 0; i < V; ++i) p[i] /= s;
+    return p;
+  };
+  const auto p0_true = exact_softmax(logits + 0 * V);
+  const auto p2_true = exact_softmax(logits + 2 * V);
+
+  std::mt19937_64 rng(20261219ULL);
+  std::uniform_real_distribution<double> u01(0.0, 1.0);
+  const int trials = 80000;
+  std::vector<int> cnt_step1(V, 0);
+  std::vector<int> cnt_after_node2(V, 0);
+  int node2_visits = 0;
+  std::vector<int32_t> acc;
+
+  for (int t = 0; t < trials; ++t) {
+    // Draw primary child token `c1 ~ sparse_probs` just like k_dflash2_selector_parallel!
+    double r = u01(rng);
+    int32_t c1 = sparse_ids[2];
+    if (r < sparse_probs[0]) c1 = sparse_ids[0];
+    else if (r < sparse_probs[0] + sparse_probs[1]) c1 = sparse_ids[1];
+    tree.tokens[1] = c1;
+    // Ensure deterministic backup siblings under root are distinct from sampled `c1`:
+    tree.tokens[2] = (c1 != 2) ? 2 : 0;
+    tree.tokens[3] = (c1 != 3 && tree.tokens[2] != 3) ? 3 : 4;
+
+    int32_t bonus = -1;
+    axd::spec::verify_specinfer_tree_sample(
+        tree, logits, V, temp, node_stoch, sparse_ids, sparse_probs, 3, nullptr,
+        -1, -1, 10, [](int32_t) { return false; }, rng, acc, bonus);
+
+    const int32_t first_out = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+    ++cnt_step1[static_cast<size_t>(first_out)];
+    if (acc.size() >= 2 && acc[1] == 2) {
+      ++node2_visits;
+      const int32_t second_out = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+      ++cnt_after_node2[static_cast<size_t>(second_out)];
+    }
+  }
+
+  double max_err0 = 0.0, max_err2 = 0.0;
+  for (int i = 0; i < V; ++i) {
+    max_err0 = std::max(max_err0, std::fabs(static_cast<double>(cnt_step1[i]) / trials - p0_true[i]));
+    if (node2_visits > 2000) {
+      max_err2 = std::max(max_err2, std::fabs(static_cast<double>(cnt_after_node2[i]) / node2_visits - p2_true[i]));
+    }
+  }
+  AXD_EXPECT(max_err0 < 0.008 && node2_visits > 3000 && max_err2 < 0.015,
+             "SpecInfer Multi-Branch Tree Rejection Sampling is strictly lossless (empirical TV -> 0)");
+  std::printf(" [PASS] SpecInfer Multi-Branch Tree T=0.7 Unbiasedness (80K trials: max_TV0=%.4f, backup_rescues=%d, max_TV2=%.4f)\n",
+              max_err0, node2_visits, max_err2);
+}
 #endif
 
 }  // namespace
@@ -334,8 +491,10 @@ int main() {
     test_dual_tokenizer();
     test_avx2_fitq_pool_invariance();
     test_json_schema_grammar();
+    test_fitq_sp_roundtrip_and_prose_detector();
 #if defined(AXD_HAVE_CUDA)
     test_openai_server_protocol_and_chat();
+    test_specinfer_multibranch_unbiasedness();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

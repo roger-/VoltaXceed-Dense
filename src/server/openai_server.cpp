@@ -1469,6 +1469,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   scfg.seed = seed;
   scfg.extra_eos_ids = extra_eos_ids_;
   scfg.grammar = grammar.get();
+  scfg.tokenizer = &tok_;
   scfg.reuse_prefix_len = static_cast<int>(lcp);
   scfg.preserve_kv_on_exit = true;
   scfg.on_token = [&](int32_t tok_id) -> bool {
