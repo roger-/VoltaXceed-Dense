@@ -374,7 +374,8 @@ std::string escape_muse_text(std::string_view s) {
 
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
-                                 bool enable_thinking) {
+                                 bool enable_thinking,
+                                 std::string_view reasoning_effort) {
   std::string out;
   if (family == model::Family::MuseGlimmer) {
     size_t idx = 0;
@@ -383,6 +384,17 @@ std::string format_chat_messages(model::Family family,
       sys_instructions = escape_muse_text(messages[0].content);
       idx = 1;
     }
+    const char* strength = "8";
+    if (reasoning_effort == "xhigh") strength = "512";
+    else if (reasoning_effort == "high") strength = "256";
+    else if (reasoning_effort == "medium") strength = "32";
+    else if (reasoning_effort == "low") strength = "8";
+    else if (reasoning_effort == "none" || reasoning_effort == "off") {
+      strength = "8";
+      enable_thinking = false;
+    } else if (enable_thinking) {
+      strength = "8";
+    }
     out += "<|start|>system<|message|>"
            "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
            "Knowledge cutoff: 2026-02-28.";
@@ -390,7 +402,9 @@ std::string format_chat_messages(model::Family family,
       out += "\n\n";
       out += sys_instructions;
     }
-    out += enable_thinking ? "\n\nReasoning strength: 256." : "\n\nReasoning strength: 8.";
+    out += "\n\nReasoning strength: ";
+    out += strength;
+    out += ".";
     out += "\n\nUse the appropriate recipient for each message:\n\n"
            "- \"self\": private reasoning and tool planning.\n"
            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
@@ -1297,9 +1311,19 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         std::chrono::steady_clock::now().time_since_epoch().count());
   }
 
-  bool enable_thinking = false;
+  const bool is_muse = (target_.spec().family == model::Family::MuseGlimmer);
+  bool enable_thinking = is_muse;
+  std::string reasoning_effort = is_muse ? "low" : "";
+  if (const JsonValue* re = body.find("reasoning_effort"); re && re->is_string() && !re->str.empty()) {
+    reasoning_effort = re->str;
+    enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+  }
   if (const JsonValue* ctk = body.find("chat_template_kwargs"); ctk && ctk->is_object()) {
-    if (const JsonValue* et = ctk->find("enable_thinking")) enable_thinking = et->as_bool(false);
+    if (const JsonValue* re = ctk->find("reasoning_effort"); re && re->is_string() && !re->str.empty()) {
+      reasoning_effort = re->str;
+      enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+    }
+    if (const JsonValue* et = ctk->find("enable_thinking")) enable_thinking = et->as_bool(enable_thinking);
   } else if (const JsonValue* reas = body.find("enable_thinking"); reas && reas->is_bool()) {
     enable_thinking = reas->b;
   }
@@ -1345,7 +1369,8 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     }
   }
 
-  const std::string formatted_prompt = format_chat_messages(target_.spec().family, messages, enable_thinking);
+  const std::string formatted_prompt =
+      format_chat_messages(target_.spec().family, messages, enable_thinking, reasoning_effort);
   const std::vector<int32_t> prompt_ids = tok_.encode(formatted_prompt);
   if (prompt_ids.empty()) {
     send_json_error(csock, 400, "Bad Request", "Encoded prompt is empty");

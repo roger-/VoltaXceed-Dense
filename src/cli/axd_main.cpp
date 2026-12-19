@@ -157,8 +157,8 @@ void print_usage() {
       "      Native GPU-accelerated mixed-tier FITQ-128 GGUF converter.\n"
       "  vxd run --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
       "          [--prompt \"...\" | --prompt-file <sparkdash.json>] [--chat|--no-chat]\n"
-      "          [--max-tokens 128] [--ctx 8192] [--temp 0.0] [--reps 1]\n"
-      "          [--relax 0.30] [--relax-prose 0.10] [--no-relax] [--geglu-skip 0.0] [--device 0]\n"
+      "          [--reasoning-effort low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 8192]\n"
+      "          [--temp 0.0] [--reps 1] [--relax 0.30] [--relax-prose 0.10] [--no-relax] [--device 0]\n"
       "      Run end-to-end Full-VRAM / 3-Way Hybrid + DFlash-2 Speculative inference / sparkDash benchmark.\n"
       "  vxd serve --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
       "            [--host 127.0.0.1] [--port 8080] [--ctx 8192] [--spec-m 16]\n"
@@ -794,7 +794,13 @@ int cmd_run(int argc, char** argv) {
   bool no_relax = false;
   bool explicit_relax_prose = false;
   bool kv_q8 = true;
-  int chat_mode = -1;  // -1 = auto (ON for Gemma4 instruct), 0 = raw prompt, 1 = wrap chat template
+  int chat_mode = -1;  // -1 = auto (ON for MuseGlimmer & Gemma4 instruct), 0 = raw prompt, 1 = wrap chat template
+  std::string reasoning_effort = "low";  // Official MuseGlimmer `to=self` default (`low`=8, `medium`=32, `high`=256, `xhigh`=512, `none`=`to=user`)
+  if (const char* env_re = std::getenv("VXD_REASONING_EFFORT"); env_re && env_re[0] != '\0') {
+    reasoning_effort = env_re;
+  } else if (const char* env_th = std::getenv("VXD_CHAT_THINK"); env_th && env_th[0] != '\0' && std::atoi(env_th) == 0) {
+    reasoning_effort = "none";
+  }
 
   for (int i = 2; i < argc; ++i) {
     std::string_view a = argv[i];
@@ -822,6 +828,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--kv-f16") kv_q8 = false;
     else if (a == "--chat") chat_mode = 1;
     else if (a == "--no-chat") chat_mode = 0;
+    else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
     else vx::fail("axd run: unknown argument '{}'", a);
   }
   if (const char* nr = std::getenv("VXD_NO_RELAX"); nr && *nr && std::atoi(nr) != 0) {
@@ -986,11 +993,11 @@ int cmd_run(int argc, char** argv) {
         if (bound.spec.family == axd::model::Family::MuseGlimmer &&
             formatted.find("<|start|>") == std::string::npos) {
           std::vector<axd::server::ChatMessage> msgs = {{"user", formatted, ""}};
-          const bool think_on = [] {
-            const char* s = std::getenv("VXD_CHAT_THINK");
-            return s && *s && std::atoi(s) != 0;
-          }();
-          formatted = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/think_on);
+          // Official MuseGlimmer uses `to=self` reasoning (`low`=8..`xhigh`=512); auto-switch to direct `to=user`
+          // only when a Byte-Trie JSON Schema grammar requires byte 0 to begin with JSON (`{`/`[`) or `none` is set.
+          const bool think_on = c.json_schema.empty() && (reasoning_effort != "none") && (reasoning_effort != "off");
+          formatted = axd::server::format_chat_messages(
+              axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/think_on, reasoning_effort);
         } else if (bound.spec.family == axd::model::Family::Gemma4 &&
                    formatted.find("<|turn>") == std::string::npos) {
           formatted = "<|turn>user\n" + formatted + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";

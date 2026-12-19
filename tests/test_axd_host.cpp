@@ -377,11 +377,28 @@ void test_openai_server_protocol_and_chat() {
   AXD_EXPECT(p2.starts_with(expected_prefix),
              "Gemma 4 Turn-2 prompt preserves Turn-1 prompt + assistant response as an exact byte/token prefix!");
 
-  // 2b) Multi-turn Muse Glimmer 1.5 chat template prefix-exactness invariant
-  const std::string mp1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, false);
-  const std::string mp2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn2, false);
+  // 2b) Multi-turn Muse Glimmer 1.5 chat template prefix-exactness invariant (both `to=user` & official `to=self` reasoning)
+  const std::string mp1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, false, "none");
+  const std::string mp2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn2, false, "none");
   AXD_EXPECT(mp2.starts_with(mp1 + assistant_reply + "<|eot|>"),
-             "Muse Glimmer 1.5 Turn-2 prompt preserves Turn-1 prompt + assistant response + <|eot|> as exact prefix!");
+             "Muse Glimmer 1.5 Turn-2 (to=user) prompt preserves Turn-1 prompt + assistant response + <|eot|> as exact prefix!");
+
+  const std::string r_thought = "Need standard O(log n) binary search.";
+  std::vector<axd::server::ChatMessage> muse_think_t2 = {
+      {"user", "Write binary_search", ""},
+      {"assistant", assistant_reply, r_thought},
+      {"user", "Explain complexity", ""},
+  };
+  const std::string mt1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "low");
+  const std::string mt2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, muse_think_t2, true, "low");
+  AXD_EXPECT(mt1.find("Reasoning strength: 8.") != std::string::npos &&
+                 mt1.ends_with("<|start|>assistant to=self<|message|>"),
+             "Muse Glimmer 1.5 official to=self low reasoning uses strength 8 and to=self header");
+  AXD_EXPECT(mt2.starts_with(mt1 + r_thought + "<|eom|><|start|>assistant to=user<|message|>" + assistant_reply + "<|eot|>"),
+             "Muse Glimmer 1.5 Turn-2 (to=self) preserves Turn-1 prompt + reasoning + reply as exact KV prefix!");
+  const std::string mt_xh = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "xhigh");
+  AXD_EXPECT(mt_xh.find("Reasoning strength: 512.") != std::string::npos,
+             "Muse Glimmer 1.5 xhigh reasoning maps to strength 512");
 
   // 3) Streaming StopSequenceFilter holdback across partial multi-chunk stop prefixes
   axd::server::StopSequenceFilter sf({"END_TURN", "\n---\n"});

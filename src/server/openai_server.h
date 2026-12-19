@@ -79,10 +79,12 @@ struct ChatMessage {
   std::string reasoning_content;
 };
 
-// Formats multi-turn chat messages according to the target model family (`Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
+// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
+// For `MuseGlimmer`, `reasoning_effort` accepts `"low"` (8), `"medium"` (32), `"high"` (256), `"xhigh"` (512), or `"none"` (direct `to=user`).
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
-                                 bool enable_thinking = false);
+                                 bool enable_thinking = false,
+                                 std::string_view reasoning_effort = "");
 
 // Streaming string stop-sequence holdback filter:
 // Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,

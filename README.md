@@ -29,32 +29,29 @@ Directly measured on **`1× Tesla V100-SXM2-16GB`** (`sm_70`, factory stock `300
 
 | Context Length | **`All-VTQ_T4` (`4.125 bpw`, `22.33 dB`)** | **`FITQ-128` (`3.73 bpw`)** |
 |---|---:|---:|
-| **`4K` (`4,096` tokens)** | **`1,259.4 tok/s`** (`3,252.3 ms`) | **`1,155.4 tok/s`** (`3,545.1 ms`) |
-| **`16K` (`16,384` tokens)** | **`1,099.0 tok/s`** (`14,908.0 ms`) | **`926.0 tok/s`** (`17,692.9 ms`) |
-| **`32K` (`32,768` tokens)** | **`938.0 tok/s`** (`34,934.7 ms`) | **`754.4 tok/s`** (`43,438.2 ms`) |
+| **`4K` (`4,096` tokens)** | **`1,260.4 tok/s`** (`3,249.9 ms`) | **`1,155.4 tok/s`** (`3,545.1 ms`) |
+| **`16K` (`16,384` tokens)** | **`1,099.7 tok/s`** (`14,898.9 ms`) | **`926.0 tok/s`** (`17,692.9 ms`) |
+| **`32K` (`32,768` tokens)** | **`944.6 tok/s`** (`34,689.4 ms`) | **`754.4 tok/s`** (`43,438.2 ms`) |
 
 ### 2. Decode & `DFlash-2` (`B = 16`) Speculative Decoding (`sparkDash` EN + `sparkDash-KO`, Best-of-3)
 
 - **Pure AR (`M = 1`, `--drafter none`, `T = 0.0`)**: **`34.79 – 38.01 tok/s`** (`All-VTQ_T4 4.125 bpw`: `structured 38.01`, `code 34.92`, `prose 34.79 tok/s`, power-cool `k_vtq_qp_m1_f16dot_sm70`) and `29.05 – 30.50 tok/s` (`FITQ 3.73 bpw`).
-- **100% Strict Lossless (`--no-relax`)**: Bit-exact greedy (`T = 0.0`, verified identical to `Pure AR M=1` and `VXD_DISABLE_CUDA_GRAPH=1`, with race-free sequential ascending Global-KV multi-branch commit and zero-waste Volta `m8`/`m16` Top-16 free-slot tree packing) and exact multi-branch `SpecInfer` residual rejection sampling (`T = 0.7`, `KL == 0`, with Byte-Trie JSON Schema renormalization + lossless Grammar Jump-Forward on `json_guided_c1`).
-- **Default Adaptive Relaxed Acceptance (`--relax 0.30 --relax-prose 0.10`, `T = 0.0`)**: Ported 1:1 from `VoltaXceed` (`VXD_ADAPTIVE_RELAX=1` + GPU Top-20 `verify_relaxed` with zero full-vocab D2H + Hangul-aware `ProseState`). Auto-bypasses (`rel=0`, bit-exact!) on high-hit domains (`structured`, `code`), while lifting `EN Prose` to **`92.29 tok/s`** (`2.65×` AR) and `KO Prose` to **`64.50 tok/s`**. Disabled automatically under `--no-relax`, `T > 0`, or active JSON Schema grammar.
-- **Official `to=self` Reasoning Mode (`VXD_CHAT_THINK=1`, Lossless `T = 0.0`)**: `Muse-Glimmer-1.5-30B` & `DFlash-2` default to reasoning traces (`to=self`); enabling `VXD_CHAT_THINK=1` lifts 100% lossless prose throughput to **`99.22 tok/s`** (`E[τ]=3.85`, EN) and **`90.07 tok/s`** (`E[τ]=3.85`, KO, **+67%** over direct `to=user` mode).
+- **Official `Muse-Glimmer-1.5` `to=self` Reasoning Default (`--reasoning-effort low|medium|high|xhigh`, default `low` = strength `8`)**: Matches Meta's official `chat_template.jinja` (`to=self` reasoning trace -> `<|eom|>` -> `to=user` response, `max=256 tok`), automatically switching to direct `to=user` on Byte-Trie JSON Schema grammar (`json_guided_c1` / `response_format: json_schema`). Pass `--reasoning-effort none` to force direct `to=user` (`EN structured 340.30`, `EN code 227.83`, `EN prose 71.99`, `KO prose 53.96 tok/s` lossless).
+- **100% Strict Lossless (`--no-relax`)**: Bit-exact greedy (`T = 0.0`, race-free sequential ascending Global-KV multi-branch commit + zero-waste Volta `m8`/`m16` Top-16 free-slot tree packing) and exact multi-branch `SpecInfer` residual rejection sampling (`T = 0.7`, `KL == 0`).
+- **Default Adaptive Relaxed Acceptance (`--relax 0.30 --relax-prose 0.10`, `T = 0.0`)**: Ported 1:1 from `VoltaXceed` (`VXD_ADAPTIVE_RELAX=1` + GPU Top-20 `verify_relaxed` + Hangul-aware `ProseState`), lifting `EN Prose` to **`96.69 tok/s`** (`2.78×` AR, `E[τ]=4.47`) and `KO Prose` to **`65.32 tok/s`** (`E[τ]=3.00`). Automatically disabled under `--no-relax`, `T > 0`, or active JSON Schema grammar.
 
-| Benchmark Suite & Domain (`to=user`) | **`VTQ_T4` Lossless `T=0.0`** (`E[τ]`) | **`VTQ_T4` Lossless `T=0.7`** (`E[τ]`) | **`VTQ_T4` Adaptive Relax `T=0.0`** (`E[τ]`, `rel`) | **`FITQ 3.73` Lossless `T=0.0`** (`E[τ]`) |
+| Benchmark Suite & Domain (`All-VTQ_T4`, Official `to=self` `low`, `256 tok`) | **Lossless `T=0.0`** (`E[τ]`) | **Lossless `T=0.7`** (`E[τ]`) | **Adaptive Relax `T=0.0`** (`E[τ]`, `rel`) | **Direct `to=user` Lossless `T=0.0`** (`128 tok`) |
 |---|---:|---:|---:|---:|
-| **`sparkDash` EN — `structured_c1`** | **`340.30 tok/s`** (`15.88`) | **`243.85 tok/s`** (`15.88`) | **`333.53 tok/s`** (`15.88`, `rel=0`) | `288.54 tok/s` (`15.88`) |
-| **`sparkDash` EN — `code_c1`** | **`227.83 tok/s`** (`10.58`) | **`224.67 tok/s`** (`14.50`) | **`219.86 tok/s`** (`10.58`, `rel=0`) | `239.85 tok/s` (`14.50`)* |
-| **`sparkDash` EN — `json_c1` (Free)** | **`134.78 tok/s`** (`5.77`) | **`143.09 tok/s`** (`8.47`) | **`146.43 tok/s`** (`7.47`, `rel=3`) | `140.38 tok/s` (`7.47`) |
-| **`sparkDash` EN — `json_guided_c1`** | **`147.68 tok/s`** (`6.68`) | **`150.48 tok/s`** (`9.07`) | _(strict lossless grammar)_ | `136.26 tok/s` (`7.47`) |
-| **`sparkDash` EN — `prose_c1`** | **`71.99 tok/s`** (`2.76`) | **`66.23 tok/s`** (`2.95`) | **`92.29 tok/s`** (`3.97`, `rel=15`) | `71.37 tok/s` (`3.34`) |
-| **`sparkDash-KO` — `structured_c1`** | **`299.43 tok/s`** (`15.88`) | **`239.00 tok/s`** (`15.88`) | **`290.37 tok/s`** (`15.88`, `rel=0`) | `255.39 tok/s` (`15.88`) |
-| **`sparkDash-KO` — `code_c1`** | **`173.59 tok/s`** (`9.07`) | **`160.17 tok/s`** (`9.77`) | **`180.61 tok/s`** (`9.77`, `rel=2`) | `231.98 tok/s` (`14.50`) |
-| **`sparkDash-KO` — `json_c1` (Free)** | **`139.50 tok/s`** (`7.47`) | **`159.93 tok/s`** (`9.77`) | **`187.57 tok/s`** (`9.77`, `rel=5`) | `152.90 tok/s` (`8.47`) |
-| **`sparkDash-KO` — `json_guided_c1`** | **`135.25 tok/s`** (`7.47`) | **`173.72 tok/s`** (`10.58`) | _(strict lossless grammar)_ | `146.90 tok/s` (`8.47`) |
-| **`sparkDash-KO` — `prose_c1`** | **`53.96 tok/s`** (`2.19`) | **`50.58 tok/s`** (`2.23`) | **`64.50 tok/s`** (`2.82`, `rel=15`) | `50.02 tok/s` (`2.31`) |
-| **`to=self` Reasoning (`EN` / `KO` `prose_c1`)** | **`99.22 / 90.07 tok/s`** (`3.85 / 3.85`) | — | — | — |
-
-_\* On `EN code_c1`, `FITQ 3.73` emits `<|eot|>` at token 88 (6 rounds); over the identical first 6 rounds (`def binary_search`), `All-VTQ_T4` achieves **`E[τ] = 14.83`** vs `FITQ 3.73`'s `14.50`._
+| **`sparkDash` EN — `structured_c1`** | **`264.27 tok/s`** (`12.14`) | **`215.72 tok/s`** (`14.17`) | **`262.22 tok/s`** (`12.75`, `rel=1`) | `340.30 tok/s` (`15.88`) |
+| **`sparkDash` EN — `code_c1`** | **`155.50 tok/s`** (`6.71`) | **`135.60 tok/s`** (`8.23`) | **`192.95 tok/s`** (`9.81`, `rel=3`) | `227.83 tok/s` (`10.58`) |
+| **`sparkDash` EN — `json_c1` (Free)** | **`148.90 tok/s`** (`7.29`) | **`124.70 tok/s`** (`7.50`) | **`171.48 tok/s`** (`9.11`, `rel=10`) | `134.78 tok/s` (`5.77`) |
+| **`sparkDash` EN — `json_guided_c1`** *(auto `to=user`)* | **`141.01 tok/s`** (`7.29`) | **`159.13 tok/s`** (`9.81`) | _(strict lossless grammar)_ | `147.68 tok/s` (`6.68`) |
+| **`sparkDash` EN — `prose_c1`** | **`89.70 tok/s`** (`3.92`) | **`76.16 tok/s`** (`3.59`) | **`96.69 tok/s`** (`4.47`, `rel=14`) | `71.99 tok/s` (`2.76`) |
+| **`sparkDash-KO` — `structured_c1`** | **`199.41 tok/s`** (`9.81`) | **`204.93 tok/s`** (`13.42`) | **`235.14 tok/s`** (`12.14`, `rel=1`) | `299.43 tok/s` (`15.88`) |
+| **`sparkDash-KO` — `code_c1`** | **`136.20 tok/s`** (`6.54`) | **`139.62 tok/s`** (`8.23`) | **`146.06 tok/s`** (`7.50`, `rel=5`) | `173.59 tok/s` (`9.07`) |
+| **`sparkDash-KO` — `json_c1` (Free)** | **`116.26 tok/s`** (`5.43`) | **`117.79 tok/s`** (`7.08`) | **`143.71 tok/s`** (`7.50`, `rel=8`) | `139.50 tok/s` (`7.47`) |
+| **`sparkDash-KO` — `json_guided_c1`** *(auto `to=user`)* | **`144.13 tok/s`** (`7.73`) | **`180.64 tok/s`** (`11.59`) | _(strict lossless grammar)_ | `135.25 tok/s` (`7.47`) |
+| **`sparkDash-KO` — `prose_c1`** | **`59.33 tok/s`** (`2.60`) | **`56.37 tok/s`** (`2.60`) | **`65.32 tok/s`** (`3.00`, `rel=17`) | `53.96 tok/s` (`2.19`) |
 
 ---
 
@@ -130,11 +127,11 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 \
   --reps 3 --device 0
 
-# 3. Run CLI / sparkDash benchmark with DFlash-2 B=16 (default Adaptive Relax; pass --no-relax for 100% strict lossless):
+# 3. Run CLI / sparkDash benchmark with DFlash-2 B=16 (official to=self low default + Adaptive Relax; pass --no-relax for 100% strict lossless):
 ./build-sm70/vxd run \
   --model muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
-  --ctx 32768 --max-tokens 256 --temp 0.0 \
+  --ctx 32768 --max-tokens 256 --temp 0.0 --reasoning-effort low \
   --prompt "Write a lock-free ring buffer in modern C++20:"
 
 # 4. Launch OpenAI-compatible HTTP/SSE server + Web UI:
