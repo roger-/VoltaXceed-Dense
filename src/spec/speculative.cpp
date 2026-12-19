@@ -1067,33 +1067,61 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             const double branch_scale = greedy ? 1.0 : 0.35;
             constexpr double kMinBranchEv = 0.002;
 
-            // Gentle live overconfidence calibration (`cal_alpha`): activates ONLY when the drafter is genuinely
-            // overconfident (`ema_pred_p0 >= 0.72` while empirical `R1` acceptance lags by `>= 0.08`, e.g. EN Prose
-            // `0.80` vs `0.59`), gently reallocating slots to Root `r2..r16` without starving low-P0 KO Prose or Code!
+            // Dual-regime live overconfidence calibration (100% lossless!):
+            // 1) High-p0 regime (`ema_pred_p0 >= 0.72`, e.g. EN Prose `0.80` vs `0.59`): gentle linear `cal_alpha`
+            //    (preserves long primary chains while lightly boosting Root `r2..r16`).
+            // 2) Low-p0 / Low-hit regime (`ema_pred_p0 < 0.72 && ema_true_hit0 < 0.54`, e.g. KO Prose `0.66` vs `0.47`):
+            //    power-law `p^cal_exp` preserves near-certain tokens (`0.98^1.82 = 0.964`) while shifting uncertain
+            //    mid/low-p0 rounds to wide Root `r2..r16` & Step-1 branches without touching EN Prose / Code / Structured!
             double cal_alpha = 1.0;
+            double cal_exp = 1.0;
             double root_br_boost = 1.0;
-            if (greedy && eff_relax_r <= 0.0f && cal_obs >= 2 &&
-                ema_pred_p0 >= 0.72 && (ema_pred_p0 - ema_true_hit0) >= 0.08) {
-              const double raw_ratio = ema_true_hit0 / std::max(0.25, ema_pred_p0);
-              cal_alpha = std::clamp(raw_ratio, 0.76, 1.0);
-              const double p0_raw = clamp_prob_d(cand_probs[0]);
-              const double p0_cal = std::clamp(p0_raw * cal_alpha, 0.25, 0.98);
-              const double miss_cal = std::max(0.05, 1.0 - p0_cal);
-              double sum_br_raw = 0.0;
-              for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
-                if (df_prop.root_rank_tok[rk] < 0) break;
-                sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
-              }
-              if (sum_br_raw > 1e-6) {
-                root_br_boost = std::clamp((miss_cal * 0.75) / sum_br_raw, 1.0, 2.2);
+            double step1_br_boost = 1.0;
+            if (greedy && eff_relax_r <= 0.0f && cal_obs >= 2 && (ema_pred_p0 - ema_true_hit0) >= 0.08) {
+              if (ema_pred_p0 >= 0.72) {
+                const double raw_ratio = ema_true_hit0 / std::max(0.25, ema_pred_p0);
+                cal_alpha = std::clamp(raw_ratio, 0.76, 1.0);
+                const double p0_raw = clamp_prob_d(cand_probs[0]);
+                const double p0_cal = std::clamp(p0_raw * cal_alpha, 0.25, 0.98);
+                const double miss_cal = std::max(0.05, 1.0 - p0_cal);
+                double sum_br_raw = 0.0;
+                for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
+                  if (df_prop.root_rank_tok[rk] < 0) break;
+                  sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
+                }
+                if (sum_br_raw > 1e-6) {
+                  root_br_boost = std::clamp((miss_cal * 0.75) / sum_br_raw, 1.0, 2.2);
+                }
+              } else if (ema_pred_p0 >= 0.40 && ema_true_hit0 < 0.54) {
+                const double p_e = std::clamp(ema_pred_p0, 0.25, 0.72);
+                const double h_e = std::clamp(ema_true_hit0, 0.12, p_e - 0.01);
+                cal_exp = std::clamp(std::log(h_e) / std::log(p_e), 1.0, 2.2);
+                const double p0_raw = clamp_prob_d(cand_probs[0]);
+                const double p0_cal = std::clamp(std::pow(p0_raw, cal_exp), 0.15, 0.985);
+                const double miss_cal = std::max(0.05, 1.0 - p0_cal);
+                double sum_br_raw = 0.0;
+                for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
+                  if (df_prop.root_rank_tok[rk] < 0) break;
+                  sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
+                }
+                if (sum_br_raw > 1e-6) {
+                  root_br_boost = std::clamp((miss_cal * 0.90) / sum_br_raw, 1.0, 3.0);
+                }
+                step1_br_boost = std::clamp(1.0 + (cal_exp - 1.0) * 0.65, 1.0, 1.8);
               }
             }
+            const double br_gamma = (cal_exp > 1.15) ? 1.0 : gamma;
+
+            auto cal_prob = [&](float p_raw) -> double {
+              const double p = clamp_prob_d(p_raw);
+              return (cal_exp > 1.0) ? std::clamp(std::pow(p, cal_exp), 1e-6, 0.995)
+                                     : std::clamp(p * cal_alpha, 1e-6, 0.995);
+            };
 
             std::array<double, engine::kMaxSpecWindow> reach{};
             reach[0] = 1.0;
             for (int s = 0; s < K_valid; ++s) {
-              const double ps = std::clamp(clamp_prob_d(cand_probs[static_cast<size_t>(s)]) * cal_alpha, 1e-6, 0.995);
-              reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * ps;
+              reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * cal_prob(cand_probs[static_cast<size_t>(s)]);
             }
 
             struct BranchFam {
@@ -1122,9 +1150,11 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
               if (has_grammar && !cfg.grammar->is_token_allowed(gs0, t0)) return;
               const double eff_p0 = (p_step == 0 && root_br_boost > 1.0)
                                         ? std::min(0.85, std::pow(clamp_prob_d(p0), 0.70) * root_br_boost)
-                                        : clamp_prob_d(p0);
+                                        : ((p_step == 1 && step1_br_boost > 1.0)
+                                               ? std::min(0.75, std::pow(clamp_prob_d(p0), 0.80) * step1_br_boost)
+                                               : clamp_prob_d(p0));
               const double pq0 = reach[static_cast<size_t>(p_step)] * clamp_prob_d(eff_p0 * branch_scale);
-              const double ev0 = std::pow(pq0, gamma);
+              const double ev0 = std::pow(pq0, br_gamma);
               if (!allow_low_ev && ev0 < kMinBranchEv) return;
 
               BranchFam bf;
@@ -1136,8 +1166,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
               if (t1 >= 0 && !is_stop_tok(t1) &&
                   (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[0], t1))) {
-                const double pq1 = pq0 * std::clamp(clamp_prob_d(p1) * cal_alpha, 1e-6, 0.995);
-                const double ev1 = std::pow(pq1, gamma);
+                const double pq1 = pq0 * cal_prob(p1);
+                const double ev1 = std::pow(pq1, br_gamma);
                 if (allow_low_ev || ev1 >= kMinBranchEv) {
                   bf.tok[1] = t1;
                   bf.ev[1] = ev1;
@@ -1146,8 +1176,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
                   if (t2 >= 0 && !is_stop_tok(t2) &&
                       (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[1], t2))) {
-                    const double pq2 = pq1 * std::clamp(clamp_prob_d(p2) * cal_alpha, 1e-6, 0.995);
-                    const double ev2 = std::pow(pq2, gamma);
+                    const double pq2 = pq1 * cal_prob(p2);
+                    const double ev2 = std::pow(pq2, br_gamma);
                     if (allow_low_ev || ev2 >= kMinBranchEv) {
                       bf.tok[2] = t2;
                       bf.ev[2] = ev2;
@@ -1212,7 +1242,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             for (int bi = 0; bi < n_cb; ++bi) {
               const int B = cand_buckets[bi];
               const int L_max = std::min(K_valid, B - 1);
-              const int L_min = (B >= 8 && L_max >= 3 && reach[1] >= 0.25) ? 3 : 1;
+              const int L_min = (cal_exp > 1.15 && reach[2] < 0.25)
+                                    ? ((B >= 8 && L_max >= 2 && reach[1] >= 0.25) ? 2 : 1)
+                                    : ((B >= 8 && L_max >= 3 && reach[1] >= 0.25) ? 3 : 1);
               for (int L = L_min; L <= L_max; ++L) {
                 double e_tau = 1.0;
                 for (int s = 0; s < L; ++s) {

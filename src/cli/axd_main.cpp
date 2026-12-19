@@ -140,7 +140,7 @@ LoadedPrompt load_prompt_case(const std::string& path) {
 
 void print_usage() {
   std::printf(
-      "VoltaXceed-Dense (`vxd` v0.1.0) - Volta sm_70 (V100 16GB/32GB) & Ampere sm_86 VTQ/FITQ + DFlash-2 + Vision Engine\n"
+      "VoltaXceed-Dense (`vxd` v0.1.1) - Volta sm_70 (V100 16GB/32GB) & Ampere sm_86 VTQ/FITQ + DFlash-2 + Vision Engine\n"
       "\n"
       "Commands:\n"
       "  vxd probe\n"

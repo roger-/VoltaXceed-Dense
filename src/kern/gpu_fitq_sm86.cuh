@@ -304,6 +304,140 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
   }
 }
 
+// Fused PostNorm + Residual Add + Next Sublayer RMSNorm + In-Register BS=128/2x64 FWHT Rotation (`D % 128 == 0`):
+// Eliminates 104 separate kernel launches & 104 global `d_x` read roundtrips per 52-layer step (d_x stays L1-hot!).
+static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
+    float* __restrict__ res, int ldr,
+    const float* __restrict__ sub, int lds,
+    const float* __restrict__ post_w, float post_eps,
+    const float* __restrict__ layer_scalar,
+    const float* __restrict__ next_w, float next_eps,
+    int D, bool add_unit_offset,
+    float* __restrict__ y_opt, int ldy,
+    FitqAct128* __restrict__ xq,
+    float* __restrict__ x_rot_fp32,
+    float* __restrict__ x_sum_fp32,
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false) {
+  __shared__ float warp_sums[8];
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  float* res_m = res + static_cast<size_t>(m) * ldr;
+  const float* sub_m = sub + static_cast<size_t>(m) * lds;
+  float* ym = y_opt ? (y_opt + static_cast<size_t>(m) * ldy) : nullptr;
+  const float l_scale = layer_scalar ? layer_scalar[0] : 1.0f;
+  const int D4 = D >> 2;
+
+  float inv_post = 1.0f;
+  if (post_w) {
+    float sq_p = 0.0f;
+    const float4* s4 = reinterpret_cast<const float4*>(sub_m);
+    for (int i = tid; i < D4; i += 256) {
+      const float4 gv = __ldg(s4 + i);
+      sq_p += gv.x * gv.x + gv.y * gv.y + gv.z * gv.z + gv.w * gv.w;
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sq_p += __shfl_xor_sync(0xFFFFFFFFu, sq_p, mask);
+    if (lane == 0) warp_sums[warp] = sq_p;
+    __syncthreads();
+    if (warp == 0) {
+      float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
+      if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + post_eps);
+    }
+    __syncthreads();
+    inv_post = warp_sums[0];
+  }
+
+  // Pass 2: Update `res_m` in-place AND simultaneously accumulate `sq_next` for the next sublayer's RMSNorm!
+  float sq_n = 0.0f;
+  float4* r4 = reinterpret_cast<float4*>(res_m);
+  const float4* s4 = reinterpret_cast<const float4*>(sub_m);
+  if (post_w) {
+    const float4* pw4 = reinterpret_cast<const float4*>(post_w);
+    for (int i = tid; i < D4; i += 256) {
+      const float4 rv = r4[i];
+      const float4 gv = __ldg(s4 + i);
+      const float4 wv = __ldg(pw4 + i);
+      const float nx = add_unit_offset ? (1.0f + wv.x) : wv.x;
+      const float ny = add_unit_offset ? (1.0f + wv.y) : wv.y;
+      const float nz = add_unit_offset ? (1.0f + wv.z) : wv.z;
+      const float nw = add_unit_offset ? (1.0f + wv.w) : wv.w;
+      const float x0 = (rv.x + gv.x * (inv_post * nx)) * l_scale;
+      const float x1 = (rv.y + gv.y * (inv_post * ny)) * l_scale;
+      const float x2 = (rv.z + gv.z * (inv_post * nz)) * l_scale;
+      const float x3 = (rv.w + gv.w * (inv_post * nw)) * l_scale;
+      r4[i] = make_float4(x0, x1, x2, x3);
+      sq_n += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    }
+  } else {
+    for (int i = tid; i < D4; i += 256) {
+      const float4 rv = r4[i];
+      const float4 gv = __ldg(s4 + i);
+      const float x0 = (rv.x + gv.x) * l_scale;
+      const float x1 = (rv.y + gv.y) * l_scale;
+      const float x2 = (rv.z + gv.z) * l_scale;
+      const float x3 = (rv.w + gv.w) * l_scale;
+      r4[i] = make_float4(x0, x1, x2, x3);
+      sq_n += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+    }
+  }
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) sq_n += __shfl_xor_sync(0xFFFFFFFFu, sq_n, mask);
+  if (lane == 0) warp_sums[warp] = sq_n;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
+    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + next_eps);
+  }
+  __syncthreads();
+
+  // Pass 3: `res_m` is L1-hot in this exact CTA -> apply `next_w` + FWHT-128/2x64 directly into `x_rot_f16`!
+  const float inv_next = warp_sums[0];
+  const int nb = D >> 7;
+  for (int b = warp; b < nb; b += 8) {
+    const int base = b * 128 + lane * 4;
+    const float4 xv = *reinterpret_cast<const float4*>(res_m + base);
+    float v0, v1, v2, v3;
+    if (next_w) {
+      const float4 wv = __ldg(reinterpret_cast<const float4*>(next_w + base));
+      v0 = xv.x * (inv_next * (add_unit_offset ? (1.0f + wv.x) : wv.x));
+      v1 = xv.y * (inv_next * (add_unit_offset ? (1.0f + wv.y) : wv.y));
+      v2 = xv.z * (inv_next * (add_unit_offset ? (1.0f + wv.z) : wv.z));
+      v3 = xv.w * (inv_next * (add_unit_offset ? (1.0f + wv.w) : wv.w));
+    } else {
+      v0 = xv.x * inv_next; v1 = xv.y * inv_next; v2 = xv.z * inv_next; v3 = xv.w * inv_next;
+    }
+    if (ym && ((ldy & 3) == 0)) *reinterpret_cast<float4*>(ym + base) = make_float4(v0, v1, v2, v3);
+    else if (ym) { ym[base] = v0; ym[base + 1] = v1; ym[base + 2] = v2; ym[base + 3] = v3; }
+    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+  }
+}
+
+inline void launch_postnorm_res_and_fitq_act(
+    cudaStream_t stream,
+    float* d_res, int ldr,
+    const float* d_sub, int lds,
+    const float* d_post_w, float post_eps,
+    const float* d_layer_scalar,
+    const float* d_next_w, float next_eps,
+    int M, int D, bool add_unit_offset,
+    float* d_y_opt, int ldy,
+    FitqAct128* d_xq, float* d_x_rot_fp32, float* d_x_sum_fp32,
+    __half* d_x_rot_f16, bool vtq_r64 = false) {
+  if (M <= 0 || D <= 0) return;
+  k_postnorm_res_and_rmsnorm_rot128<<<M, 256, 0, stream>>>(
+      d_res, ldr, d_sub, lds, d_post_w, post_eps, d_layer_scalar,
+      d_next_w, next_eps, D, add_unit_offset, d_y_opt, ldy,
+      d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64);
+}
+
 // Fused GeGLU / SwiGLU + In-Register BS=128/2x64 FWHT Rotation + FP16 / INT8 Activation Prep (`n_slice % 128 == 0`):
 static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     const float* __restrict__ gate,
@@ -2466,7 +2600,6 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
                                         const __half* d_x_rot_qp_f16, int M,
                                         const OutSeg4& out_segs, bool accumulate) {
   static bool attrs_init = false;
-  constexpr size_t smem_m16 = sizeof(vtq_gpu::VtqQpTcM16Smem<VTYPE>);
   if (!attrs_init) {
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, true>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
@@ -2492,21 +2625,12 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    if (smem_m16 > 48 * 1024) {
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
-    }
     attrs_init = true;
   }
 
   // Batch-invariant Split-K `S` for `M >= 2` depends ONLY on `(N, K, sms)` -> guarantees `M=2..8` vs `M=16` diff == `0.0f`!
-  // Target `3 * sms` (`240` CTAs on V100 -> `S = 3` on `N=6656` wo/down, eliminating 40% SM tail-wave idle!).
+  // Target `2 * sms` (`160` CTAs on `n_tiles_64` -> `S = 2` on `N=6656` wo/down = `208` m16 / `416` m8 CTAs = 0.87 waves,
+  // `S = 1` on `N=8704` QKV+Gate -> zero 1.13-wave tail & zero Split-K reduction overhead!).
   const int sms = current_device_sms();
   const int n_tiles_64 = (N + 63) / 64;
   const int n_tiles_32 = (N + 31) / 32;
@@ -2515,12 +2639,12 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   int S = 1;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
-  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 3 * sms) {
+  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 2 * sms) {
     const auto sc = get_volta_splitk_scratch();
     if (sc.d_ws && sc.d_cnt) {
-      const int target_ctas = (nb >= 32) ? (3 * sms) : (2 * sms);
+      const int target_ctas = (nb >= 32) ? (2 * sms) : (2 * sms);
       S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
-                    std::max(1, (target_ctas + n_tiles_64 - 1) / std::max(1, n_tiles_64))});
+                    std::max(1, (target_ctas + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
       d_ws = sc.d_ws;
       d_cnt = sc.d_cnt;
     }
@@ -2587,19 +2711,19 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     } else {
       if (S <= 1) {
         if (aligned8) {
-          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_64, 256, smem_m16, stream>>>(
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_64, 256, 0, stream>>>(
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
         } else {
-          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, false><<<n_tiles_64, 256, smem_m16, stream>>>(
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, false><<<n_tiles_64, 256, 0, stream>>>(
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
         }
       } else {
         const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
         if (aligned8) {
-          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, true><<<grid, 256, smem_m16, stream>>>(
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, true><<<grid, 256, 0, stream>>>(
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
         } else {
-          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false><<<grid, 256, smem_m16, stream>>>(
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false><<<grid, 256, 0, stream>>>(
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
         }
       }

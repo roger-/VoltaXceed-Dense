@@ -1023,12 +1023,12 @@ struct alignas(16) VtqQpTcM8Smem {
   static constexpr int kChunkBlks = 4;                  // 4 * 128 = 512 cols per barrier
   static constexpr int kTokStrideU4 = kChunkBlks * 16 + 1;  // 65 uint4 -> 0 bank conflicts on LDS.128!
   vx::quant::vtq::VtqSmemCb cb;
-  uint4 x_u4[8][kTokStrideU4];  // 8.3 KiB -> 6 CTAs/SM = 50 KiB <= 96 KiB Volta SMEM!
+  uint4 x_u4[8][kTokStrideU4];  // 8.3 KiB -> 6 CTAs/SM = 50 KiB <= 96 KiB Volta SMEM (46 KiB L1!)
   int is_last_split;
 };
 
 // Fast `M = 2..8` (`NP = 1`) Zero-L1-Thrash SMEM-X + 240B `VtqSmemCb` (`3x LDS.128`) 2-Deep Pipelined Quadpair `m8n8k4` Kernel:
-// Cooperatively stages `x_rot_qp_f16` once per 4 warps (eliminating 8-way strided L1 misses on `K=19968`) at full `6 CTAs/SM`!
+// Cooperatively stages `x_rot_qp_f16` once per 4 warps (eliminating 8-way strided L1 misses on `K=19968`) at optimal `6 CTAs/SM`!
 template <int VTYPE, typename OutSegT, bool SPLIT_K = true, bool ALIGNED = true>
 __global__ void __launch_bounds__(128, 6) k_vtq_qp_tc_m8_sm70(
     const uint8_t* __restrict__ weight_qp, int N, int K,
@@ -1072,7 +1072,6 @@ __global__ void __launch_bounds__(128, 6) k_vtq_qp_tc_m8_sm70(
     const uint8_t* tail_base = (!ALIGNED && !fast_qp && row0 < N)
                                    ? (weight_qp + static_cast<size_t>(full_rows >> 3) * nb * TB)
                                    : nullptr;
-    (void)BB;
     (void)tail_base;
 
     for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
@@ -1084,7 +1083,7 @@ __global__ void __launch_bounds__(128, 6) k_vtq_qp_tc_m8_sm70(
         vtq_qp_load_raw<VTYPE>(rg_base + static_cast<size_t>(b0) * TB, lane, j, r_cur);
       }
 
-      // 8 tokens x 64 uint4 = 512 uint4 / 128 threads = 4 coalesced loads per thread (0 division, 0 L1 thrash!):
+      // 8 tokens x 64 uint4 = 512 uint4 / 128 threads = 4 coalesced loads/thread (0 division!):
 #pragma unroll
       for (int st = 0; st < 4; ++st) {
         const int idx = st * 128 + tid;
@@ -1254,15 +1253,16 @@ __global__ void __launch_bounds__(128, 6) k_vtq_qp_tc_m8_sm70(
 
 template <int VTYPE>
 struct alignas(16) VtqQpTcM16Smem {
-  static constexpr int kChunkBlks = 6;
-  static constexpr int kTokStrideU4 = kChunkBlks * 16 + 1;
+  static constexpr int kChunkBlks = 6;                      // 6 * 128 = 768 cols/barrier (33% fewer barriers, 0 division!)
+  static constexpr int kTokStrideU4 = kChunkBlks * 16 + 1;  // 97 uint4 -> 0 bank conflicts on LDS.128!
   vx::quant::vtq::VtqSmemCb cb;
-  uint4 x_u4[16][kTokStrideU4];
+  uint4 x_u4[16][kTokStrideU4];  // 24.8 KiB -> 3 CTAs/SM = 75.2 KiB <= 96 KiB Volta SMEM!
   int is_last_split;
 };
 
-// High-Throughput `M = 9..16` (`NP = 2`) 256-Thread (`64` rows/CTA, `3 CTAs/SM = 24 warps/SM`, `REG:80, STACK:0`)
-// 240B `VtqSmemCb` (`3x LDS.128`) + 2-Deep HBM2-Pipelined + SMEM-Shared-X + `1x 0x6000` Quadpair `m8n8k4` Kernel:
+// High-Throughput `M = 9..16` (`NP = 2`) 256-Thread (`64` rows/CTA, `3 CTAs/SM = 24 warps/SM`, `REG:72, STACK:0`)
+// `kChunkBlks=6` Zero-Division Warp-Coalesced SMEM-X (2 tok/warp x 3 coalesced loads = 0 division!)
+// + 2-Deep HBM2-Pipelined + Sequential Single-`sub[8]` Low-Reg-Pressure Quadpair `m8n8k4` Kernel:
 template <int VTYPE, typename OutSegT, bool SPLIT_K = true, bool ALIGNED = true>
 __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
     const uint8_t* __restrict__ weight_qp, int N, int K,
@@ -1273,9 +1273,7 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
   static constexpr int kChunkBlks = VtqQpTcM16Smem<VTYPE>::kChunkBlks;
-
-  extern __shared__ __align__(16) uint8_t raw_vtq_m16_smem[];
-  auto& sm = *reinterpret_cast<VtqQpTcM16Smem<VTYPE>*>(raw_vtq_m16_smem);
+  __shared__ VtqQpTcM16Smem<VTYPE> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1291,6 +1289,9 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
   const int nb = K >> 7;
   const int tile = static_cast<int>(blockIdx.x);
   if (tile * 64 >= N) return;
+  const int full_rows = N & ~7;
+  (void)BB;
+  (void)full_rows;
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
   const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
   const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
@@ -1301,13 +1302,11 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
   float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
   if (b_start < b_end) {
-    const int full_rows = N & ~7;
     const bool fast_qp = ALIGNED ? (row0 < N) : (row0 + 8 <= full_rows);
     const uint8_t* rg_base = fast_qp ? (weight_qp + static_cast<size_t>(row0 >> 3) * nb * TB) : nullptr;
     const uint8_t* tail_base = (!ALIGNED && !fast_qp && row0 < N)
                                    ? (weight_qp + static_cast<size_t>(full_rows >> 3) * nb * TB)
                                    : nullptr;
-    (void)BB;
     (void)tail_base;
 
     for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
@@ -1319,15 +1318,18 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
         vtq_qp_load_raw<VTYPE>(rg_base + static_cast<size_t>(b0) * TB, lane, j, r_cur);
       }
 
-      for (int idx = tid; idx < 16 * (kChunkBlks * 16); idx += 256) {
-        const int tok = idx / (kChunkBlks * 16);
-        const int ku4 = idx - tok * (kChunkBlks * 16);
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (tok < M && ku4 < valid_u4) {
-          v = __ldg(reinterpret_cast<const uint4*>(
-                        x_rot_qp_f16 + static_cast<size_t>(tok) * K + b0 * 128) + ku4);
+      // 8 warps x 2 tokens/warp = 16 tokens; 96 uint4/tok = 3 coalesced warp loads/tok (ZERO division!):
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int tok = warp * 2 + p;
+        const uint4* x_tok = reinterpret_cast<const uint4*>(
+            x_rot_qp_f16 + static_cast<size_t>(tok) * K + b0 * 128);
+        const bool tok_ok = (tok < M);
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+          const int ku4 = c * 32 + lane;
+          sm.x_u4[tok][ku4] = (tok_ok && ku4 < valid_u4) ? __ldg(x_tok + ku4) : make_uint4(0u, 0u, 0u, 0u);
         }
-        sm.x_u4[tok][ku4] = v;
       }
       __syncthreads();
 
@@ -1341,9 +1343,9 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
           vtq_qp_decode_raw_cb<VTYPE>(r_cur, sm.cb, d, mw);
           const float sa = __shfl_sync(0xFFFFFFFFu, d, rr);
           const float sb = __shfl_sync(0xFFFFFFFFu, d, rr + 2);
-
           const uint4* xp0 = &sm.x_u4[j][bl * 16 + q * 4];
           const uint4* xp1 = &sm.x_u4[8 + j][bl * 16 + q * 4];
+
           {
             float sub[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -1463,7 +1465,6 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
   if constexpr (!SPLIT_K) {
     (void)S; (void)split_ws; (void)split_cnt;
     if (q == 0) {
-      // Resolve `OutSeg4` only twice (for `r0` and `r2`) -> saves 14 duplicated pointer chains (`STACK: 0`!)
       const int r_pair[2] = {row0 + ra, row0 + ra + 2};
       const int c_base = (lane & 2);
       auto store_row = [&](int r, float v0, float v1, float v4, float v5,
