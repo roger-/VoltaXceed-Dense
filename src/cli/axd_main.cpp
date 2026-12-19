@@ -23,6 +23,7 @@
 #include "probe/probe.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 #include "ref/dense_ref.h"
 #include "tokenizer/tokenizer.h"
 
@@ -30,6 +31,7 @@
 #include "cli/axd_kcheck.h"
 #include "engine/hybrid_engine.h"
 #include "quant/fitq_encoder_128.h"
+#include "quant/vtq_encoder_sm70.h"
 #include "server/openai_server.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
@@ -44,10 +46,16 @@ uint32_t parse_type_name(std::string_view s) {
   if (s == "FITQ_T3P5" || s == "T3P5" || s == "3.6") return static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
   if (s == "FITQ_T4" || s == "T4" || s == "4.1") return static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   if (s == "FITQ_T5" || s == "T5" || s == "5.1") return static_cast<uint32_t>(vx::GgmlType::FITQ_T5);
+  if (s == "VTQ_T2") return static_cast<uint32_t>(vx::GgmlType::VTQ_T2);
+  if (s == "VTQ_T2P5") return static_cast<uint32_t>(vx::GgmlType::VTQ_T2P5);
+  if (s == "VTQ_T3") return static_cast<uint32_t>(vx::GgmlType::VTQ_T3);
+  if (s == "VTQ_T3P5") return static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5);
+  if (s == "VTQ_T4") return static_cast<uint32_t>(vx::GgmlType::VTQ_T4);
+  if (s == "VTQ_T5") return static_cast<uint32_t>(vx::GgmlType::VTQ_T5);
   if (s == "Q8_0") return static_cast<uint32_t>(vx::GgmlType::Q8_0);
   if (s == "F16") return static_cast<uint32_t>(vx::GgmlType::F16);
   if (s == "BF16") return static_cast<uint32_t>(vx::GgmlType::BF16);
-  vx::fail("Unknown quantization type '{}' (expected FITQ_T2..FITQ_T5, Q8_0, F16, BF16)", s);
+  vx::fail("Unknown quantization type '{}' (expected FITQ_T2..T5, VTQ_T2..T5, Q8_0, F16, BF16)", s);
 }
 
 struct LoadedPrompt {
@@ -275,6 +283,9 @@ axd::ref::RawDenseWeights build_fast_physical_footprint_weights(const axd::model
     if (vx::quant::fitq::is_fitq(static_cast<int>(tp))) {
       double sqnr = 0.0;
       (void)fitq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
+    } else if (vx::quant::vtq::is_vtq(static_cast<int>(tp))) {
+      double sqnr = 0.0;
+      (void)vtq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
     } else {
       std::memset(seed_q.data(), 0, seed_q.size());
     }
@@ -718,20 +729,36 @@ int cmd_quantize(int argc, char** argv) {
         const int64_t n_blks = (static_cast<int64_t>(rn) * ncols) / 128;
         out_buf.resize(static_cast<size_t>(rn) * dst_rb);
         int rc = 0;
+        const bool dst_is_vtq = vx::quant::vtq::is_vtq(static_cast<int>(p.dst_type));
         if (p.src->type == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
-          rc = fitq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
-                                   src_ptr + static_cast<size_t>(r0) * src_rb,
-                                   n_blks, out_buf.data(), &last_sqnr);
+          rc = dst_is_vtq
+                   ? vtq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
+                                        src_ptr + static_cast<size_t>(r0) * src_rb,
+                                        n_blks, out_buf.data(), &last_sqnr)
+                   : fitq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
+                                         src_ptr + static_cast<size_t>(r0) * src_rb,
+                                         n_blks, out_buf.data(), &last_sqnr);
+        } else if (dst_is_vtq && p.src->type == static_cast<uint32_t>(vx::GgmlType::BF16)) {
+          rc = vtq128_encode_bf16(dev, static_cast<int>(p.dst_type),
+                                  reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
+                                  n_blks, out_buf.data(), &last_sqnr);
+        } else if (dst_is_vtq && p.src->type == static_cast<uint32_t>(vx::GgmlType::F16)) {
+          rc = vtq128_encode_f16(dev, static_cast<int>(p.dst_type),
+                                 reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
+                                 n_blks, out_buf.data(), &last_sqnr);
         } else {
           f32_buf.resize(static_cast<size_t>(rn) * ncols);
           for (int r = 0; r < rn; ++r) {
             vx::quant::dequant_row(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
                                    ncols, f32_buf.data() + static_cast<size_t>(r) * ncols);
           }
-          rc = fitq128_encode_f32(dev, static_cast<int>(p.dst_type),
-                                  f32_buf.data(), n_blks, out_buf.data(), &last_sqnr);
+          rc = dst_is_vtq
+                   ? vtq128_encode_f32(dev, static_cast<int>(p.dst_type),
+                                       f32_buf.data(), n_blks, out_buf.data(), &last_sqnr)
+                   : fitq128_encode_f32(dev, static_cast<int>(p.dst_type),
+                                        f32_buf.data(), n_blks, out_buf.data(), &last_sqnr);
         }
-        if (rc != 0) vx::fail("fitq128_encode failed on '{}' with rc={}", p.src->name, rc);
+        if (rc != 0) vx::fail("trellis128_encode failed on '{}' with rc={}", p.src->name, rc);
         out.write(reinterpret_cast<const char*>(out_buf.data()), static_cast<std::streamsize>(out_buf.size()));
       }
       std::printf(" [%4zu/%4zu] %-36s %s -> %-9s (%6.2f MiB, SQNR=%5.2f dB)\n",

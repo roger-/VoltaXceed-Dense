@@ -34,6 +34,9 @@ constexpr std::array kTypes = {
     GgmlTypeInfo{GgmlType::FITQ_T2, "FITQ_T2", 128, 34},        GgmlTypeInfo{GgmlType::FITQ_T2P5, "FITQ_T2P5", 128, 42},
     GgmlTypeInfo{GgmlType::FITQ_T3, "FITQ_T3", 128, 50},        GgmlTypeInfo{GgmlType::FITQ_T3P5, "FITQ_T3P5", 128, 58},
     GgmlTypeInfo{GgmlType::FITQ_T4, "FITQ_T4", 128, 66},        GgmlTypeInfo{GgmlType::FITQ_T5, "FITQ_T5", 128, 82},
+    GgmlTypeInfo{GgmlType::VTQ_T2, "VTQ_T2", 128, 34},          GgmlTypeInfo{GgmlType::VTQ_T2P5, "VTQ_T2P5", 128, 42},
+    GgmlTypeInfo{GgmlType::VTQ_T3, "VTQ_T3", 128, 50},          GgmlTypeInfo{GgmlType::VTQ_T3P5, "VTQ_T3P5", 128, 58},
+    GgmlTypeInfo{GgmlType::VTQ_T4, "VTQ_T4", 128, 66},          GgmlTypeInfo{GgmlType::VTQ_T5, "VTQ_T5", 128, 82},
 };
 
 }  // namespace

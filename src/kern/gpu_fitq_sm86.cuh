@@ -27,7 +27,9 @@
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
+#include "kern/gpu_vtq_sm70.cuh"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace axd::kern::gpu {
 
@@ -127,72 +129,19 @@ __device__ __forceinline__ void fwht128_sign_reg(float& v0, float& v1, float& v2
   v3 *= vx::quant::fitq::kInvSqrt128;
 }
 
-static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
-    const float* __restrict__ x, int ldx, int M, int K,
-    FitqAct128* __restrict__ xq,
-    float* __restrict__ x_rot_fp32,
-    float* __restrict__ x_sum_fp32,
-    __half* __restrict__ x_rot_f16) {
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int nb = K >> 7;
-  const int total_blks = M * nb;
-  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * 8) {
-    const int r = idx / nb;
-    const int b = idx - r * nb;
-    const float* src = x + static_cast<size_t>(r) * ldx + b * 128 + lane * 4;
-    float v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[3];
-    fwht128_sign_reg(v0, v1, v2, v3, lane);
-
-    if (x_rot_fp32) {
-      float* dst_f = x_rot_fp32 + (static_cast<size_t>(r) * nb + b) * 128 + lane * 4;
-      dst_f[0] = v0; dst_f[1] = v1; dst_f[2] = v2; dst_f[3] = v3;
-      float fsum = v0 + v1 + v2 + v3;
-#pragma unroll
-      for (int m = 16; m > 0; m >>= 1) fsum += __shfl_xor_sync(0xFFFFFFFFu, fsum, m);
-      if (lane == 0 && x_sum_fp32) x_sum_fp32[static_cast<size_t>(r) * nb + b] = fsum;
-    }
-
-    if (x_rot_f16) {
-      auto clamp_f16 = [](float v) { return isfinite(v) ? fminf(65504.0f, fmaxf(-65504.0f, v)) : 0.0f; };
-      __half2* dst_h2 = reinterpret_cast<__half2*>(
-          x_rot_f16 + (static_cast<size_t>(r) * nb + b) * 128 + lane * 4);
-      dst_h2[0] = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
-      dst_h2[1] = __floats2half2_rn(clamp_f16(v2), clamp_f16(v3));
-    }
-
-    if (xq) {
-      float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-#pragma unroll
-      for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
-      const float scale = (mx > 0.0f && isfinite(mx)) ? (mx * (1.0f / 127.0f)) : 0.0f;
-      const float inv_s = (mx > 0.0f && isfinite(mx)) ? (127.0f / mx) : 0.0f;
-      const int q0 = max(-127, min(127, __float2int_rn(v0 * inv_s)));
-      const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_s)));
-      const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_s)));
-      const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_s)));
-      FitqAct128* dst = xq + static_cast<size_t>(r) * nb + b;
-      dst->qs[lane] = pack_s8x4(q0, q1, q2, q3);
-      int32_t lsum = q0 + q1 + q2 + q3;
-#pragma unroll
-      for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
-      if (lane == 0) {
-        dst->scale = scale;
-        dst->sum_a = static_cast<float>(lsum);
-      }
-    }
-  }
-}
-
 __device__ __forceinline__ void store_rot128_outputs(
     float v0, float v1, float v2, float v3,
     int r, int b, int nb, int lane,
     FitqAct128* __restrict__ xq,
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
-    __half* __restrict__ x_rot_f16) {
-  fwht128_sign_reg(v0, v1, v2, v3, lane);
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false) {
+  if (vtq_r64) {
+    vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+  } else {
+    fwht128_sign_reg(v0, v1, v2, v3, lane);
+  }
   if (x_rot_fp32) {
     float* dst_f = x_rot_fp32 + (static_cast<size_t>(r) * nb + b) * 128 + lane * 4;
     dst_f[0] = v0; dst_f[1] = v1; dst_f[2] = v2; dst_f[3] = v3;
@@ -203,8 +152,9 @@ __device__ __forceinline__ void store_rot128_outputs(
   }
   if (x_rot_f16) {
     auto clamp_f16 = [](float v) { return isfinite(v) ? fminf(65504.0f, fmaxf(-65504.0f, v)) : 0.0f; };
+    const int slot = vtq_r64 ? ((((lane >> 2) & 3) << 3) | (((lane >> 4) << 2) | (lane & 3))) : lane;
     __half2* dst_h2 = reinterpret_cast<__half2*>(
-        x_rot_f16 + (static_cast<size_t>(r) * nb + b) * 128 + lane * 4);
+        x_rot_f16 + (static_cast<size_t>(r) * nb + b) * 128 + slot * 4);
     dst_h2[0] = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
     dst_h2[1] = __floats2half2_rn(clamp_f16(v2), clamp_f16(v3));
   }
@@ -218,19 +168,55 @@ __device__ __forceinline__ void store_rot128_outputs(
     const int q1 = max(-127, min(127, __float2int_rn(v1 * inv_s)));
     const int q2 = max(-127, min(127, __float2int_rn(v2 * inv_s)));
     const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_s)));
-    FitqAct128* dst = xq + static_cast<size_t>(r) * nb + b;
-    dst->qs[lane] = pack_s8x4(q0, q1, q2, q3);
-    int32_t lsum = q0 + q1 + q2 + q3;
+    if (vtq_r64) {
+      auto* dst = reinterpret_cast<vtq_gpu::VtqAct128*>(xq) + static_cast<size_t>(r) * nb + b;
+      const int q_dst = (lane >> 2) & 3;
+      const int w_dst = ((lane >> 4) << 2) | (lane & 3);
+      dst->qs[q_dst][w_dst] = pack_s8x4(q0, q1, q2, q3);
+      int32_t s_slice = q0 + q1 + q2 + q3;
+      s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 1);
+      s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 2);
+      s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 16);
+      if ((lane & 19) == 0) dst->sum_q[q_dst] = static_cast<int16_t>(s_slice);
+      if (lane == 0) {
+        dst->scale = scale;
+        dst->pad = 0u;
+      }
+    } else {
+      FitqAct128* dst = xq + static_cast<size_t>(r) * nb + b;
+      dst->qs[lane] = pack_s8x4(q0, q1, q2, q3);
+      int32_t lsum = q0 + q1 + q2 + q3;
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
-    if (lane == 0) {
-      dst->scale = scale;
-      dst->sum_a = static_cast<float>(lsum);
+      for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
+      if (lane == 0) {
+        dst->scale = scale;
+        dst->sum_a = static_cast<float>(lsum);
+      }
     }
   }
 }
 
-// Fused RMSNorm + In-Register BS=128 FWHT Rotation + FP16 / INT8 Activation Prep (`D % 128 == 0`):
+static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
+    const float* __restrict__ x, int ldx, int M, int K,
+    FitqAct128* __restrict__ xq,
+    float* __restrict__ x_rot_fp32,
+    float* __restrict__ x_sum_fp32,
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int nb = K >> 7;
+  const int total_blks = M * nb;
+  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * 8) {
+    const int r = idx / nb;
+    const int b = idx - r * nb;
+    const float* src = x + static_cast<size_t>(r) * ldx + b * 128 + lane * 4;
+    store_rot128_outputs(src[0], src[1], src[2], src[3], r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+  }
+}
+
+// Fused RMSNorm + In-Register BS=128/2x64 FWHT Rotation + FP16 / INT8 Activation Prep (`D % 128 == 0`):
 static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     const float* __restrict__ x, int ldx,
     const float* __restrict__ w, int D, float eps, bool add_unit_offset,
@@ -239,7 +225,8 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     FitqAct128* __restrict__ xq,
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
-    __half* __restrict__ x_rot_f16) {
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false) {
   __shared__ float warp_sums[8];
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -284,11 +271,11 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
       if (ym) ym[base + u] = v[u];
       if (mm) mm[base + u] = v[u];
     }
-    store_rot128_outputs(v[0], v[1], v[2], v[3], m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16);
+    store_rot128_outputs(v[0], v[1], v[2], v[3], m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
   }
 }
 
-// Fused GeGLU / SwiGLU + In-Register BS=128 FWHT Rotation + FP16 / INT8 Activation Prep (`n_slice % 128 == 0`):
+// Fused GeGLU / SwiGLU + In-Register BS=128/2x64 FWHT Rotation + FP16 / INT8 Activation Prep (`n_slice % 128 == 0`):
 static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     const float* __restrict__ gate,
     const float* __restrict__ up,
@@ -297,7 +284,8 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     FitqAct128* __restrict__ xq,
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
-    __half* __restrict__ x_rot_f16) {
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -324,11 +312,11 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     if (h_out_opt) {
       *reinterpret_cast<float4*>(h_out_opt + off) = make_float4(v0, v1, v2, v3);
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
   }
 }
 
-// Fused Multiplicative Sigmoid Attention Gate + In-Register BS=128 FWHT Rotation (`q_dim % 128 == 0`):
+// Fused Multiplicative Sigmoid Attention Gate + In-Register BS=128/2x64 FWHT Rotation (`q_dim % 128 == 0`):
 static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     float* __restrict__ attn_out,
     const float* __restrict__ gate,
@@ -336,7 +324,8 @@ static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     FitqAct128* __restrict__ xq,
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
-    __half* __restrict__ x_rot_f16) {
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -355,7 +344,7 @@ static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     if (write_attn_out) {
       *reinterpret_cast<float4*>(attn_out + off) = make_float4(v0, v1, v2, v3);
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
   }
 }
 
@@ -1063,7 +1052,7 @@ struct VoltaSplitKScratch {
   static constexpr int kMaxSplits = 8;
   static constexpr int kMaxToks = 16;
   static constexpr int kMaxRows = 16384;
-  static constexpr int kMaxTiles = kMaxRows / 64;  // 256
+  static constexpr int kMaxTiles = kMaxRows / 32;  // 512 (covers both 64-row FITQ-SP and 32-row VTQ-QP CTAs!)
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
 };
@@ -2032,11 +2021,12 @@ inline void launch_quantize_fitq_act(cudaStream_t stream, const float* d_x, int 
                                      FitqAct128* d_xq,
                                      float* d_x_rot = nullptr,
                                      float* d_x_sum = nullptr,
-                                     __half* d_x_rot_f16 = nullptr) {
+                                     __half* d_x_rot_f16 = nullptr,
+                                     bool vtq_r64 = false) {
   const int total_blks = M * (K / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
   if (grid > 0) {
-    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16);
+    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
   }
 }
 
@@ -2049,11 +2039,12 @@ inline void launch_rmsnorm_and_fitq_act(cudaStream_t stream,
                                         FitqAct128* d_xq,
                                         float* d_x_rot,
                                         float* d_x_sum,
-                                        __half* d_x_rot_f16) {
+                                        __half* d_x_rot_f16,
+                                        bool vtq_r64 = false) {
   if (M <= 0 || D <= 0) return;
   k_rmsnorm_and_rot128<<<static_cast<unsigned>(M), 256, 0, stream>>>(
       d_x, ldx, d_w, D, eps, add_unit_offset, d_y_opt, ldy, d_y_mapped_opt, ldm,
-      d_xq, d_x_rot, d_x_sum, d_x_rot_f16);
+      d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
 }
 
 inline void launch_glu_and_fitq_act(cudaStream_t stream,
@@ -2063,12 +2054,13 @@ inline void launch_glu_and_fitq_act(cudaStream_t stream,
                                     FitqAct128* d_xq,
                                     float* d_x_rot,
                                     float* d_x_sum,
-                                    __half* d_x_rot_f16) {
+                                    __half* d_x_rot_f16,
+                                    bool vtq_r64 = false) {
   const int total_blks = M * (n_slice / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
   if (grid > 0) {
     k_glu_activate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16);
+        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
   }
 }
 
@@ -2078,12 +2070,13 @@ inline void launch_sigmoid_gate_and_fitq_act(cudaStream_t stream,
                                              FitqAct128* d_xq,
                                              float* d_x_rot,
                                              float* d_x_sum,
-                                             __half* d_x_rot_f16) {
+                                             __half* d_x_rot_f16,
+                                             bool vtq_r64 = false) {
   const int total_blks = M * (q_dim / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
   if (grid > 0) {
     k_sigmoid_gate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_attn_out, d_gate, M, q_dim, write_attn_out, d_xq, d_x_rot, d_x_sum, d_x_rot_f16);
+        d_attn_out, d_gate, M, q_dim, write_attn_out, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
   }
 }
 
@@ -2340,6 +2333,164 @@ inline void dispatch_fitq_linear_typed(cudaStream_t stream, const uint8_t* d_w, 
   }
 }
 
+template <int VTYPE>
+inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
+                                        const __half* d_x_rot_qp_f16, int M,
+                                        const OutSeg4& out_segs, bool accumulate) {
+  static int cached_bps_m8 = 0;
+  static int cached_bps_m16 = 0;
+  constexpr size_t smem_m16 = sizeof(vtq_gpu::VtqQpTcM16Smem<VTYPE>);
+  if (cached_bps_m8 == 0) {
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    int bps = 6;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4>, 128, 0) != cudaSuccess || bps <= 0) {
+      bps = 6;
+    }
+    cached_bps_m8 = bps;
+  }
+  if (cached_bps_m16 == 0) {
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if (smem_m16 > 48 * 1024) {
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem_m16));
+    }
+    int bps = 3;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4>, 256, smem_m16) != cudaSuccess || bps <= 0) {
+      bps = 3;
+    }
+    cached_bps_m16 = bps;
+  }
+
+  // Batch-invariant Split-K `S` depends ONLY on `(N, K, sms)` -> guarantees `M=1` vs `M=16` diff == `0.0f`!
+  const int sms = current_device_sms();
+  const int n_tiles_64 = (N + 63) / 64;
+  const int n_tiles_32 = (N + 31) / 32;
+  const int nb = K >> 7;
+  const int nb_split = (nb >= 8) ? ((nb + 7) >> 3) : ((nb + 3) >> 2);
+  int S = 1;
+  float* d_ws = nullptr;
+  unsigned int* d_cnt = nullptr;
+  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 2 * sms) {
+    const auto sc = get_volta_splitk_scratch();
+    if (sc.d_ws && sc.d_cnt) {
+      S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, std::max(1, (2 * sms + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+      d_ws = sc.d_ws;
+      d_cnt = sc.d_cnt;
+    }
+  }
+
+  for (int m0 = 0; m0 < M; m0 += 16) {
+    const int mn = std::min(16, M - m0);
+    const __half* x_sub = d_x_rot_qp_f16 + static_cast<size_t>(m0) * K;
+    OutSeg4 sub_segs = out_segs;
+    for (int s = 0; s < sub_segs.nseg; ++s) {
+      if (sub_segs.y[s]) sub_segs.y[s] += static_cast<size_t>(m0) * sub_segs.ldy[s];
+    }
+    if (mn <= 8) {
+      const int grid_x = (S == 1) ? std::min(n_tiles_32, std::max(1, cached_bps_m8 * sms)) : n_tiles_32;
+      const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(S));
+      vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+    } else {
+      const int grid_x = (S == 1) ? std::min(n_tiles_64, std::max(1, cached_bps_m16 * sms)) : n_tiles_64;
+      const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(S));
+      vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4><<<grid, 256, smem_m16, stream>>>(
+          d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+    }
+  }
+}
+
+template <int VTYPE>
+inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
+                                               const __half* d_x_rot_qp_f16, int M,
+                                               const OutSeg4& out_segs, bool accumulate,
+                                               void* d_scratch, size_t scratch_bytes, bool is_qp) {
+  constexpr size_t smem_bytes = sizeof(WmmaF16GemmSmem);
+  static bool attr_set = false;
+  if (!attr_set) {
+    (void)cudaFuncSetAttribute(vtq_gpu::k_unpack_vtq_strip_f16<VTYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if (smem_bytes > 48 * 1024) {
+      (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem_bytes));
+    }
+    attr_set = true;
+  }
+  const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  __half* d_w_f16 = static_cast<__half*>(d_scratch);
+  const int nb = K >> 7;
+
+  for (int s = 0; s < out_segs.nseg; ++s) {
+    const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+    const int seg_rows = out_segs.end_row[s] - seg_start;
+    float* seg_y = out_segs.y[s];
+    const int seg_ldy = out_segs.ldy[s];
+    if (!seg_y || seg_rows <= 0) continue;
+
+    for (int r0 = 0; r0 < seg_rows; r0 += max_rows) {
+      const int n_strip = std::min(max_rows, seg_rows - r0);
+      const int total_tiles = ((n_strip + 7) >> 3) * nb;
+      const int up_grid = std::min(2048, (total_tiles + 7) / 8);
+      vtq_gpu::k_unpack_vtq_strip_f16<VTYPE><<<up_grid, 256, 0, stream>>>(
+          d_w, N_total, seg_start + r0, n_strip, K, d_w_f16, is_qp);
+      const float alpha = 0.0625f;
+      const float beta = accumulate ? 1.0f : 0.0f;
+      if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, alpha, d_w_f16, K, d_x_rot_qp_f16, K, beta,
+                                            seg_y + r0, seg_ldy)) {
+        const dim3 grid(static_cast<unsigned>((n_strip + 127) / 128),
+                        static_cast<unsigned>((M + 127) / 128));
+        k_wmma_gemm_f16_sm70<<<grid, 256, smem_bytes, stream>>>(
+            d_w_f16, n_strip, K, d_x_rot_qp_f16, M, seg_y + r0, seg_ldy, accumulate);
+      }
+    }
+  }
+}
+
+template <int VTYPE>
+inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, int N, int K,
+                                      const FitqAct128* d_xq, const float* d_x_rot,
+                                      const __half* d_x_rot_qp_f16,
+                                      int M, const OutSeg4& out_segs, bool accumulate,
+                                      bool exact_fp32, bool allow_tc, bool force_wmma_fp16,
+                                      void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
+                                      bool is_qp = false) {
+  if (N <= 0 || M <= 0) return;
+  if (exact_fp32) {
+    const int grid = (N + 7) / 8;
+    vtq_gpu::k_vtq_exact_fp32_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(
+        d_w, N, K, d_x_rot, M, out_segs, accumulate, is_qp);
+    return;
+  }
+  if (allow_tc) {
+    const int cc_maj = current_device_cc_major();
+    if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {
+      if (M >= 32 && d_w_unpack_scratch != nullptr &&
+          unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
+        launch_vtq_wmma_prefill_sm70_typed<VTYPE>(
+            stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, is_qp);
+        return;
+      }
+      if (is_qp) {
+        launch_vtq_qp_tc_sm70_typed<VTYPE>(stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate);
+        return;
+      }
+      if (d_w_unpack_scratch != nullptr &&
+          unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
+        launch_vtq_wmma_prefill_sm70_typed<VTYPE>(
+            stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, false);
+        return;
+      }
+    }
+  }
+  const int n_rg = (N + 7) / 8;
+  const int grid = (n_rg + 7) / 8;
+  vtq_gpu::k_vtq_dp4a_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(
+      d_w, N, K, reinterpret_cast<const vtq_gpu::VtqAct128*>(d_xq), M, out_segs, accumulate, is_qp);
+}
+
 inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           const uint8_t* d_w, size_t rb, int N, int K,
                                           const float* d_x, int ldx,
@@ -2375,6 +2526,36 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
       case vx::quant::fitq::kFITQ_T5:
         dispatch_fitq_linear_typed<vx::quant::fitq::kFITQ_T5>(
             stream, d_w, rb, N, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+        return;
+      default:
+        break;
+    }
+  }
+  if (vx::quant::vtq::is_vtq(static_cast<int>(type))) {
+    switch (type) {
+      case vx::quant::vtq::kVTQ_T2:
+        dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2>(
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+        return;
+      case vx::quant::vtq::kVTQ_T2P5:
+        dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2P5>(
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+        return;
+      case vx::quant::vtq::kVTQ_T3:
+        dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3>(
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+        return;
+      case vx::quant::vtq::kVTQ_T3P5:
+        dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3P5>(
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+        return;
+      case vx::quant::vtq::kVTQ_T4:
+        dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T4>(
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+        return;
+      case vx::quant::vtq::kVTQ_T5:
+        dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T5>(
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
         return;
       default:
         break;

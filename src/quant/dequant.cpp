@@ -7,6 +7,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace vx::quant {
 
@@ -71,6 +72,12 @@ bool can_dequant_type(uint32_t type) {
     case GgmlType::FITQ_T3P5:
     case GgmlType::FITQ_T4:
     case GgmlType::FITQ_T5:
+    case GgmlType::VTQ_T2:
+    case GgmlType::VTQ_T2P5:
+    case GgmlType::VTQ_T3:
+    case GgmlType::VTQ_T3P5:
+    case GgmlType::VTQ_T4:
+    case GgmlType::VTQ_T5:
       return true;
     default:
       return false;
@@ -174,6 +181,48 @@ void dequant_row(uint32_t type, const uint8_t* src, int ncols, float* dst) {
       if (ncols % 128 != 0) fail("dequant_row FITQ_T5: ncols={} % 128 != 0", ncols);
       for (int b = 0; b < ncols / 128; ++b) {
         fitq::dequant_block_fitq_t5(src + static_cast<size_t>(b) * 82, dst + b * 128);
+      }
+      return;
+    }
+    case GgmlType::VTQ_T2: {
+      if (ncols % 128 != 0) fail("dequant_row VTQ_T2: ncols={} % 128 != 0", ncols);
+      for (int b = 0; b < ncols / 128; ++b) {
+        vtq::dequant_block_vtq_t2(src + static_cast<size_t>(b) * 34, dst + b * 128);
+      }
+      return;
+    }
+    case GgmlType::VTQ_T2P5: {
+      if (ncols % 128 != 0) fail("dequant_row VTQ_T2P5: ncols={} % 128 != 0", ncols);
+      for (int b = 0; b < ncols / 128; ++b) {
+        vtq::dequant_block_vtq_t2p5(src + static_cast<size_t>(b) * 42, dst + b * 128);
+      }
+      return;
+    }
+    case GgmlType::VTQ_T3: {
+      if (ncols % 128 != 0) fail("dequant_row VTQ_T3: ncols={} % 128 != 0", ncols);
+      for (int b = 0; b < ncols / 128; ++b) {
+        vtq::dequant_block_vtq_t3(src + static_cast<size_t>(b) * 50, dst + b * 128);
+      }
+      return;
+    }
+    case GgmlType::VTQ_T3P5: {
+      if (ncols % 128 != 0) fail("dequant_row VTQ_T3P5: ncols={} % 128 != 0", ncols);
+      for (int b = 0; b < ncols / 128; ++b) {
+        vtq::dequant_block_vtq_t3p5(src + static_cast<size_t>(b) * 58, dst + b * 128);
+      }
+      return;
+    }
+    case GgmlType::VTQ_T4: {
+      if (ncols % 128 != 0) fail("dequant_row VTQ_T4: ncols={} % 128 != 0", ncols);
+      for (int b = 0; b < ncols / 128; ++b) {
+        vtq::dequant_block_vtq_t4(src + static_cast<size_t>(b) * 66, dst + b * 128);
+      }
+      return;
+    }
+    case GgmlType::VTQ_T5: {
+      if (ncols % 128 != 0) fail("dequant_row VTQ_T5: ncols={} % 128 != 0", ncols);
+      for (int b = 0; b < ncols / 128; ++b) {
+        vtq::dequant_block_vtq_t5(src + static_cast<size_t>(b) * 82, dst + b * 128);
       }
       return;
     }

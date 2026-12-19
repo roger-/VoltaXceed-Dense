@@ -9,8 +9,11 @@
 #include "kern/cpu_fitq_avx2.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 #if defined(AXD_HAVE_CUDA)
+#include <cuda_runtime.h>
 #include "quant/fitq_encoder_128.h"
+#include "quant/vtq_encoder_sm70.h"
 #endif
 
 namespace axd::ref {
@@ -47,10 +50,19 @@ void encode_matrix_fitq(uint32_t fitq_type, const std::vector<float>& f32, int n
   const size_t rb = vx::quant::row_bytes(fitq_type, ncols);
   out.owned.resize(static_cast<size_t>(nrows) * rb);
 #if defined(AXD_HAVE_CUDA)
+  int cur_dev = 0;
+  (void)cudaGetDevice(&cur_dev);
   if (use_gpu_encoder && vx::quant::fitq::is_fitq(static_cast<int>(fitq_type))) {
     const int64_t n_blocks = (static_cast<int64_t>(nrows) * ncols) / 128;
     double sqnr = 0.0;
-    if (fitq128_encode_f32(0, static_cast<int>(fitq_type), f32.data(), n_blocks, out.owned.data(), &sqnr) == 0) {
+    if (fitq128_encode_f32(cur_dev, static_cast<int>(fitq_type), f32.data(), n_blocks, out.owned.data(), &sqnr) == 0) {
+      return;
+    }
+  }
+  if (use_gpu_encoder && vx::quant::vtq::is_vtq(static_cast<int>(fitq_type))) {
+    const int64_t n_blocks = (static_cast<int64_t>(nrows) * ncols) / 128;
+    double sqnr = 0.0;
+    if (vtq128_encode_f32(cur_dev, static_cast<int>(fitq_type), f32.data(), n_blocks, out.owned.data(), &sqnr) == 0) {
       return;
     }
   }

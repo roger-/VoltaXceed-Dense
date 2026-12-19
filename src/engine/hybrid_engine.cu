@@ -17,9 +17,12 @@
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
+#include "kern/gpu_vtq_sm70.cuh"
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/fitq_encoder_128.h"
+#include "quant/vtq.h"
+#include "quant/vtq_encoder_sm70.h"
 
 namespace axd::engine {
 
@@ -70,6 +73,14 @@ uint8_t* upload_raw_rows(const uint8_t* src, size_t bytes) {
   return d;
 }
 
+inline constexpr bool is_vtq_type(uint32_t t) {
+  return vx::quant::vtq::is_vtq(static_cast<int>(t));
+}
+
+inline constexpr bool is_trellis128_type(uint32_t t) {
+  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+}
+
 uint8_t* upload_fitq_sp_concat(uint32_t type,
                                std::span<const std::pair<const uint8_t*, int>> segs,
                                size_t src_rb,
@@ -85,6 +96,9 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
   std::vector<uint8_t> host_buf(total_bytes);
   if (vx::quant::fitq::is_fitq(static_cast<int>(type)) && (ncols % 128 == 0)) {
     kern::fitq_sp::pack_fitq_concat_sp(type, segs, src_rb, host_buf.data(), ncols / 128);
+    out_is_sp = true;
+  } else if (is_vtq_type(type) && (ncols % 128 == 0)) {
+    kern::vtq_gpu::pack_vtq_concat_qp(type, segs, src_rb, host_buf.data(), ncols / 128);
     out_is_sp = true;
   } else {
     size_t off = 0;
@@ -1005,17 +1019,18 @@ struct HybridDenseEngine::Impl {
     return use_wmma_fp16 && !cfg.exact_fp32_fitq && !any_non_sp_gpu_slice;
   }
 
-  void quant_fitq_act(const float* d_in, int ld, int M, int K, bool force_need_xq = false) {
+  void quant_fitq_act(const float* d_in, int ld, int M, int K, bool force_need_xq = false, bool vtq_r64 = false) {
     const bool f16_rot = need_wmma_f16_rot(M);
     const bool skip_i8_act = (!force_need_xq && skip_int8_xq_for_sp()) ||
-                             (f16_rot && (M >= 64) && ((spec.n_embd & 15) == 0) &&
+                             (!vtq_r64 && f16_rot && (M >= 64) && ((spec.n_embd & 15) == 0) &&
                               ((max_q_dim & 15) == 0) && ((max_kv_dim & 15) == 0) &&
                               ((max_n_ff & 15) == 0) && ((spec.n_vocab & 15) == 0));
     kern::gpu::launch_quantize_fitq_act(compute_stream, d_in, ld, M, K,
                                         skip_i8_act ? nullptr : d_xq,
                                         cfg.exact_fp32_fitq ? d_x_rot : nullptr,
                                         cfg.exact_fp32_fitq ? d_x_sum : nullptr,
-                                        f16_rot ? d_x_rot_f16 : nullptr);
+                                        f16_rot ? d_x_rot_f16 : nullptr,
+                                        vtq_r64);
   }
 
   void resolve_unpack_scratch(bool in_ffn_phase, void*& scratch_ptr, size_t& scratch_b) const {
@@ -1054,9 +1069,10 @@ struct HybridDenseEngine::Impl {
   }
 
   void run_gpu_ffn_vram_slice(const LayerRuntime& rt, int M, bool pre_rotated) {
-    const bool is_fq = vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type));
+    const bool is_fq = is_trellis128_type(rt.ffn_type);
+    const bool is_vtq = is_vtq_type(rt.ffn_type);
     if (is_fq && !pre_rotated) {
-      quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd);
+      quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/false, is_vtq);
     }
     kern::gpu::OutSeg4 gu_segs;
     gu_segs.y[0] = d_gate_buf;
@@ -1076,12 +1092,13 @@ struct HybridDenseEngine::Impl {
           nullptr, need_xq ? d_xq : nullptr,
           cfg.exact_fp32_fitq ? d_x_rot : nullptr,
           cfg.exact_fp32_fitq ? d_x_sum : nullptr,
-          need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr);
+          need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+          is_vtq);
     } else {
       const int tot = M * rt.n_vram;
       kern::gpu::k_glu_activate<<<(tot + 255) / 256, 256, 0, compute_stream>>>(
           d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU, d_h_buf);
-      if (is_fq) quant_fitq_act(d_h_buf, rt.n_vram, M, rt.n_vram);
+      if (is_fq) quant_fitq_act(d_h_buf, rt.n_vram, M, rt.n_vram, /*force_need_xq=*/false, is_vtq);
     }
     linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                d_h_buf, rt.n_vram, M, d_ffn_accum, spec.n_embd, false, true, rt.down_vram_is_sp);
@@ -1090,8 +1107,10 @@ struct HybridDenseEngine::Impl {
   void run_gpu_ffn_slice(uint32_t type, const uint8_t* d_gate, const uint8_t* d_up, const uint8_t* d_down,
                          size_t rb_gu, size_t rb_down, int n_slice, int M, bool accumulate,
                          bool gate_is_sp = false) {
-    if (vx::quant::fitq::is_fitq(static_cast<int>(type))) {
-      quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/true);
+    const bool is_fq = is_trellis128_type(type);
+    const bool is_vtq = is_vtq_type(type);
+    if (is_fq && (spec.n_embd % 128 == 0)) {
+      quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/true, is_vtq);
     }
     linear_gpu(type, d_gate, rb_gu, n_slice, spec.n_embd, d_x_norm, spec.n_embd, M, d_gate_buf, n_slice, false, true, gate_is_sp);
     linear_gpu(type, d_up, rb_gu, n_slice, spec.n_embd, d_x_norm, spec.n_embd, M, d_up_buf, n_slice, false, true, false);
@@ -1100,8 +1119,8 @@ struct HybridDenseEngine::Impl {
     kern::gpu::k_glu_activate<<<(tot + 255) / 256, 256, 0, compute_stream>>>(
         d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU, d_h_buf);
 
-    if (vx::quant::fitq::is_fitq(static_cast<int>(type))) {
-      quant_fitq_act(d_h_buf, n_slice, M, n_slice, /*force_need_xq=*/true);
+    if (is_fq && (n_slice % 128 == 0)) {
+      quant_fitq_act(d_h_buf, n_slice, M, n_slice, /*force_need_xq=*/true, is_vtq);
     }
     linear_gpu(type, d_down, rb_down, spec.n_embd, n_slice, d_h_buf, n_slice, M, d_ffn_accum, spec.n_embd, accumulate, true, false);
   }
@@ -1189,7 +1208,8 @@ struct HybridDenseEngine::Impl {
       enqueue_h2d_prefetch(l + 1);
 
       // ---- 1. Attention Sub-Layer (100% GPU VRAM: Fused RMSNorm+FWHT128 -> Concatenated QKVG -> FlashAttn -> Fused Gate+FWHT128 -> O) ----
-      const bool attn_fq = vx::quant::fitq::is_fitq(static_cast<int>(rt.attn_type));
+      const bool attn_fq = is_trellis128_type(rt.attn_type);
+      const bool attn_vtq = is_vtq_type(rt.attn_type);
       if (attn_fq && (spec.n_embd % 128 == 0)) {
         const bool need_xq = !skip_int8_xq_for_sp();
         kern::gpu::launch_rmsnorm_and_fitq_act(
@@ -1199,12 +1219,13 @@ struct HybridDenseEngine::Impl {
             need_xq ? d_xq : nullptr,
             cfg.exact_fp32_fitq ? d_x_rot : nullptr,
             cfg.exact_fp32_fitq ? d_x_sum : nullptr,
-            need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr);
+            need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+            attn_vtq);
       } else {
         kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream>>>(
             d_x, spec.n_embd, rt.d_attn_norm, spec.n_embd, spec.rms_eps, spec.norm_add_unit_offset,
             d_x_norm, spec.n_embd);
-        if (attn_fq) quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd);
+        if (attn_fq) quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/false, attn_vtq);
       }
 
       {
@@ -1287,15 +1308,16 @@ struct HybridDenseEngine::Impl {
               need_xq ? d_xq : nullptr,
               cfg.exact_fp32_fitq ? d_x_rot : nullptr,
               cfg.exact_fp32_fitq ? d_x_sum : nullptr,
-              need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr);
+              need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+              attn_vtq);
         } else {
           const int gtot = M * ls.q_dim();
           kern::gpu::k_sigmoid_gate_mul_inplace<<<(gtot + 255) / 256, 256, 0, compute_stream>>>(
               d_attn_out, d_attn_gate, gtot);
-          if (attn_fq) quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim());
+          if (attn_fq) quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, attn_vtq);
         }
       } else if (attn_fq) {
-        quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim());
+        quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, attn_vtq);
       }
       linear_gpu(rt.attn_type, rt.d_wo, rt.rb_wo_in, spec.n_embd, ls.q_dim(),
                  d_attn_out, ls.q_dim(), M, d_proj_tmp, spec.n_embd, false, false, rt.wo_is_sp);
@@ -1309,7 +1331,8 @@ struct HybridDenseEngine::Impl {
 
       // ---- 2. FFN Sub-Layer (3-Way + GeGLU-Sparse Overlapped: GPU Static || PCIe DMA || Dual-NUMA INT8-AVX2) ----
       const bool run_cpu_avx2 = (!is_prefill_chunk && rt.n_cpu > 0 && cpu_pool != nullptr);
-      const bool ffn_fq = vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type));
+      const bool ffn_fq = is_trellis128_type(rt.ffn_type);
+      const bool ffn_vtq = is_vtq_type(rt.ffn_type);
       const bool has_extra_ffn_slices = (rt.n_dma > 0) || (is_prefill_chunk && rt.n_cpu > 0);
       bool ffn_pre_rotated = false;
       if (ffn_fq && (spec.n_embd % 128 == 0)) {
@@ -1322,7 +1345,8 @@ struct HybridDenseEngine::Impl {
             need_xq ? d_xq : nullptr,
             cfg.exact_fp32_fitq ? d_x_rot : nullptr,
             cfg.exact_fp32_fitq ? d_x_sum : nullptr,
-            need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr);
+            need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+            ffn_vtq);
         ffn_pre_rotated = true;
       } else {
         kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream>>>(
@@ -1334,7 +1358,7 @@ struct HybridDenseEngine::Impl {
       if (run_cpu_avx2) {
         if (rt.cpu_gate_in_vram) {
           if (ffn_fq && !ffn_pre_rotated) {
-            quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd);
+            quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/false, ffn_vtq);
             ffn_pre_rotated = true;
           }
           linear_gpu(rt.ffn_type, rt.d_gate_cpu_router, rt.rb_gu,
@@ -1434,7 +1458,8 @@ struct HybridDenseEngine::Impl {
     // ---- 3. Final Norm + LM Head ----
     const int logit_rows = last_token_logits_only ? 1 : M;
     const float* d_final_in = last_token_logits_only ? (d_x + static_cast<size_t>(M - 1) * spec.n_embd) : d_x;
-    const bool head_fq = vx::quant::fitq::is_fitq(static_cast<int>(head_type));
+    const bool head_fq = is_trellis128_type(head_type);
+    const bool head_vtq = is_vtq_type(head_type);
     if (head_fq && (spec.n_embd % 128 == 0)) {
       const bool need_xq = !skip_int8_xq_for_sp();
       kern::gpu::launch_rmsnorm_and_fitq_act(
@@ -1444,12 +1469,13 @@ struct HybridDenseEngine::Impl {
           need_xq ? d_xq : nullptr,
           cfg.exact_fp32_fitq ? d_x_rot : nullptr,
           cfg.exact_fp32_fitq ? d_x_sum : nullptr,
-          need_wmma_f16_rot(logit_rows) ? d_x_rot_f16 : nullptr);
+          need_wmma_f16_rot(logit_rows) ? d_x_rot_f16 : nullptr,
+          head_vtq);
     } else {
       kern::gpu::k_rmsnorm_rows<<<logit_rows, 256, 0, compute_stream>>>(
           d_final_in, spec.n_embd, d_output_norm, spec.n_embd, spec.rms_eps, spec.norm_add_unit_offset,
           d_x_norm, spec.n_embd);
-      if (head_fq) quant_fitq_act(d_x_norm, spec.n_embd, logit_rows, spec.n_embd);
+      if (head_fq) quant_fitq_act(d_x_norm, spec.n_embd, logit_rows, spec.n_embd, /*force_need_xq=*/false, head_vtq);
     }
     linear_gpu(head_type, d_output_head, head_rb, spec.n_vocab, spec.n_embd,
                d_x_norm, spec.n_embd, logit_rows, d_logits, spec.n_vocab, false, false, head_is_sp);

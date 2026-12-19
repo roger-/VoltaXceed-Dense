@@ -105,6 +105,7 @@ if(VXD_CUDA)
   add_library(vxdcuda STATIC
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
+    src/quant/vtq_encoder_sm70.cu
     src/engine/hybrid_engine.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
@@ -119,11 +120,16 @@ if(VXD_CUDA)
   add_library(fitq_encoder SHARED src/quant/fitq_encoder_128.cu)
   target_compile_definitions(fitq_encoder PRIVATE AXD_FITQ_DLL_EXPORT=1)
   target_link_libraries(fitq_encoder PRIVATE CUDA::cudart_static)
+
+  add_library(vtq_encoder SHARED src/quant/vtq_encoder_sm70.cu)
+  target_include_directories(vtq_encoder PRIVATE src)
+  target_compile_definitions(vtq_encoder PRIVATE AXD_VTQ_DLL_EXPORT=1)
+  target_link_libraries(vtq_encoder PRIVATE CUDA::cudart_static)
 endif()
 
 add_executable(vxd src/cli/axd_main.cpp)
 if(VXD_CUDA)
-  target_link_libraries(vxd PRIVATE vxdcuda vxdhost)
+  target_link_libraries(vxd PRIVATE vxdcuda vxdhost vxdcuda)
 else()
   target_link_libraries(vxd PRIVATE vxdhost)
 endif()
@@ -131,7 +137,7 @@ endif()
 enable_testing()
 add_executable(vxd-host-tests tests/test_axd_host.cpp)
 if(VXD_CUDA)
-  target_link_libraries(vxd-host-tests PRIVATE vxdcuda vxdhost)
+  target_link_libraries(vxd-host-tests PRIVATE vxdcuda vxdhost vxdcuda)
 else()
   target_link_libraries(vxd-host-tests PRIVATE vxdhost)
 endif()

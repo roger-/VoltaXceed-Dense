@@ -16,8 +16,10 @@
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
+#include "kern/gpu_vtq_sm70.cuh"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace axd::spec {
 
@@ -75,6 +77,14 @@ struct DeviceWeight2D {
   bool split_q8_256 = false;
 };
 
+inline constexpr bool df_is_vtq(uint32_t t) {
+  return vx::quant::vtq::is_vtq(static_cast<int>(t));
+}
+
+inline constexpr bool df_is_trellis128(uint32_t t) {
+  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+}
+
 DeviceWeight2D df_upload_2d_tensor(const vx::gguf::ModelFiles& mf,
                                    std::string_view name,
                                    int expected_rows,
@@ -101,6 +111,11 @@ DeviceWeight2D df_upload_2d_tensor(const vx::gguf::ModelFiles& mf,
     std::vector<uint8_t> sp_buf(total_b);
     kern::fitq_sp::pack_fitq_matrix_sp(w.type, src, w.row_bytes, sp_buf.data(), w.nrows, w.ncols / 128);
     AXD_DF_CK(cudaMemcpy(w.d_ptr, sp_buf.data(), total_b, cudaMemcpyHostToDevice));
+    w.fitq_sp = true;
+  } else if (allow_fitq_sp && df_is_vtq(w.type) && (w.ncols % 128 == 0)) {
+    std::vector<uint8_t> qp_buf(total_b);
+    kern::vtq_gpu::pack_vtq_qp(w.type, src, w.nrows, w.row_bytes, qp_buf.data(), w.ncols / 128);
+    AXD_DF_CK(cudaMemcpy(w.d_ptr, qp_buf.data(), total_b, cudaMemcpyHostToDevice));
     w.fitq_sp = true;
   } else if (allow_split_q8_256 &&
              w.type == static_cast<uint32_t>(vx::GgmlType::Q8_0) &&
@@ -136,7 +151,7 @@ bool df_try_upload_concat2_fitq_sp(const vx::gguf::ModelFiles& mf,
   const auto* t0 = mf.tensor(name0);
   const auto* t1 = mf.tensor(name1);
   if (!t0 || !t1) return false;
-  if (t0->type != t1->type || !vx::quant::fitq::is_fitq(static_cast<int>(t0->type)) || (ncols % 128 != 0)) {
+  if (t0->type != t1->type || !df_is_trellis128(t0->type) || (ncols % 128 != 0)) {
     return false;
   }
   if (t0->shape.size() != 2 || t1->shape.size() != 2 ||
@@ -155,7 +170,11 @@ bool df_try_upload_concat2_fitq_sp(const vx::gguf::ModelFiles& mf,
       {mf.tensor_data(*t0), rows0},
       {mf.tensor_data(*t1), rows1},
   }};
-  kern::fitq_sp::pack_fitq_concat_sp(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
+  if (df_is_vtq(out_w.type)) {
+    kern::vtq_gpu::pack_vtq_concat_qp(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
+  } else {
+    kern::fitq_sp::pack_fitq_concat_sp(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
+  }
   out_w.d_ptr = static_cast<uint8_t*>(df_alloc_padded(total_b));
   AXD_DF_CK(cudaMemcpy(out_w.d_ptr, sp_buf.data(), total_b, cudaMemcpyHostToDevice));
   return true;
@@ -1229,24 +1248,27 @@ struct DFlashDrafter::Impl {
     if (stream) (void)cudaStreamDestroy(stream);
   }
 
-  void quant_act(const float* d_in, int ncols, int M) {
+  void quant_act(const float* d_in, int ncols, int M, bool vtq_r64 = false) {
     kern::gpu::launch_quantize_fitq_act(stream, d_in, ncols, M, ncols,
                                         use_wmma_fp16 ? nullptr : d_xq,
                                         nullptr, nullptr,
-                                        use_wmma_fp16 ? d_x_rot_f16 : nullptr);
+                                        use_wmma_fp16 ? d_x_rot_f16 : nullptr,
+                                        vtq_r64);
   }
 
-  void rmsnorm_and_quant(const float* d_in, const float* d_norm_w, int D, int M, float* d_out, bool need_fitq_act) {
+  void rmsnorm_and_quant(const float* d_in, const float* d_norm_w, int D, int M, float* d_out,
+                         bool need_fitq_act, bool vtq_r64 = false) {
     if (need_fitq_act && (D % 128 == 0)) {
       kern::gpu::launch_rmsnorm_and_fitq_act(stream, d_in, D, d_norm_w, D, M, spec.rms_eps,
                                              /*add_unit_offset=*/false, d_out, D, nullptr, 0,
                                              use_wmma_fp16 ? nullptr : d_xq,
                                              nullptr, nullptr,
-                                             use_wmma_fp16 ? d_x_rot_f16 : nullptr);
+                                             use_wmma_fp16 ? d_x_rot_f16 : nullptr,
+                                             vtq_r64);
     } else {
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, stream>>>(
           d_in, D, d_norm_w, D, spec.rms_eps, /*add_unit_offset=*/false, d_out, D);
-      if (need_fitq_act) quant_act(d_out, D, M);
+      if (need_fitq_act) quant_act(d_out, D, M, vtq_r64);
     }
   }
 
@@ -1277,8 +1299,8 @@ struct DFlashDrafter::Impl {
   }
 
   void linear_proj(const DeviceWeight2D& w, const float* d_in, int M, float* d_out) {
-    if (vx::quant::fitq::is_fitq(static_cast<int>(w.type))) {
-      quant_act(d_in, w.ncols, M);
+    if (df_is_trellis128(w.type)) {
+      quant_act(d_in, w.ncols, M, df_is_vtq(w.type));
     }
     linear_prequant(w, d_in, M, d_out);
   }
@@ -1302,8 +1324,8 @@ struct DFlashDrafter::Impl {
     linear_proj(w_fc, d_tap_f32, chunk, d_fc_out);
 
     const uint32_t kv_t = layers[0].wkv.d_ptr ? layers[0].wkv.type : layers[0].wk.type;
-    const bool kv_is_fitq = vx::quant::fitq::is_fitq(static_cast<int>(kv_t));
-    rmsnorm_and_quant(d_fc_out, d_hidden_norm, spec.n_embd, chunk, d_ctx_feat, kv_is_fitq);
+    const bool kv_is_tr = df_is_trellis128(kv_t);
+    rmsnorm_and_quant(d_fc_out, d_hidden_norm, spec.n_embd, chunk, d_ctx_feat, kv_is_tr, df_is_vtq(kv_t));
 
     const int kv_items = chunk * spec.n_head_kv;
     const int kv_grid = std::min(1024, (kv_items + 7) / 8);
@@ -1468,19 +1490,21 @@ void DFlashDrafter::propose_block(int32_t root_token,
 
     // ---- Attention Sub-Layer (+ optional DFlash-2 `attention_conv` prepare/finish) ----
     const float* d_attn_in = impl_->d_x_norm;
-    const bool q_is_fitq = vx::quant::fitq::is_fitq(static_cast<int>(lg.wq.type));
+    const bool q_is_tr = df_is_trellis128(lg.wq.type);
+    const bool q_is_vtq = df_is_vtq(lg.wq.type);
     if (lg.has_attn_conv) {
-      const bool cproj_fitq = vx::quant::fitq::is_fitq(static_cast<int>(lg.w_attn_conv_proj.type));
-      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm, cproj_fitq);
+      const bool cproj_tr = df_is_trellis128(lg.w_attn_conv_proj.type);
+      const bool cproj_vtq = df_is_vtq(lg.w_attn_conv_proj.type);
+      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm, cproj_tr, cproj_vtq);
       impl_->linear_prequant(lg.w_attn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn);
       k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
           impl_->d_x_norm, impl_->d_conv_dyn, lg.d_attn_conv_base,
           q_len, s.n_embd, s.conv_kernel_size, s.conv_group_size, /*stage=*/0,
           impl_->d_conv_tmp);
       d_attn_in = impl_->d_conv_tmp;
-      if (q_is_fitq) impl_->quant_act(d_attn_in, s.n_embd, q_len);
+      if (q_is_tr) impl_->quant_act(d_attn_in, s.n_embd, q_len, q_is_vtq);
     } else {
-      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm, q_is_fitq);
+      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm, q_is_tr, q_is_vtq);
     }
 
     impl_->linear_prequant(lg.wq, d_attn_in, q_len, impl_->d_q);
@@ -1527,19 +1551,21 @@ void DFlashDrafter::propose_block(int32_t root_token,
     // ---- SwiGLU MLP Sub-Layer (+ optional DFlash-2 `mlp_conv` prepare/finish) ----
     const float* d_ffn_in = impl_->d_x_norm;
     const uint32_t gu_t = lg.w_gate_up.d_ptr ? lg.w_gate_up.type : lg.ffn_gate.type;
-    const bool gu_is_fitq = vx::quant::fitq::is_fitq(static_cast<int>(gu_t));
+    const bool gu_is_tr = df_is_trellis128(gu_t);
+    const bool gu_is_vtq = df_is_vtq(gu_t);
     if (lg.has_ffn_conv) {
-      const bool fproj_fitq = vx::quant::fitq::is_fitq(static_cast<int>(lg.w_ffn_conv_proj.type));
-      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm, fproj_fitq);
+      const bool fproj_tr = df_is_trellis128(lg.w_ffn_conv_proj.type);
+      const bool fproj_vtq = df_is_vtq(lg.w_ffn_conv_proj.type);
+      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm, fproj_tr, fproj_vtq);
       impl_->linear_prequant(lg.w_ffn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn);
       k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
           impl_->d_x_norm, impl_->d_conv_dyn, lg.d_ffn_conv_base,
           q_len, s.n_embd, s.conv_kernel_size, s.conv_group_size, /*stage=*/0,
           impl_->d_conv_tmp);
       d_ffn_in = impl_->d_conv_tmp;
-      if (gu_is_fitq) impl_->quant_act(d_ffn_in, s.n_embd, q_len);
+      if (gu_is_tr) impl_->quant_act(d_ffn_in, s.n_embd, q_len, gu_is_vtq);
     } else {
-      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm, gu_is_fitq);
+      impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm, gu_is_tr, gu_is_vtq);
     }
 
     if (lg.w_gate_up.d_ptr != nullptr) {
@@ -1549,14 +1575,16 @@ void DFlashDrafter::propose_block(int32_t root_token,
       impl_->linear_prequant(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf);
     }
 
-    const bool down_is_fitq = vx::quant::fitq::is_fitq(static_cast<int>(lg.ffn_down.type));
-    if (down_is_fitq && (s.n_ff % 128 == 0)) {
+    const bool down_is_tr = df_is_trellis128(lg.ffn_down.type);
+    const bool down_is_vtq = df_is_vtq(lg.ffn_down.type);
+    if (down_is_tr && (s.n_ff % 128 == 0)) {
       kern::gpu::launch_glu_and_fitq_act(impl_->stream, impl_->d_gate_buf, impl_->d_up_buf,
                                          q_len, s.n_ff, /*is_geglu=*/false,
                                          /*d_h_opt=*/nullptr,
                                          impl_->use_wmma_fp16 ? nullptr : impl_->d_xq,
                                          nullptr, nullptr,
-                                         impl_->use_wmma_fp16 ? impl_->d_x_rot_f16 : nullptr);
+                                         impl_->use_wmma_fp16 ? impl_->d_x_rot_f16 : nullptr,
+                                         down_is_vtq);
       impl_->linear_prequant(lg.ffn_down, impl_->d_gate_buf, q_len, impl_->d_proj_tmp);
     } else {
       const int glu_tot = q_len * s.n_ff;
@@ -1578,12 +1606,14 @@ void DFlashDrafter::propose_block(int32_t root_token,
         nullptr, nullptr, s.n_embd, s.rms_eps, false);
   }
 
-  // 3) Final `dflash.norm` + FWHT128 on rows `1 .. q_len - 1` -> Shared Target LM Head (+ `w_sel_hidden` reusing `d_x_rot_f16`!)
+  // 3) Final `dflash.norm` + FWHT128/2x64 on rows `1 .. q_len - 1` -> Shared Target LM Head (+ `w_sel_hidden` reusing `d_x_rot_f16`!)
   const auto head = impl_->target.shared_output_head();
-  const bool head_fitq = vx::quant::fitq::is_fitq(static_cast<int>(head.type));
-  const bool sel_fitq = impl_->has_selector && vx::quant::fitq::is_fitq(static_cast<int>(impl_->w_sel_hidden.type));
+  const bool head_tr = df_is_trellis128(head.type);
+  const bool head_vtq = df_is_vtq(head.type);
+  const bool sel_tr = impl_->has_selector && df_is_trellis128(impl_->w_sel_hidden.type);
+  const bool sel_vtq = impl_->has_selector && df_is_vtq(impl_->w_sel_hidden.type);
   impl_->rmsnorm_and_quant(impl_->d_x + s.n_embd, impl_->d_output_norm, s.n_embd, n_draft,
-                           impl_->d_x_norm, head_fitq || sel_fitq);
+                           impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq);
 
   kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
                                       head.n_vocab, s.n_embd, impl_->d_x_norm, s.n_embd,
@@ -1596,8 +1626,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
                                       head.fitq_sp);
 
   if (impl_->has_selector) {
-    // Project `w_sel_hidden` immediately reusing the already-rotated `d_x_rot_f16` / `d_xq`!
-    if (sel_fitq) {
+    // Project `w_sel_hidden` immediately reusing `d_x_rot_f16` / `d_xq` when rotation family matches (or re-rotating if mixed FITQ+VTQ)!
+    if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
       impl_->linear_prequant(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
     } else {
       impl_->linear_proj(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
