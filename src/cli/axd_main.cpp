@@ -157,7 +157,8 @@ void print_usage() {
       "      Native GPU-accelerated mixed-tier FITQ-128 GGUF converter.\n"
       "  vxd run --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
       "          [--prompt \"...\" | --prompt-file <sparkdash.json>] [--chat|--no-chat]\n"
-      "          [--max-tokens 128] [--ctx 8192] [--temp 0.0] [--reps 1] [--geglu-skip 0.0] [--device 0]\n"
+      "          [--max-tokens 128] [--ctx 8192] [--temp 0.0] [--reps 1]\n"
+      "          [--relax 0.30] [--relax-prose 0.10] [--no-relax] [--geglu-skip 0.0] [--device 0]\n"
       "      Run end-to-end Full-VRAM / 3-Way Hybrid + DFlash-2 Speculative inference / sparkDash benchmark.\n"
       "  vxd serve --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
       "            [--host 127.0.0.1] [--port 8080] [--ctx 8192] [--spec-m 16]\n"
@@ -788,6 +789,10 @@ int cmd_run(int argc, char** argv) {
   int spec_m = 16;
   int reps = 1;
   double geglu_skip = 0.0;
+  float relax_r = 0.30f;
+  float relax_r_prose = 0.10f;
+  bool no_relax = false;
+  bool explicit_relax_prose = false;
   bool kv_q8 = true;
   int chat_mode = -1;  // -1 = auto (ON for Gemma4 instruct), 0 = raw prompt, 1 = wrap chat template
 
@@ -809,12 +814,26 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
     else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
     else if (a == "--temp") temps.push_back(std::stof(std::string(next())));
+    else if (a == "--relax") { relax_r = std::stof(std::string(next())); no_relax = (relax_r <= 0.0f); }
+    else if (a == "--relax-prose") { relax_r_prose = std::stof(std::string(next())); explicit_relax_prose = true; }
+    else if (a == "--no-relax") { no_relax = true; relax_r = 0.0f; relax_r_prose = 0.0f; }
     else if (a == "--geglu-skip") geglu_skip = std::stod(std::string(next()));
     else if (a == "--kv-q8") kv_q8 = true;
     else if (a == "--kv-f16") kv_q8 = false;
     else if (a == "--chat") chat_mode = 1;
     else if (a == "--no-chat") chat_mode = 0;
     else vx::fail("axd run: unknown argument '{}'", a);
+  }
+  if (const char* nr = std::getenv("VXD_NO_RELAX"); nr && *nr && std::atoi(nr) != 0) {
+    no_relax = true;
+    relax_r = 0.0f;
+    relax_r_prose = 0.0f;
+  }
+  if (no_relax) {
+    relax_r = 0.0f;
+    relax_r_prose = 0.0f;
+  } else if (!explicit_relax_prose && relax_r <= 0.0f) {
+    relax_r_prose = 0.0f;
   }
   if (model_path.empty()) vx::fail("axd run: --model <file.gguf> is required");
   if (temps.empty()) temps.push_back(0.0f);
@@ -981,6 +1000,10 @@ int cmd_run(int argc, char** argv) {
       axd::spec::SpecConfig scfg;
       scfg.window_size = (drafter_arg == "none") ? 1 : spec_m;
       scfg.temperature = temp;
+      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
+      scfg.relax_r = active_relax ? relax_r : 0.0f;
+      scfg.relax_r_prose = active_relax ? relax_r_prose : 0.0f;
+      scfg.adaptive_relax = true;
       scfg.extra_eos_ids = extra_eos;
       scfg.grammar = grammar.get();
       scfg.tokenizer = &tok;
@@ -1012,9 +1035,17 @@ int cmd_run(int argc, char** argv) {
         schema_complete_ok = schema_prefix_ok && grammar->can_end(st);
       }
 
+      std::string lossless_str = (geglu_skip > 0.0) ? "geglu-sparse-60%" : "yes";
+      if (geglu_skip <= 0.0 && active_relax) {
+        char rb[96];
+        std::snprintf(rb, sizeof(rb), "relaxed(R=%.2f/%.2f,rel=%llu)",
+                      scfg.relax_r, scfg.relax_r_prose,
+                      static_cast<unsigned long long>(best_res.relaxed_accepts));
+        lossless_str = rb;
+      }
       std::printf("\n--- Output [%s | T=%.1f | guided=%s] ---\n%s\n--------------\n",
                   c.label.c_str(), temp, grammar ? "yes" : "no", decoded.c_str());
-      std::printf("[RESULT] case=%s | T=%.1f | guided=%s%s | prefill=%zu tok / %.2f ms (%.1f tok/s) | decode_best_of_%d=%zu tok / %.2f ms (%.2f tok/s) | E[tau]=%.2f (%llu rounds, draft=%.1f ms, xw=%.1f ms, cpu=%.1f ms) | lossless=%s\n",
+      std::printf("[RESULT] case=%s | T=%.1f | guided=%s%s | prefill=%zu tok / %.2f ms (%.1f tok/s) | decode_best_of_%d=%zu tok / %.2f ms (%.2f tok/s) | E[tau]=%.2f (%llu rounds, draft=%.1f ms, sfx_byp=%llu, xw=%.1f ms, cpu=%.1f ms) | lossless=%s\n",
                   c.label.c_str(), temp,
                   grammar ? "yes" : "no",
                   grammar ? (schema_complete_ok ? "(valid-complete)" : (schema_prefix_ok ? "(valid-prefix)" : "(INVALID)")) : "",
@@ -1023,9 +1054,10 @@ int cmd_run(int argc, char** argv) {
                   reps, best_res.tokens.size(), best_res.gen_ms, best_res.tok_per_sec(),
                   best_res.mean_tau(), static_cast<unsigned long long>(best_res.rounds),
                   best_res.draft_ms,
+                  static_cast<unsigned long long>(best_res.suffix_bypasses),
                   target_eng.stats().last_step_xwait_ms,
                   target_eng.stats().last_step_cpu_ms,
-                  (geglu_skip <= 0.0) ? "yes" : "geglu-sparse-60%");
+                  lossless_str.c_str());
     }
   }
   return 0;
@@ -1066,6 +1098,9 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
+    else if (a == "--relax") srv_cfg.default_relax_r = std::stof(std::string(next()));
+    else if (a == "--relax-prose") srv_cfg.default_relax_r_prose = std::stof(std::string(next()));
+    else if (a == "--no-relax") { srv_cfg.default_relax_r = 0.0f; srv_cfg.default_relax_r_prose = 0.0f; }
     else if (a == "--geglu-skip") geglu_skip = std::stod(std::string(next()));
     else if (a == "--kv-q8") kv_q8 = true;
     else if (a == "--kv-f16") kv_q8 = false;

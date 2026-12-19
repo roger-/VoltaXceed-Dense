@@ -120,8 +120,12 @@ std::shared_ptr<const ProseTable> ProseTable::from_tokenizer(const tok::Tokenize
     auto cap = [](int x) { return std::min(255, x); };
     for (int& x : c) x = cap(x);
     const size_t idx4 = static_cast<size_t>(4 * i);
-    t->v[idx4 + 0] = static_cast<int16_t>(c[0] + c[1]);
-    t->v[idx4 + 1] = static_cast<int16_t>(c[0] + c[1] + c[2] + c[5] + c[6] + c[7] + c[9] + c[10]);
+    // Hangul/CJK syllables (`c[0]`, wcwidth=2, 3 UTF-8 bytes) carry ~2x Latin letter density per codepoint;
+    // weighting `c[0]` by 2 keeps Korean/CJK markdown prose aligned with English `sym <= 8%` without weakening
+    // code/JSON/table/fence guards (`in_fence`, `brace_depth > 0`, `pipe > 1`).
+    const int w_let = 2 * c[0] + c[1];
+    t->v[idx4 + 0] = static_cast<int16_t>(w_let);
+    t->v[idx4 + 1] = static_cast<int16_t>(w_let + c[2] + c[5] + c[6] + c[7] + c[9] + c[10]);
     t->v[idx4 + 2] = static_cast<int16_t>(c[6] + c[7]);
     t->v[idx4 + 3] = static_cast<int16_t>(c[8]);
     t->f[idx4 + 0] = static_cast<uint8_t>(cap(lead));

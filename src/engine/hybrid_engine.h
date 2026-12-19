@@ -43,6 +43,12 @@ struct TreeWindow {
   std::vector<int32_t> parent;
 };
 
+struct Top20Row {
+  static constexpr int kK = 20;
+  float vals[kK] = {};
+  int32_t ids[kK] = {};
+};
+
 struct EngineStats {
   uint64_t prefill_tokens = 0;
   double prefill_ms = 0.0;
@@ -93,7 +99,11 @@ class HybridDenseEngine {
   int32_t decode_one(int32_t token_id, float* logits_out = nullptr);
 
   // Speculative Tree Window Verification (`M = 1..32`):
-  void evaluate_tree(const TreeWindow& tree, int32_t* argmax_per_node, float* logits_out = nullptr);
+  // When `top20_out != nullptr`, computes exact GPU Top-20 `(val, id)` per node (`2.5 KB` D2H, zero full-vocab D2H!).
+  void evaluate_tree(const TreeWindow& tree,
+                     int32_t* argmax_per_node,
+                     float* logits_out = nullptr,
+                     Top20Row* top20_out = nullptr);
 
   // Commits the accepted chain `accepted_nodes[0 .. K-1]` from the most recent `evaluate_tree()` call into canonical KV slots.
   void commit_tree_path(std::span<const int32_t> accepted_nodes);

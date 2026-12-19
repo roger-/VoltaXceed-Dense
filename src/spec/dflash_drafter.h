@@ -69,11 +69,17 @@ struct DFlashProposal {
   int32_t alt_cont2[kMaxDraft] = {};
   float alt_cont2_prob[kMaxDraft] = {};
 
-  // Root (`pos = 0`) Rank-3 backup fork + 1-step trilinear-conditioned continuation
+  // Root (`pos = 0`) Rank-3 & Rank-4 backup forks + Step-1 Rank-3 fork (for 0-cost Volta `m8` Prose tile packing!)
   int32_t root_r3_tok = -1;
   float root_r3_prob = 0.0f;
   int32_t root_r3_cont1 = -1;
   float root_r3_cont1_prob = 0.0f;
+  int32_t root_r4_tok = -1;
+  float root_r4_prob = 0.0f;
+  int32_t root_r4_cont1 = -1;
+  float root_r4_cont1_prob = 0.0f;
+  int32_t step1_r3_tok = -1;
+  float step1_r3_prob = 0.0f;
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
@@ -106,7 +112,10 @@ class DFlashDrafter {
 
   void ingest_indexed_taps(const uint16_t* d_taps_bf16,
                            std::span<const int32_t> row_indices,
-                           int start_pos);
+                           int start_pos,
+                           bool sync_after = true);
+
+  void sync_stream() const;
 
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs
@@ -120,7 +129,8 @@ class DFlashDrafter {
                      uint64_t rng_seed = 0,
                      int32_t* sparse_cand_ids_out = nullptr,
                      float* sparse_cand_probs_out = nullptr,
-                     DFlashProposal* proposal_out = nullptr);
+                     DFlashProposal* proposal_out = nullptr,
+                     int max_draft_out = 0);
 
  private:
   struct Impl;

@@ -27,45 +27,53 @@ Directly measured on **`1× Tesla V100-SXM2-16GB`** (`sm_70`, factory stock `300
 
 ### 1. Pure Prefill Throughput (`vxd vx-prefill`, TTFT-Separated, Best-of-3)
 
-| Context Length | **`All-VTQ_T4` (`4.125 bpw`, `22.31 dB`)** | **`FITQ-128` (`3.73 bpw`)** |
+| Context Length | **`All-VTQ_T4` (`4.125 bpw`, `22.33 dB`)** | **`FITQ-128` (`3.73 bpw`)** |
 |---|---:|---:|
-| **`4K` (`4,096` tokens)** | **`1,132.6 tok/s`** (`3,616.5 ms`) | **`1,155.4 tok/s`** (`3,545.1 ms`) |
-| **`16K` (`16,384` tokens)** | **`871.7 tok/s`** (`18,795.6 ms`) | **`926.0 tok/s`** (`17,692.9 ms`) |
-| **`32K` (`32,768` tokens)** | **`748.9 tok/s`** (`43,754.6 ms`) | **`754.4 tok/s`** (`43,438.2 ms`) |
+| **`4K` (`4,096` tokens)** | **`1,259.4 tok/s`** (`3,252.3 ms`) | **`1,155.4 tok/s`** (`3,545.1 ms`) |
+| **`16K` (`16,384` tokens)** | **`1,099.0 tok/s`** (`14,908.0 ms`) | **`926.0 tok/s`** (`17,692.9 ms`) |
+| **`32K` (`32,768` tokens)** | **`938.0 tok/s`** (`34,934.7 ms`) | **`754.4 tok/s`** (`43,438.2 ms`) |
 
 ### 2. Decode & `DFlash-2` (`B = 16`) Speculative Decoding (`sparkDash` EN + `sparkDash-KO`, Best-of-3)
 
-All `DFlash-2` runs below are **100% Lossless** (`T = 0.0` exact greedy match; `T = 0.7` exact multi-branch `SpecInfer` residual rejection sampling [`KL == 0`] with Byte-Trie JSON Schema renormalization on `json_guided_c1`). Pure `M = 1` AR (`--drafter none`, `T = 0.0`) runs at **`26.36 – 28.52 tok/s`** (`All-VTQ_T4 4.125 bpw`, `31.82 tok/s` `speedbench`) and **`29.05 – 30.50 tok/s`** (`FITQ 3.73 bpw`).
+- **Pure AR (`M = 1`, `--drafter none`, `T = 0.0`)**: **`34.79 – 38.01 tok/s`** (`All-VTQ_T4 4.125 bpw`: `structured 38.01`, `code 34.92`, `prose 34.79 tok/s`, power-cool `k_vtq_qp_m1_f16dot_sm70`) and `29.05 – 30.50 tok/s` (`FITQ 3.73 bpw`).
+- **100% Strict Lossless (`--no-relax`)**: Bit-exact greedy (`T = 0.0`, verified identical to `Pure AR M=1` and `VXD_DISABLE_CUDA_GRAPH=1`) and exact multi-branch `SpecInfer` residual rejection sampling (`T = 0.7`, `KL == 0`, with Byte-Trie JSON Schema renormalization + lossless Grammar Jump-Forward on `json_guided_c1`).
+- **Default Adaptive Relaxed Acceptance (`--relax 0.30 --relax-prose 0.10`, `T = 0.0`)**: Ported 1:1 from `VoltaXceed` (`VXD_ADAPTIVE_RELAX=1` + GPU Top-20 `verify_relaxed` with zero full-vocab D2H + Hangul-aware `ProseState`). Auto-bypasses (`rel=0`, bit-exact!) on high-hit domains (`structured`, `code`), while lifting `EN Prose` to **`91.23 tok/s`** (`2.62×` AR) and `KO Prose` to **`61.15 tok/s`**. Disabled automatically under `--no-relax`, `T > 0`, or active JSON Schema grammar.
 
-| Benchmark Suite & Domain | **`VTQ_T4` `4.125 bpw` `T=0.0`** (`E[τ]`) | **`VTQ_T4` `4.125 bpw` `T=0.7`** (`E[τ]`) | **`FITQ` `3.73 bpw` `T=0.0`** (`E[τ]`) | **`FITQ` `3.73 bpw` `T=0.7`** (`E[τ]`) |
+| Benchmark Suite & Domain | **`VTQ_T4` Lossless `T=0.0`** (`E[τ]`) | **`VTQ_T4` Lossless `T=0.7`** (`E[τ]`) | **`VTQ_T4` Adaptive Relax `T=0.0`** (`E[τ]`, `rel`) | **`FITQ 3.73` Lossless `T=0.0`** (`E[τ]`) |
 |---|---:|---:|---:|---:|
-| **`sparkDash` EN — `structured_c1`** | **`290.31 tok/s`** (`15.88`) | **`211.50 tok/s`** (`15.88`) | `288.54 tok/s` (`15.88`) | `209.67 tok/s` (`15.88`) |
-| **`sparkDash` EN — `code_c1`** | **`175.36 tok/s`** (`10.58`) | **`167.27 tok/s`** (`14.50`) | `239.85 tok/s` (`14.50`) | `188.45 tok/s` (`14.50`) |
-| **`sparkDash` EN — `json_c1` (Free)** | **`120.57 tok/s`** (`6.68`) | **`127.60 tok/s`** (`9.07`) | `140.38 tok/s` (`7.47`) | `146.87 tok/s` (`10.58`) |
-| **`sparkDash` EN — `json_guided_c1`** | **`107.09 tok/s`** (`6.35`) | **`129.34 tok/s`** (`9.77`) | `136.26 tok/s` (`7.47`) | `146.80 tok/s` (`10.58`) |
-| **`sparkDash` EN — `prose_c1`** | **`63.26 tok/s`** (`3.02`) | **`60.29 tok/s`** (`3.17`) | `71.37 tok/s` (`3.34`) | `62.95 tok/s` (`3.10`) |
-| **`sparkDash-KO` — `structured_c1`** | **`255.99 tok/s`** (`15.88`) | **`209.99 tok/s`** (`15.88`) | `255.39 tok/s` (`15.88`) | `208.16 tok/s` (`15.88`) |
-| **`sparkDash-KO` — `code_c1`** | **`156.66 tok/s`** (`9.77`) | **`139.30 tok/s`** (`10.58`) | `231.98 tok/s` (`14.50`) | `170.66 tok/s` (`12.57`) |
-| **`sparkDash-KO` — `json_c1` (Free)** | **`114.07 tok/s`** (`6.68`) | **`136.68 tok/s`** (`10.58`) | `152.90 tok/s` (`8.47`) | `138.16 tok/s` (`9.77`) |
-| **`sparkDash-KO` — `json_guided_c1`** | **`111.19 tok/s`** (`6.68`) | **`139.31 tok/s`** (`9.77`) | `146.90 tok/s` (`8.47`) | `146.11 tok/s` (`10.58`) |
-| **`sparkDash-KO` — `prose_c1`** | **`40.34 tok/s`** (`1.95`) | **`44.67 tok/s`** (`2.44`) | `50.02 tok/s` (`2.31`) | `45.48 tok/s` (`2.19`) |
+| **`sparkDash` EN — `structured_c1`** | **`332.19 tok/s`** (`15.88`) | **`235.69 tok/s`** (`15.88`) | **`329.74 tok/s`** (`15.88`, `rel=0`) | `288.54 tok/s` (`15.88`) |
+| **`sparkDash` EN — `code_c1`** | **`207.76 tok/s`** (`10.58`)* | **`220.55 tok/s`** (`14.50`) | **`206.71 tok/s`** (`10.58`, `rel=0`) | `239.85 tok/s` (`14.50`) |
+| **`sparkDash` EN — `json_c1` (Free)** | **`128.40 tok/s`** (`6.35`) | **`133.14 tok/s`** (`8.47`) | **`146.74 tok/s`** (`7.47`, `rel=3`) | `140.38 tok/s` (`7.47`) |
+| **`sparkDash` EN — `json_guided_c1`** | **`128.41 tok/s`** (`6.68`) | **`156.89 tok/s`** (`9.77`) | _(strict lossless grammar)_ | `136.26 tok/s` (`7.47`) |
+| **`sparkDash` EN — `prose_c1`** | **`66.23 tok/s`** (`2.82`) | **`64.05 tok/s`** (`2.95`) | **`91.23 tok/s`** (`3.97`, `rel=16`) | `71.37 tok/s` (`3.34`) |
+| **`sparkDash-KO` — `structured_c1`** | **`293.85 tok/s`** (`15.88`) | **`233.42 tok/s`** (`15.88`) | **`296.65 tok/s`** (`15.88`, `rel=0`) | `255.39 tok/s` (`15.88`) |
+| **`sparkDash-KO` — `code_c1`** | **`180.67 tok/s`** (`9.77`) | **`161.40 tok/s`** (`10.58`) | **`195.28 tok/s`** (`10.58`, `rel=2`) | `231.98 tok/s` (`14.50`) |
+| **`sparkDash-KO` — `json_c1` (Free)** | **`131.09 tok/s`** (`6.68`) | **`148.79 tok/s`** (`9.77`) | **`186.75 tok/s`** (`9.77`, `rel=5`) | `152.90 tok/s` (`8.47`) |
+| **`sparkDash-KO` — `json_guided_c1`** | **`128.65 tok/s`** (`7.06`) | **`179.65 tok/s`** (`10.58`) | _(strict lossless grammar)_ | `146.90 tok/s` (`8.47`) |
+| **`sparkDash-KO` — `prose_c1`** | **`49.12 tok/s`** (`2.12`) | **`49.29 tok/s`** (`2.23`) | **`61.15 tok/s`** (`2.70`, `rel=12`) | `50.02 tok/s` (`2.31`) |
+
+_\* `EN code_c1` reaches **`228.88 tok/s`** (`559.25 ms`, `100%` lossless) at cool GPU temperature (`68 °C`) and **`207.76 tok/s`** under sustained `82 °C` back-to-back 300 W benchmark load._
 
 ---
 
 ## Key Volta `sm_70` & Engine Architecture Features
 
-- **Native Volta `sm_70` `VTQ 1.0` Quadpair (`GGUF 64..69`) & `FITQ-SP8` (`GGUF 58..63`) Direct-`HMMA.884` Kernels**:
-  - **Native `VTQ 1.0` Quadpair Super-Tiles (`[8-Row × 128-Col]`, `0` Extra VRAM Bytes)**: Coupled Companded-$E_8$ trellis (`2×R_64` 4-shuffle Hadamard, `0-IMUL`, `0x6000` zero-residual Direct-HMMA, `22.31 dB` uncalibrated SQNR at `VTQ_T4` `4.125 bpw`). Hybrid `k_vtq_qp_tc_m8_sm70` (Zero-SMEM `DirectRegBook` + `128 KiB` L1 + 2-deep HBM2 prefetch, `STACK:0`) and `k_vtq_qp_tc_m16_sm70` (SMEM-shared activations + 32-bank `VtqSmemLut` + 2-deep HBM2 prefetch, `8` `HMMA.884` ops/block/tile = `4×` fewer `HMMA` ops than non-Quadpair formats) with strict `M=1` vs `M=16` bit invariance (`diff == 0.0f`).
-  - **`FITQ-SP8` `[8-Row × 1-Block]` Warp Super-Tiles & `k_fitq_sp_tc_sm70<FTYPE, NP>`**: Zero-weight-SMEM, 3-deep register prefetch ring, `0x6400` integer-to-FP16 `mma.sync.aligned.m8n8k4`, batch-invariant Split-K (`M=1` vs `M=16` diff `== 0.0f`), concatenated `QKVG` & `Gate+Up`, fused `RMSNorm/GLU/Gate + FWHT`, 1-launch 52-layer `commit_tree_path`, and 64-CTA parallel `float4` argmax.
-  - **256B Full-Sector Coalesced Strip-Unpack `cuBLAS` `HMMA.884` Prefill + Zero-Spill GQA FlashAttention-2**: `k_unpack_vtq_strip_f16` & `k_unpack_fitq_sp_strip_f16` (`4` CTAs/SM, `STACK:0`) decode super-tiles via XOR-swizzled SMEM into 256B full-sector HBM2 burst stores (`0` L2 Read-Modify-Write) feeding `libcublas.so.12` `cublasGemmEx` (`CUDA_R_16F -> CUDA_R_32F`, with built-in `128×128×32` `k_wmma_gemm_f16_sm70` fallback) and `STACK:0` `64×` KV-reuse `k_flash_prefill_wmma_gqa`.
+- **Zero-Spill Native Volta `sm_70` `VTQ 1.0` Quadpair (`GGUF 64..69`) & `FITQ-SP8` (`GGUF 58..63`) Kernels**:
+  - **Native `VTQ 1.0` Quadpair Super-Tiles (`[8-Row × 128-Col]`, `0` Extra VRAM Bytes, 100% `STACK:0`)**: Coupled Companded-$E_8$ trellis (`2×R_64` 4-shuffle Hadamard, `0-IMUL`, `0x6000` zero-residual Direct-HMMA, `22.33 dB` uncalibrated SQNR at `VTQ_T4` `4.125 bpw`) with `240 B` `VtqSmemCb` (`3× LDS.128` + `PRMT` selector):
+    - `M = 1` Pure AR: power-cool `k_vtq_qp_m1_f16dot_sm70` (`REG:71/76, STACK:0`, `__hfma2` -> FP32 flush, `38.01 tok/s`).
+    - `M = 2..8`: zero-L1-thrash SMEM-X `k_vtq_qp_tc_m8_sm70` (`REG:63/64, STACK:0, SMEM:8576 B`, `6 CTAs/SM`, `0` bank conflicts).
+    - `M = 9..16`: 2-deep pipelined `k_vtq_qp_tc_m16_sm70` (`REG:80, STACK:0`, `3 CTAs/SM`, `8` `HMMA.884` ops/block/tile = `4×` fewer `HMMA` ops than non-Quadpair formats) with `3×SM` batch-invariant Split-K (`M=2` vs `M=16` diff `== 0.0f`).
+  - **2-Stream Overlapped Strip-Unpack `cuBLAS` `HMMA.884` Prefill + Native Volta `m8n8k4` FlashPrefill**: `VoltaPrefillOverlapPool` overlaps `k_unpack_vtq_strip_f16` (`REG:56, STACK:0`, 256B full-sector coalesced stores) on `unpack_stream` with `libcublas.so.12` `cublasGemmEx` (`125 TFLOPS`), paired with native Volta `m8n8k4` `k_flash_prefill_m8n8k4_d128_sm70` (`REG:128, STACK:0`, `1,259 / 1,099 / 938 tok/s` at `4K / 16K / 32K`) and `k_qkv_prep_d128_fast` (`REG:32, STACK:0`).
+  - **Persistent Full-VRAM CUDA Graph Capture**: Both Target Decode (`DecodeStepMeta`) and `DFlash-2` (`DFlashStepMeta`) capture reusable CUDA Graphs that persist across requests and multi-rep runs, with GPU `VTQ` row dequantization (`launch_dequant_vtq_rows_f32`), async `commit_tree_path`, and async `ingest_indexed_taps`.
   - Zero `<cuda_bf16.h>` / `__nv_bfloat16` dependency for clean `-DVXD_CUDA_ARCH=70-real` compilation on CUDA 12.8 / 12.9 (`-Werror` clean).
 - **First-Class `Muse-Glimmer-1.5-30B` & `Gemma-4-31B` Support**:
   - Exact `MuseGlimmerTextNormedEmbedding` (`embed_norm` on target while preserving raw unnormalized embeddings for `DFlash-2`), multiplicative sigmoid `attn_gate`, weightless QK-Norm (`qk_scale_factor = 3.87`), `39` SWA (`W = 2048`) + `13` Global `NoPE` layers, `post_norm_eps = 1e-8`, `output_multiplier = 0.196116` + `final_logit_softcap = 20.0`, and `o200k_base` 202K Byte-BPE tokenizer + `<|start|>...<|message|>...<|eot|>` chat template.
-- **Native `DFlash-2` (`DFlash2DraftModel`) + `ProseState` & Multi-Branch `SpecInfer` Lossless Tree Verification**:
-  - Always executes `DFlash-2` at its native trained `B = 16` non-causal block-diffusion window (`FITQ-SP8` + Split-Q8 codebooks + full-vocab LSE `row_mass` + 512-thread parallel `k_dflash2_selector_parallel` emitting primary chain + per-position Rank-2 & root Rank-3 branches in `< 1 KiB`).
-  - Live `ProseState` fence/domain detector + `TargetBucketEwma` (`R ∈ {2, 4, 8, 16}`, `NP = 1` vs `NP = 2`) chooses throughput-optimal `(B, L)` cutoffs (`gamma = 1.35` on prose, `1.12` on code/JSON) and packs unused budget slots with Rank-2/Rank-3 backup branches, verified **100% losslessly** at both `T = 0.0` (exact greedy tree walk) and `T > 0` (`SpecInfer` multi-branch residual rejection sampling, `KL == 0`).
+- **Full `VoltaXceed` Speculative Decoding Suite (`DFlash-2` + Adaptive Relax + Grammar Jump)**:
+  - **Native `DFlash-2` (`B = 16`) + Prose `lm_head` Fast-Path**: Always runs all 5 bidirectional layers at `q_len = 16` (100% training parity), with `STACK:0` `k_topk_stage1/2` (`REG:64`) and 512-thread `k_dflash2_selector_parallel` emitting primary chain + Rank-2 + Root Rank-3/Rank-4 + Step-1 Rank-3 backup branches (`n_draft_head = 8` 1-pass `m8` head on confirmed low-`E[τ]` prose).
+  - **Adaptive Variable Relaxed Acceptance (`VXD_ADAPTIVE_RELAX=1`)**: GPU Top-20 `k_logit_softcap_topk20_stage1/2` (zero full-vocab D2H), `verify_relaxed_from_topk20` with special/EOS protection, Hangul/CJK-aware `ProseState` (`--relax 0.30 --relax-prose 0.10`, or `--no-relax` for strict lossless).
+  - **100% Lossless Accelerators**: Pre-DFlash2 CPU Suffix Bypass (`VXD_DFLASH2_PRE_SUFFIX=1`), 2-token-verified PLD Tail Stabilizer + Bucket-Aware Suffix Tail Extension (`VXD_DFLASH2_SUFFIX=1`), Free-Slot Hardware-Tile Token Recycling + Rejected-Branch Carryover (`VXD_TOKEN_RECYCLING=1`), and Lossless Byte-Trie Grammar Jump-Forward (`VXD_GRAMMAR_JUMP=1`).
 - **Zero-Dependency OpenAI-Compatible HTTP/SSE Server (`vxd serve`)**:
-  - `/v1/chat/completions` (streaming SSE & non-streaming JSON), built-in dark-mode Web Playground (`/`), Multi-Turn Zero-Reprefill KV Prefix Reuse, and Byte-Trie JSON Schema Structured Outputs (`response_format: json_schema`).
+  - `/v1/chat/completions` (streaming SSE & non-streaming JSON), built-in dark-mode Web Playground (`/`), Multi-Turn Zero-Reprefill KV Prefix Reuse, `--relax` / `--no-relax`, and Byte-Trie JSON Schema Structured Outputs (`response_format: json_schema`).
 
 ## Build
 
@@ -74,7 +82,7 @@ All `DFlash-2` runs below are **100% Lossless** (`T = 0.0` exact greedy match; `
 cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WERROR=ON
 cmake --build build-sm70 -j
 
-# Verify host planner/tokenizer/grammar (5/5) & GPU Tensor Core kernels (12/12):
+# Verify host tests (8/8) & GPU Tensor Core / VTQ / Top-20 kernels (21/21):
 ./build-sm70/vxd-host-tests
 ./build-sm70/vxd kcheck --device 0
 ```
@@ -115,21 +123,21 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 
 # 2. Measure TTFT-separated Pure Prefill (4K / 16K / 32K, Best-of-3):
 ./build-sm70/vxd vx-prefill \
-  --model muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf \
+  --model muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter none \
   --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 \
   --reps 3 --device 0
 
-# 3. Run CLI / sparkDash benchmark with DFlash-2 B=16 speculative decoding:
+# 3. Run CLI / sparkDash benchmark with DFlash-2 B=16 (default Adaptive Relax; pass --no-relax for 100% strict lossless):
 ./build-sm70/vxd run \
-  --model muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf \
-  --drafter muse_glimmer_1_5_30b_dflash2_fitq_t3p5.gguf \
+  --model muse_glimmer_1_5_30b_vtq_t4.gguf \
+  --drafter muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --ctx 32768 --max-tokens 256 --temp 0.0 \
   --prompt "Write a lock-free ring buffer in modern C++20:"
 
 # 4. Launch OpenAI-compatible HTTP/SSE server + Web UI:
 ./build-sm70/vxd serve \
-  --model muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf \
-  --drafter muse_glimmer_1_5_30b_dflash2_fitq_t3p5.gguf \
+  --model muse_glimmer_1_5_30b_vtq_t4.gguf \
+  --drafter muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --host 0.0.0.0 --port 8080 --ctx 32768 --device 0
 ```

@@ -238,9 +238,18 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
   float* mm = y_mapped_opt ? (y_mapped_opt + static_cast<size_t>(m) * ldm) : nullptr;
 
   float sq = 0.0f;
-  for (int i = tid; i < D; i += 256) {
-    const float v = xm[i];
-    sq += v * v;
+  if (((D & 3) == 0) && ((ldx & 3) == 0)) {
+    const int D4 = D >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xm);
+    for (int i = tid; i < D4; i += 256) {
+      const float4 v4 = __ldg(x4 + i);
+      sq += v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w;
+    }
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      const float v = xm[i];
+      sq += v * v;
+    }
   }
 #pragma unroll
   for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
@@ -257,21 +266,41 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
 
   const float inv_rms = warp_sums[0];
   const int nb = D >> 7;
+  const bool vec4 = ((ldx & 3) == 0);
   for (int b = warp; b < nb; b += 8) {
     const int base = b * 128 + lane * 4;
-    float v[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      float sc = inv_rms;
+    float v0, v1, v2, v3;
+    if (vec4) {
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xm + base));
       if (w) {
-        const float wi = w[base + u];
-        sc *= (add_unit_offset ? (1.0f + wi) : wi);
+        const float4 wv = __ldg(reinterpret_cast<const float4*>(w + base));
+        v0 = xv.x * (inv_rms * (add_unit_offset ? (1.0f + wv.x) : wv.x));
+        v1 = xv.y * (inv_rms * (add_unit_offset ? (1.0f + wv.y) : wv.y));
+        v2 = xv.z * (inv_rms * (add_unit_offset ? (1.0f + wv.z) : wv.z));
+        v3 = xv.w * (inv_rms * (add_unit_offset ? (1.0f + wv.w) : wv.w));
+      } else {
+        v0 = xv.x * inv_rms; v1 = xv.y * inv_rms; v2 = xv.z * inv_rms; v3 = xv.w * inv_rms;
       }
-      v[u] = xm[base + u] * sc;
-      if (ym) ym[base + u] = v[u];
-      if (mm) mm[base + u] = v[u];
+      if (ym && ((ldy & 3) == 0)) *reinterpret_cast<float4*>(ym + base) = make_float4(v0, v1, v2, v3);
+      else if (ym) { ym[base] = v0; ym[base + 1] = v1; ym[base + 2] = v2; ym[base + 3] = v3; }
+      if (mm && ((ldm & 3) == 0)) *reinterpret_cast<float4*>(mm + base) = make_float4(v0, v1, v2, v3);
+      else if (mm) { mm[base] = v0; mm[base + 1] = v1; mm[base + 2] = v2; mm[base + 3] = v3; }
+    } else {
+      float v[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        float sc = inv_rms;
+        if (w) {
+          const float wi = w[base + u];
+          sc *= (add_unit_offset ? (1.0f + wi) : wi);
+        }
+        v[u] = xm[base + u] * sc;
+        if (ym) ym[base + u] = v[u];
+        if (mm) mm[base + u] = v[u];
+      }
+      v0 = v[0]; v1 = v[1]; v2 = v[2]; v3 = v[3];
     }
-    store_rot128_outputs(v[0], v[1], v[2], v[3], m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
   }
 }
 
@@ -2195,6 +2224,39 @@ inline void launch_fitq_wmma_sm70_typed(cudaStream_t stream, const uint8_t* d_w,
       d_w, rb, N, K, d_x_rot_f16, M, d_y, ldy, accumulate);
 }
 
+// Per-device 2-stream double-buffered ping-pong pool overlapping `Unpack(strip i+1) || cublasGemmEx(strip i)` in Prefill!
+struct VoltaPrefillOverlapPool {
+  cudaStream_t unpack_stream = nullptr;
+  cudaEvent_t ev_start = nullptr;
+  cudaEvent_t ev_up[2] = {nullptr, nullptr};
+  cudaEvent_t ev_gm[2] = {nullptr, nullptr};
+  bool ready = false;
+};
+
+inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
+  static std::mutex mu;
+  static VoltaPrefillOverlapPool per_dev[16] = {};
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  if (dev < 0 || dev >= 16) return nullptr;
+  std::lock_guard<std::mutex> lk(mu);
+  auto& p = per_dev[dev];
+  if (!p.ready) {
+    if (cudaStreamCreateWithFlags(&p.unpack_stream, cudaStreamNonBlocking) == cudaSuccess &&
+        cudaEventCreateWithFlags(&p.ev_start, cudaEventDisableTiming) == cudaSuccess &&
+        cudaEventCreateWithFlags(&p.ev_up[0], cudaEventDisableTiming) == cudaSuccess &&
+        cudaEventCreateWithFlags(&p.ev_up[1], cudaEventDisableTiming) == cudaSuccess &&
+        cudaEventCreateWithFlags(&p.ev_gm[0], cudaEventDisableTiming) == cudaSuccess &&
+        cudaEventCreateWithFlags(&p.ev_gm[1], cudaEventDisableTiming) == cudaSuccess) {
+      p.ready = true;
+    } else {
+      (void)cudaGetLastError();
+      return nullptr;
+    }
+  }
+  return &p;
+}
+
 template <int FTYPE>
 inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_t* d_w, size_t rb, int N_total, int K,
                                                 const __half* d_x_rot_f16, int M,
@@ -2212,9 +2274,66 @@ inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8
     attr_set = true;
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   __half* d_w_f16 = static_cast<__half*>(d_scratch);
   const int nb = K >> 7;
   const int nb4 = (nb + 3) >> 2;
+  const float alpha = 0.0625f;
+  const float beta = accumulate ? 1.0f : 0.0f;
+
+  struct StripJob { int seg_start; int r0; int n_strip; float* seg_y; int seg_ldy; };
+  StripJob jobs[64];
+  int n_jobs = 0;
+  bool can_overlap = (half_rows >= 2048);
+  if (can_overlap) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+      can_overlap = false;
+    }
+  }
+  if (can_overlap) {
+    for (int s = 0; s < out_segs.nseg && n_jobs < 64; ++s) {
+      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+      const int seg_rows = out_segs.end_row[s] - seg_start;
+      float* seg_y = out_segs.y[s];
+      const int seg_ldy = out_segs.ldy[s];
+      if (!seg_y || seg_rows <= 0) continue;
+      for (int r0 = 0; r0 < seg_rows && n_jobs < 64; r0 += half_rows) {
+        jobs[n_jobs++] = StripJob{seg_start, r0, std::min(half_rows, seg_rows - r0), seg_y, seg_ldy};
+      }
+    }
+  }
+
+  VoltaPrefillOverlapPool* ov = (can_overlap && n_jobs >= 2 && n_jobs < 64) ? get_volta_prefill_overlap() : nullptr;
+  if (ov) {
+    __half* buf[2] = {d_w_f16, d_w_f16 + static_cast<size_t>(half_rows) * K};
+    (void)cudaEventRecord(ov->ev_start, stream);
+    (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_start, 0);
+    for (int i = 0; i < n_jobs; ++i) {
+      const auto& jb = jobs[i];
+      const int pp = i & 1;
+      if (i >= 2) (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_gm[pp], 0);
+      const int up_grid = std::min(2048, (jb.n_strip * nb4 + 7) / 8);
+      if (is_sp) {
+        k_unpack_fitq_sp_strip_f16<FTYPE><<<up_grid, 256, 0, ov->unpack_stream>>>(
+            d_w, N_total, jb.seg_start + jb.r0, jb.n_strip, K, buf[pp]);
+      } else {
+        k_unpack_fitq_strip_f16<FTYPE><<<up_grid, 256, 0, ov->unpack_stream>>>(
+            d_w + static_cast<size_t>(jb.seg_start + jb.r0) * rb, rb, jb.n_strip, K, buf[pp]);
+      }
+      (void)cudaEventRecord(ov->ev_up[pp], ov->unpack_stream);
+      (void)cudaStreamWaitEvent(stream, ov->ev_up[pp], 0);
+      if (!dynamic_cublas().gemm_f16_tn_f32(stream, jb.n_strip, M, K, alpha, buf[pp], K, d_x_rot_f16, K, beta,
+                                            jb.seg_y + jb.r0, jb.seg_ldy)) {
+        const dim3 grid(static_cast<unsigned>((jb.n_strip + 127) / 128),
+                        static_cast<unsigned>((M + 127) / 128));
+        k_wmma_gemm_f16_sm70<<<grid, 256, smem_bytes, stream>>>(
+            buf[pp], jb.n_strip, K, d_x_rot_f16, M, jb.seg_y + jb.r0, jb.seg_ldy, accumulate);
+      }
+      (void)cudaEventRecord(ov->ev_gm[pp], stream);
+    }
+    return;
+  }
 
   for (int s = 0; s < out_segs.nseg; ++s) {
     const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
@@ -2234,8 +2353,6 @@ inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8
         k_unpack_fitq_strip_f16<FTYPE><<<up_grid, 256, 0, stream>>>(
             d_w + static_cast<size_t>(seg_start + r0) * rb, rb, n_strip, K, d_w_f16);
       }
-      const float alpha = 0.0625f;
-      const float beta = accumulate ? 1.0f : 0.0f;
       if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, alpha, d_w_f16, K, d_x_rot_f16, K, beta,
                                             seg_y + r0, seg_ldy)) {
         const dim3 grid(static_cast<unsigned>((n_strip + 127) / 128),
@@ -2337,34 +2454,48 @@ template <int VTYPE>
 inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
                                         const __half* d_x_rot_qp_f16, int M,
                                         const OutSeg4& out_segs, bool accumulate) {
-  static int cached_bps_m8 = 0;
-  static int cached_bps_m16 = 0;
+  static bool attrs_init = false;
   constexpr size_t smem_m16 = sizeof(vtq_gpu::VtqQpTcM16Smem<VTYPE>);
-  if (cached_bps_m8 == 0) {
-    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4>,
+  if (!attrs_init) {
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, true>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
-    int bps = 6;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4>, 128, 0) != cudaSuccess || bps <= 0) {
-      bps = 6;
-    }
-    cached_bps_m8 = bps;
-  }
-  if (cached_bps_m16 == 0) {
-    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4>,
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, false, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, true, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_m16 > 48 * 1024) {
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_m16));
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_m16));
     }
-    int bps = 3;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4>, 256, smem_m16) != cudaSuccess || bps <= 0) {
-      bps = 3;
-    }
-    cached_bps_m16 = bps;
+    attrs_init = true;
   }
 
-  // Batch-invariant Split-K `S` depends ONLY on `(N, K, sms)` -> guarantees `M=1` vs `M=16` diff == `0.0f`!
+  // Batch-invariant Split-K `S` for `M >= 2` depends ONLY on `(N, K, sms)` -> guarantees `M=2..8` vs `M=16` diff == `0.0f`!
+  // Target `3 * sms` (`240` CTAs on V100 -> `S = 3` on `N=6656` wo/down, eliminating 40% SM tail-wave idle!).
   const int sms = current_device_sms();
   const int n_tiles_64 = (N + 63) / 64;
   const int n_tiles_32 = (N + 31) / 32;
@@ -2373,14 +2504,17 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   int S = 1;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
-  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 2 * sms) {
+  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 3 * sms) {
     const auto sc = get_volta_splitk_scratch();
     if (sc.d_ws && sc.d_cnt) {
-      S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, std::max(1, (2 * sms + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+      const int target_ctas = (nb >= 32) ? (3 * sms) : (2 * sms);
+      S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+                    std::max(1, (target_ctas + n_tiles_64 - 1) / std::max(1, n_tiles_64))});
       d_ws = sc.d_ws;
       d_cnt = sc.d_cnt;
     }
   }
+  const bool aligned8 = ((N & 7) == 0);
 
   for (int m0 = 0; m0 < M; m0 += 16) {
     const int mn = std::min(16, M - m0);
@@ -2389,16 +2523,75 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     for (int s = 0; s < sub_segs.nseg; ++s) {
       if (sub_segs.y[s]) sub_segs.y[s] += static_cast<size_t>(m0) * sub_segs.ldy[s];
     }
-    if (mn <= 8) {
-      const int grid_x = (S == 1) ? std::min(n_tiles_32, std::max(1, cached_bps_m8 * sms)) : n_tiles_32;
-      const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(S));
-      vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4><<<grid, 128, 0, stream>>>(
-          d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+    if (mn == 1) {
+      // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
+      int S1 = S;
+      if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
+        const auto sc = get_volta_splitk_scratch();
+        if (sc.d_ws && sc.d_cnt) {
+          const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
+          S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+                         std::max(S1, (target_ctas + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+          d_ws = sc.d_ws;
+          d_cnt = sc.d_cnt;
+        }
+      }
+      if (S1 <= 1) {
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_32, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+        } else {
+          vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, false><<<n_tiles_32, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+        }
+      } else {
+        const dim3 grid(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S1));
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, true><<<grid, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+        } else {
+          vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, false><<<grid, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+        }
+      }
+    } else if (mn <= 8) {
+      if (S <= 1) {
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_32, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+        } else {
+          vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, false, false><<<n_tiles_32, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+        }
+      } else {
+        const dim3 grid(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S));
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, true, true><<<grid, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+        } else {
+          vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, true, false><<<grid, 128, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+        }
+      }
     } else {
-      const int grid_x = (S == 1) ? std::min(n_tiles_64, std::max(1, cached_bps_m16 * sms)) : n_tiles_64;
-      const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(S));
-      vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4><<<grid, 256, smem_m16, stream>>>(
-          d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+      if (S <= 1) {
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_64, 256, smem_m16, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+        } else {
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, false, false><<<n_tiles_64, 256, smem_m16, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+        }
+      } else {
+        const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, true><<<grid, 256, smem_m16, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+        } else {
+          vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false><<<grid, 256, smem_m16, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+        }
+      }
     }
   }
 }
@@ -2420,8 +2613,61 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
     attr_set = true;
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   __half* d_w_f16 = static_cast<__half*>(d_scratch);
   const int nb = K >> 7;
+  const float alpha = 0.0625f;
+  const float beta = accumulate ? 1.0f : 0.0f;
+
+  struct StripJob { int seg_start; int r0; int n_strip; float* seg_y; int seg_ldy; };
+  StripJob jobs[64];
+  int n_jobs = 0;
+  bool can_overlap = (half_rows >= 2048);
+  if (can_overlap) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+      can_overlap = false;
+    }
+  }
+  if (can_overlap) {
+    for (int s = 0; s < out_segs.nseg && n_jobs < 64; ++s) {
+      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+      const int seg_rows = out_segs.end_row[s] - seg_start;
+      float* seg_y = out_segs.y[s];
+      const int seg_ldy = out_segs.ldy[s];
+      if (!seg_y || seg_rows <= 0) continue;
+      for (int r0 = 0; r0 < seg_rows && n_jobs < 64; r0 += half_rows) {
+        jobs[n_jobs++] = StripJob{seg_start, r0, std::min(half_rows, seg_rows - r0), seg_y, seg_ldy};
+      }
+    }
+  }
+
+  VoltaPrefillOverlapPool* ov = (can_overlap && n_jobs >= 2 && n_jobs < 64) ? get_volta_prefill_overlap() : nullptr;
+  if (ov) {
+    __half* buf[2] = {d_w_f16, d_w_f16 + static_cast<size_t>(half_rows) * K};
+    (void)cudaEventRecord(ov->ev_start, stream);
+    (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_start, 0);
+    for (int i = 0; i < n_jobs; ++i) {
+      const auto& jb = jobs[i];
+      const int pp = i & 1;
+      if (i >= 2) (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_gm[pp], 0);
+      const int total_tiles = ((jb.n_strip + 7) >> 3) * nb;
+      const int up_grid = std::min(2048, (total_tiles + 7) / 8);
+      vtq_gpu::k_unpack_vtq_strip_f16<VTYPE><<<up_grid, 256, 0, ov->unpack_stream>>>(
+          d_w, N_total, jb.seg_start + jb.r0, jb.n_strip, K, buf[pp], is_qp);
+      (void)cudaEventRecord(ov->ev_up[pp], ov->unpack_stream);
+      (void)cudaStreamWaitEvent(stream, ov->ev_up[pp], 0);
+      if (!dynamic_cublas().gemm_f16_tn_f32(stream, jb.n_strip, M, K, alpha, buf[pp], K, d_x_rot_qp_f16, K, beta,
+                                            jb.seg_y + jb.r0, jb.seg_ldy)) {
+        const dim3 grid(static_cast<unsigned>((jb.n_strip + 127) / 128),
+                        static_cast<unsigned>((M + 127) / 128));
+        k_wmma_gemm_f16_sm70<<<grid, 256, smem_bytes, stream>>>(
+            buf[pp], jb.n_strip, K, d_x_rot_qp_f16, M, jb.seg_y + jb.r0, jb.seg_ldy, accumulate);
+      }
+      (void)cudaEventRecord(ov->ev_gm[pp], stream);
+    }
+    return;
+  }
 
   for (int s = 0; s < out_segs.nseg; ++s) {
     const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
@@ -2436,8 +2682,6 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
       const int up_grid = std::min(2048, (total_tiles + 7) / 8);
       vtq_gpu::k_unpack_vtq_strip_f16<VTYPE><<<up_grid, 256, 0, stream>>>(
           d_w, N_total, seg_start + r0, n_strip, K, d_w_f16, is_qp);
-      const float alpha = 0.0625f;
-      const float beta = accumulate ? 1.0f : 0.0f;
       if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, alpha, d_w_f16, K, d_x_rot_qp_f16, K, beta,
                                             seg_y + r0, seg_ldy)) {
         const dim3 grid(static_cast<unsigned>((n_strip + 127) / 128),

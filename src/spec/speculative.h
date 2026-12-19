@@ -24,11 +24,14 @@ namespace axd::spec {
 struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
   int draft_chain_len = 8;   // Depth when using a companion VRAM draft model
-  float temperature = 0.0f;  // 0.0f = strict lossless greedy; > 0.0f = lossless SpecInfer rejection sampling
+  float temperature = 0.0f;  // 0.0f = greedy; > 0.0f = lossless SpecInfer rejection sampling
   uint64_t seed = 42;
+  float relax_r = 0.0f;       // 0.0f = 100% strict lossless; > 0.0f (e.g. 0.30) = VoltaXceed quality-gated relaxed greedy
+  float relax_r_prose = 0.0f; // Prose relaxed threshold (e.g. 0.10 when ProseState detects prose)
+  bool adaptive_relax = true; // VoltaXceed Adaptive Variable Relaxed Acceptance (VXD_ADAPTIVE_RELAX=1)
   std::vector<int32_t> extra_eos_ids;          // Additional stop tokens (e.g. `<|eot|>`, `<turn|>`)
   const JsonSchemaGrammar* grammar = nullptr;  // Optional Grammar-Guided JSON Schema constraint
-  const tok::Tokenizer* tokenizer = nullptr;   // Optional tokenizer enabling VoltaXceed `ProseState` detector
+  const tok::Tokenizer* tokenizer = nullptr;   // Optional tokenizer enabling VoltaXceed `ProseState` & special-token guard
   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
@@ -38,6 +41,8 @@ struct SpecResult {
   std::vector<int32_t> tokens;
   uint64_t rounds = 0;
   uint64_t total_accepted = 0;  // sum of tau across rounds (tau >= 1 every round)
+  uint64_t relaxed_accepts = 0; // non-argmax relaxed token acceptances (0 in strict lossless / T>0 / grammar)
+  uint64_t suffix_bypasses = 0; // rounds where Pre-DFlash2 CPU Suffix Bypass skipped DFlash-2
   double prefill_ms = 0.0;
   double gen_ms = 0.0;
   double draft_ms = 0.0;
@@ -56,11 +61,24 @@ class SuffixTreeDrafter {
   void reset(std::span<const int32_t> prompt);
   void append(int32_t tok);
 
+  const std::vector<int32_t>& history() const { return history_; }
   engine::TreeWindow draft_tree(int32_t root_token, int max_nodes, bool linear_only = false) const;
 
  private:
   std::vector<int32_t> history_;
 };
+
+// Bit-exact GPU Top-20 equivalent of VoltaXceed `spec::verify_relaxed` (zero full-vocab D2H).
+// Accepts exact argmax first; else accepts first child in Top-20 with `exp(z_t - z_max) >= eff_relax_r`
+// (and optional `VX_MTP3_RUNNER_UP` runner-up `0.65 * R`), never overriding or emitting protected/special tokens.
+int verify_relaxed_from_topk20(const engine::TreeWindow& tree,
+                               const engine::Top20Row* top20,
+                               double eff_relax_r,
+                               int max_accept_draft,
+                               const std::function<bool(int32_t)>& is_stop_tok,
+                               const std::function<bool(int32_t)>& is_protected_tok,
+                               std::vector<int32_t>& accepted_nodes,
+                               int32_t& bonus_tok);
 
 // Lossless SpecInfer Multi-Branch Tree Rejection Sampler (`T > 0`, Miao et al. ASPLOS 2024 Theorem 3.1).
 // Guarantees exact target distribution (`KL == 0.0`) for arbitrary trees combining a stochastic primary child

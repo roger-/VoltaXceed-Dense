@@ -1467,6 +1467,9 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   scfg.window_size = cfg_.default_spec_window;
   scfg.temperature = temperature;
   scfg.seed = seed;
+  scfg.relax_r = (temperature <= 0.0f && !grammar) ? cfg_.default_relax_r : 0.0f;
+  scfg.relax_r_prose = (temperature <= 0.0f && !grammar) ? cfg_.default_relax_r_prose : 0.0f;
+  scfg.adaptive_relax = true;
   scfg.extra_eos_ids = extra_eos_ids_;
   scfg.grammar = grammar.get();
   scfg.tokenizer = &tok_;

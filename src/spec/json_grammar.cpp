@@ -964,6 +964,121 @@ int32_t JsonSchemaGrammar::mask_logits(const JsonGrammarState& st, float* logits
   return best_id;
 }
 
+int32_t JsonSchemaGrammar::single_allowed_token(const JsonGrammarState& st) const {
+  if (st.dead) return -1;
+  const auto& bits = allowed_bitset(st);
+  int32_t found = -1;
+  for (size_t w = 0; w < bits.size(); ++w) {
+    uint64_t m = bits[w];
+    if (m == 0) continue;
+    if (found >= 0 || (m & (m - 1)) != 0) return -1;
+    int bit = 0;
+    while (((m >> bit) & 1ull) == 0) ++bit;
+    found = static_cast<int32_t>(w * 64 + static_cast<size_t>(bit));
+  }
+  return found;
+}
+
+std::vector<int32_t> JsonSchemaGrammar::forced_tokens(const JsonGrammarState& st, int max_tokens) const {
+  std::vector<int32_t> out;
+  if (st.dead || max_tokens <= 0) return out;
+
+  auto match_longest_trie_tok = [&](std::string_view lit) -> int32_t {
+    if (lit.empty()) return -1;
+    const auto& nodes = trie_->nodes();
+    const auto& tids = trie_->tok_ids();
+    uint32_t idx = 0;
+    const uint32_t n = static_cast<uint32_t>(nodes.size());
+    uint32_t cur_end = n;
+    int32_t best_tok = -1;
+    for (size_t d = 0; d < lit.size(); ++d) {
+      const uint8_t want = static_cast<uint8_t>(lit[d]);
+      bool found_child = false;
+      while (idx < cur_end) {
+        const auto& nd = nodes[idx];
+        if (nd.depth != d + 1) {
+          idx = nd.skip;
+          continue;
+        }
+        if (nd.byte == want) {
+          if (nd.tok_beg < nd.tok_end) {
+            best_tok = tids[nd.tok_beg];
+          }
+          cur_end = nd.skip;
+          idx = idx + 1;
+          found_child = true;
+          break;
+        }
+        if (nd.byte > want) break;
+        idx = nd.skip;
+      }
+      if (!found_child) break;
+    }
+    return best_tok;
+  };
+
+  JsonGrammarState cur = st;
+  while (static_cast<int>(out.size()) < max_tokens && !cur.dead) {
+    // 1) Check mandatory deterministic literal byte suffix from current PDA state (O(1)):
+    std::string literal;
+    if (!cur.frames.empty()) {
+      const JsonGrammarFrame& f = cur.frames.back();
+      const SchemaNode& sn = nodes_[static_cast<size_t>(f.node_idx)];
+      if (f.phase == kObjInKey && !sn.additional_props &&
+          f.cand_mask != 0 && (f.cand_mask & (f.cand_mask - 1)) == 0) {
+        int p = 0;
+        while (((f.cand_mask >> p) & 1ull) == 0) ++p;
+        if (static_cast<size_t>(p) < sn.props.size() && f.key_pos <= sn.props[static_cast<size_t>(p)].name.size()) {
+          literal = sn.props[static_cast<size_t>(p)].name.substr(f.key_pos);
+          literal.push_back('"');
+          literal.push_back(':');
+        }
+      } else if (f.phase == kBoolTrue && f.sub < 4) {
+        literal = std::string("true").substr(f.sub);
+      } else if (f.phase == kBoolFalse && f.sub < 5) {
+        literal = std::string("false").substr(f.sub);
+      } else if (f.phase == kNullBody && f.sub < 4) {
+        literal = std::string("null").substr(f.sub);
+      } else if ((f.phase == kObjFirstKeyOrEnd || f.phase == kObjNextKey) && !sn.additional_props) {
+        const uint64_t all_p = (sn.props.size() >= 64) ? ~0ull : ((1ull << sn.props.size()) - 1ull);
+        const uint64_t avail = all_p & ~f.seen_mask;
+        const bool must_add_key = (f.phase == kObjNextKey) || ((f.seen_mask & sn.required_mask) != sn.required_mask);
+        if (must_add_key && avail != 0 && (avail & (avail - 1)) == 0) {
+          int p = 0;
+          while (((avail >> p) & 1ull) == 0) ++p;
+          if (static_cast<size_t>(p) < sn.props.size()) {
+            literal.push_back('"');
+            literal += sn.props[static_cast<size_t>(p)].name;
+            literal.push_back('"');
+            literal.push_back(':');
+          }
+        }
+      } else if (f.phase == kObjColon) {
+        literal = ":";
+      }
+    }
+
+    int32_t next_tok = -1;
+    if (!literal.empty()) {
+      const int32_t mt = match_longest_trie_tok(literal);
+      if (mt >= 0 && is_token_allowed(cur, mt)) {
+        next_tok = mt;
+      }
+    }
+    if (next_tok < 0) {
+      next_tok = single_allowed_token(cur);
+    }
+    if (next_tok < 0) break;
+
+    out.push_back(next_tok);
+    if (std::find(end_tokens_.begin(), end_tokens_.end(), next_tok) != end_tokens_.end()) {
+      break;
+    }
+    cur = advance(cur, next_tok);
+  }
+  return out;
+}
+
 bool JsonSchemaGrammar::validate_complete_json(std::string_view json_text) const {
   JsonGrammarState st = start_state();
   if (!step_bytes(st, json_text)) return false;

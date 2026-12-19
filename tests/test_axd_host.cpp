@@ -10,8 +10,10 @@
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
 #include "kern/fitq_sp.cuh"
+#include "spec/adaptive_relax.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
+#include "spec/token_recycling.h"
 #include "tokenizer/tokenizer.h"
 #if defined(AXD_HAVE_CUDA)
 #include "server/openai_server.h"
@@ -479,6 +481,103 @@ void test_specinfer_multibranch_unbiasedness() {
   std::printf(" [PASS] SpecInfer Multi-Branch Tree T=0.7 Unbiasedness (80K trials: max_TV0=%.4f, backup_rescues=%d, max_TV2=%.4f)\n",
               max_err0, node2_visits, max_err2);
 }
+
+void test_adaptive_relax_recycling_and_grammar_jump() {
+  // 1) AdaptiveRelaxState: warmup -> high-exact bypass -> periodic probe -> drift backoff
+  axd::spec::AdaptiveRelaxState ar;
+  AXD_EXPECT(ar.effective_relax_r(0.0f, true) == 0.0f, "base_r=0 always returns 0");
+  AXD_EXPECT(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f, "warmup window 0 returns base_r");
+  ar.observe(10, 9, 0, 0.30f);
+  ar.observe(10, 9, 0, 0.30f);
+  AXD_EXPECT(ar.effective_relax_r(0.30f, true) == 0.0f, "high exact ratio >= 0.76 triggers strict exact bypass");
+  for (int w = 0; w < 8; ++w) ar.observe(10, 9, 0, 0.0f);
+  AXD_EXPECT(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f, "periodic probe re-engages after 8 bypasses");
+
+  axd::spec::AdaptiveRelaxState ar_drift;
+  for (int w = 0; w < 8; ++w) {
+    ar_drift.observe(8, (w % 2 == 0) ? 2 : 0, (w % 2 == 0) ? 1 : 0, 0.30f);
+  }
+  const float r_after_drift = ar_drift.effective_relax_r(0.30f, true);
+  AXD_EXPECT(r_after_drift == 0.0f || r_after_drift > 0.30f, "post-relax collapse tightens or bypasses");
+
+  // 2) TokenRecyclingCache: rejected-branch carryover + trigram + adjacency
+  auto rc = std::make_unique<axd::spec::TokenRecyclingCache>();
+  const int32_t nodes[3] = {10, 20, 30};
+  const int32_t parents[3] = {-1, 0, 0};
+  const int32_t argmaxes[3] = {20, 40, 50};
+  const uint8_t acc_f[3] = {1, 1, 0};  // node 2 (tok 30) was rejected, its target argmax 50 is harvested as carryover!
+  rc->record_verified_window(nodes, parents, argmaxes, nullptr, acc_f, 3, 5);
+  const auto prop_co = rc->propose_continuation(30, 10, 0.0f, -1, 0.45f);
+  AXD_EXPECT(prop_co.source == axd::spec::TokenRecyclingCache::kCarryover && prop_co.top1 == 50,
+             "TokenRecyclingCache harvests rejected-branch carryover transition");
+  const auto prop_tri = rc->propose_continuation(20, 10, 0.0f, -1, 0.45f);
+  AXD_EXPECT(prop_tri.source == axd::spec::TokenRecyclingCache::kTrigram && prop_tri.top1 == 40,
+             "TokenRecyclingCache recalls verified trigram transition");
+
+  // 3) verify_relaxed_from_topk20: exact priority + relaxed pass + protected/special token guard
+  axd::engine::TreeWindow tw;
+  tw.tokens = {0, 2, 3};
+  tw.parent = {-1, 0, 1};
+  axd::engine::Top20Row rows[3];
+  for (int r = 0; r < 3; ++r) {
+    for (int k = 0; k < 20; ++k) { rows[r].ids[k] = -1; rows[r].vals[k] = -1e38f; }
+  }
+  // Node 0: argmax=1 (z=10.0), runner-up=2 (z=9.0 -> exp(-1.0)=0.368 >= 0.30 -> relaxed accept!)
+  rows[0].ids[0] = 1; rows[0].vals[0] = 10.0f;
+  rows[0].ids[1] = 2; rows[0].vals[1] = 9.0f;
+  // Node 1: argmax=7 (EOS/protected! z=10.0), runner-up=3 (z=9.9) -> MUST NOT override protected argmax!
+  rows[1].ids[0] = 7; rows[1].vals[0] = 10.0f;
+  rows[1].ids[1] = 3; rows[1].vals[1] = 9.9f;
+  rows[2].ids[0] = 4; rows[2].vals[0] = 10.0f;
+
+  std::vector<int32_t> acc_nodes;
+  int32_t bonus = -1;
+  const int rel_n = axd::spec::verify_relaxed_from_topk20(
+      tw, rows, 0.30, 8,
+      [](int32_t t) { return t == 7; },
+      [](int32_t t) { return t == 7; },
+      acc_nodes, bonus);
+  AXD_EXPECT(rel_n == 1 && acc_nodes.size() == 2 && acc_nodes[1] == 1 && bonus == 7,
+             "verify_relaxed_from_topk20 accepts node 1 via R=0.30 and refuses to override protected EOS argmax 7");
+
+  // 4) JsonSchemaGrammar::forced_tokens (Lossless Grammar Jump-Forward)
+  axd::tok::VocabConfig v;
+  v.model = "gpt2";
+  v.tokens = {"<eos>", "{", "}", "\"", ":", "name", "\"name\":", "true", "tr", "ue", "x"};
+  v.scores.assign(v.tokens.size(), -1.0f);
+  v.types = {3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  v.eos_id = 0;
+  axd::tok::Tokenizer tok(v);
+  auto trie = axd::spec::VocabByteTrie::build(tok);
+  const std::string schema = R"({"type":"object","properties":{"name":{"type":"boolean"}},"required":["name"],"additionalProperties":false})";
+  axd::spec::JsonSchemaGrammar g(schema, trie, {0});
+  auto st = g.start_state();
+  st = g.advance(st, 1);  // '{'
+  const auto jf = g.forced_tokens(st, 4);
+  AXD_EXPECT(!jf.empty() && jf[0] == 6, "forced_tokens jumps mandatory literal '\"name\":' in 1 token");
+
+  // 5) ProseState: Korean markdown prose stays prose()==true while Korean JSON is prose()==false!
+  axd::tok::VocabConfig kv;
+  kv.model = "spm";
+  kv.tokens = {"<eos>", "해시", "맵은", "키를", "값에", "연결하는", "자료구조", "입니다.", "\n\n", "###", ":", "`", "{", "}", "\""};
+  kv.scores.assign(kv.tokens.size(), -1.0f);
+  kv.types.assign(kv.tokens.size(), 1);
+  kv.types[0] = 3;
+  axd::tok::Tokenizer ktok(kv);
+  auto ptab = axd::spec::ProseTable::from_tokenizer(ktok);
+  axd::spec::ProseState ps_ko(ptab);
+  // Push 20 tokens of Korean markdown prose including headings, paragraph breaks, and colon:
+  for (int i = 0; i < 3; ++i) {
+    ps_ko.push(1); ps_ko.push(2); ps_ko.push(3); ps_ko.push(4); ps_ko.push(5); ps_ko.push(6); ps_ko.push(7);
+  }
+  ps_ko.push(8); ps_ko.push(9); ps_ko.push(10); ps_ko.push(8);
+  AXD_EXPECT(ps_ko.prose(), "ProseState recognizes Korean markdown prose with Hangul wcwidth=2 weighting");
+  axd::spec::ProseState ps_json(ptab);
+  ps_json.push(12); ps_json.push(14); ps_json.push(1); ps_json.push(14); ps_json.push(10);
+  AXD_EXPECT(!ps_json.prose(), "ProseState rejects Korean JSON immediately via brace_depth");
+
+  std::printf(" [PASS] AdaptiveRelaxState + TokenRecyclingCache + Top20 verify_relaxed + Grammar Jump-Forward + KO ProseState\n");
+}
 #endif
 
 }  // namespace
@@ -495,6 +594,7 @@ int main() {
 #if defined(AXD_HAVE_CUDA)
     test_openai_server_protocol_and_chat();
     test_specinfer_multibranch_unbiasedness();
+    test_adaptive_relax_recycling_and_grammar_jump();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

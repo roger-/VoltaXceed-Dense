@@ -5,12 +5,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "core/error.h"
+#include "spec/adaptive_relax.h"
 #include "spec/prose.h"
+#include "spec/token_recycling.h"
 
 namespace axd::spec {
 
@@ -159,12 +163,12 @@ int32_t sample_categorical(const std::vector<float>& probs, std::mt19937_64& rng
 }
 
 // Live EWMA hardware bucket latency estimator for `HybridDenseEngine::evaluate_tree`:
-//   Buckets: `R <= 2`, `R <= 4`, `R <= 8` (`NP = 1` single-pass m8n8k4), `R <= 16` (`NP = 2` dual-pass m8n8k4).
+//   Buckets: `R <= 2`, `R <= 4`, `R <= 8` (`NP = 1` single-pass m8n8k4 — near-flat cost!), `R <= 16` (`NP = 2` dual-pass).
 struct TargetBucketEwma {
   static constexpr int kNB = 4;
   static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16};
-  std::array<double, kNB> prior_ms = {19.8, 21.0, 22.8, 27.6};
-  std::array<double, kNB> cur_ms = {19.8, 21.0, 22.8, 27.6};
+  std::array<double, kNB> prior_ms = {28.5, 28.7, 29.0, 35.0};
+  std::array<double, kNB> cur_ms = {28.5, 28.7, 29.0, 35.0};
   std::array<uint32_t, kNB> count = {0, 0, 0, 0};
 
   static int bucket_idx(int rows) {
@@ -277,7 +281,291 @@ bool zero_point_and_normalize(std::vector<float>& p_rem, int32_t cand, int V) {
   return true;
 }
 
+// Finds the most recent match of a suffix `seq[seq_len - k .. seq_len - 1]` (`k >= min_k`) inside `seq[0 .. seq_len - 2]`.
+int find_recent_kgram(const int32_t* seq, int seq_len, int min_k, int& out_k) {
+  out_k = 0;
+  if (!seq || seq_len <= min_k + 1) return -1;
+  const int k_max = std::min(12, seq_len - 2);
+  for (int k = k_max; k >= min_k; --k) {
+    const int32_t* pat = seq + (seq_len - k);
+    for (int j = seq_len - k - 1; j >= 0; --j) {
+      if (std::memcmp(seq + j, pat, static_cast<size_t>(k) * sizeof(int32_t)) == 0) {
+        out_k = k;
+        return j;
+      }
+    }
+  }
+  return -1;
+}
+
+// Ported 1:1 from VoltaXceed `dflash2_cuda.cu`: 2-token-verified PLD + DFlash2 tail stabilizer (100% lossless).
+bool stabilize_pld_tail(const int32_t* hist, int hist_len, int32_t root_token,
+                        const std::function<bool(int32_t)>& is_stop_tok,
+                        int M, int32_t* raw_toks, float* raw_probs,
+                        int32_t* raw_alt_toks, float* raw_alt_probs) {
+  if (!hist || hist_len < 10 || M < 6) return false;
+  const int max_cap = hist_len + 1 + M;
+  int32_t seq_stk[4160];
+  std::vector<int32_t> seq_heap;
+  int32_t* seq = seq_stk;
+  if (max_cap > 4160) {
+    seq_heap.resize(static_cast<size_t>(max_cap));
+    seq = seq_heap.data();
+  }
+  std::memcpy(seq, hist, static_cast<size_t>(hist_len) * sizeof(int32_t));
+  seq[hist_len] = root_token;
+
+  int best_p = -1;
+  int best_j = -1;
+  int best_k = 0;
+  for (int p = 1; p <= std::min(5, M - 3); ++p) {
+    if (p >= 2 && raw_probs[p - 1] < 0.70f) break;
+    if (is_stop_tok(raw_toks[p - 1])) return false;
+    seq[hist_len + p] = raw_toks[p - 1];
+    const int seq_len = hist_len + 1 + p;
+    int km = 0;
+    const int jm = find_recent_kgram(seq, seq_len, 4, km);
+    if (jm < 0) continue;
+    const int c0 = jm + km;
+    if (c0 + 1 >= seq_len - 1) continue;
+    const int32_t h0 = seq[c0];
+    const int32_t h1 = seq[c0 + 1];
+    const bool agree0 = (h0 == raw_toks[p]);
+    const bool agree1 = (h1 == raw_toks[p + 1] || h1 == raw_alt_toks[p + 1]);
+    if (agree0 && (agree1 || km >= 7)) {
+      best_p = p;
+      best_j = jm;
+      best_k = km;
+      break;
+    }
+  }
+  if (best_p < 0) return false;
+
+  for (int i = 0; i < best_p; ++i) seq[hist_len + 1 + i] = raw_toks[i];
+  int seq_len = hist_len + 1 + best_p;
+  int cur_pos = best_j + best_k;
+  const int orig_limit = hist_len + 1;
+  bool changed = false;
+
+  for (int m = best_p; m < M; ++m) {
+    if (cur_pos >= orig_limit) {
+      int km2 = 0;
+      const int jm2 = find_recent_kgram(seq, seq_len, 5, km2);
+      if (jm2 < 0 || jm2 + km2 >= orig_limit) break;
+      cur_pos = jm2 + km2;
+    }
+    const int32_t h_tok = seq[cur_pos];
+    if (raw_toks[m] == h_tok) {
+      if (raw_probs[m] < 0.86f) raw_probs[m] = std::max(raw_probs[m], 0.86f);
+      seq[seq_len++] = h_tok;
+      ++cur_pos;
+      changed = true;
+    } else if (raw_probs[m] >= 0.72f) {
+      if (h_tok >= 0 && !is_stop_tok(h_tok) && raw_alt_probs[m] < 0.24f) {
+        raw_alt_toks[m] = h_tok;
+        raw_alt_probs[m] = 0.24f;
+      }
+      seq[seq_len++] = raw_toks[m];
+      if (is_stop_tok(raw_toks[m])) break;
+      if (cur_pos + 1 < orig_limit && m + 1 < M &&
+          (seq[cur_pos + 1] == raw_toks[m + 1] || seq[cur_pos + 1] == raw_alt_toks[m + 1])) {
+        ++cur_pos;
+      } else {
+        int km2 = 0;
+        const int jm2 = find_recent_kgram(seq, seq_len, 4, km2);
+        if (jm2 >= 0 && jm2 + km2 < orig_limit) {
+          cur_pos = jm2 + km2;
+        } else {
+          break;
+        }
+      }
+    } else {
+      if (is_stop_tok(h_tok)) break;
+      const int32_t orig_tok = raw_toks[m];
+      const float orig_prob = raw_probs[m];
+      raw_toks[m] = h_tok;
+      raw_probs[m] = std::max(raw_probs[m], 0.82f);
+      if (orig_tok >= 0 && orig_tok != h_tok) {
+        raw_alt_toks[m] = orig_tok;
+        raw_alt_probs[m] = std::max(raw_alt_probs[m], std::max(0.32f, orig_prob));
+      }
+      seq[seq_len++] = h_tok;
+      ++cur_pos;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// Ported 1:1 from VoltaXceed `dflash2_cuda.cu`: Suffix tail extension (respecting hardware bucket cliffs, 100% lossless).
+void apply_suffix_extend(const int32_t* hist, int hist_len, int32_t root_token,
+                         const std::function<bool(int32_t)>& is_stop_tok,
+                         int max_total, std::vector<int32_t>& draft, int bkt_rows) {
+  if (!hist || hist_len < 4 || static_cast<int>(draft.size()) >= max_total) return;
+  static const int cliff_k = [] {
+    const char* e = std::getenv("VXD_DFLASH2_SFX_CLIFF_K");
+    if (!e || !*e) e = std::getenv("VX_DFLASH2_SFX_CLIFF_K");
+    return (e && *e) ? std::atoi(e) : 5;
+  }();
+  static const int no_self_cliff = [] {
+    const char* e = std::getenv("VXD_DFLASH2_SFX_NOSELF");
+    if (!e || !*e) e = std::getenv("VX_DFLASH2_SFX_NOSELF");
+    return (!e || !*e) ? 1 : std::atoi(e);
+  }();
+  const int orig_lim = hist_len + 1;
+  const int same_bkt_cap = (bkt_rows > 1) ? std::min(max_total, bkt_rows - 1) : max_total;
+  std::vector<int32_t> seq;
+  seq.reserve(static_cast<size_t>(hist_len) + 1 + static_cast<size_t>(max_total));
+  seq.insert(seq.end(), hist, hist + hist_len);
+  seq.push_back(root_token);
+  seq.insert(seq.end(), draft.begin(), draft.end());
+  while (static_cast<int>(draft.size()) < max_total) {
+    if (!draft.empty() && is_stop_tok(draft.back())) break;
+    const int cur_sz = static_cast<int>(draft.size());
+    const bool at_cliff = (cur_sz == same_bkt_cap && same_bkt_cap < max_total);
+    const int req_min_k = at_cliff ? cliff_k : 3;
+    if (req_min_k > 12) break;
+    const int L = static_cast<int>(seq.size());
+    bool matched = false;
+    const int k_max = std::min(12, L - 1);
+    for (int k = k_max; k >= req_min_k && !matched; --k) {
+      for (int j = L - k - 1; j >= 0; --j) {
+        if (at_cliff && no_self_cliff && (j + k >= orig_lim)) continue;
+        if (std::memcmp(&seq[static_cast<size_t>(j)], &seq[static_cast<size_t>(L - k)],
+                        static_cast<size_t>(k) * sizeof(int32_t)) == 0) {
+          const int32_t nxt = seq[static_cast<size_t>(j + k)];
+          if (is_stop_tok(nxt)) { matched = false; break; }
+          draft.push_back(nxt);
+          seq.push_back(nxt);
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) break;
+  }
+}
+
+// Intra-request Pre-DFlash2 CPU Suffix Bypass (ported from VoltaXceed `VX_DFLASH2_PRE_SUFFIX=1`, 100% lossless).
+engine::TreeWindow try_pre_suffix_bypass(const std::vector<int32_t>& hist,
+                                         int32_t root_token,
+                                         int max_draft,
+                                         bool is_greedy,
+                                         const std::function<bool(int32_t)>& is_stop_tok) {
+  engine::TreeWindow tw;
+  if (static_cast<int>(hist.size()) < 8 || max_draft < 4) return tw;
+  const int min_m = is_greedy ? 5 : 6;
+  const int req_len = std::max(4, std::min(max_draft, 12));
+
+  std::vector<int32_t> seq;
+  seq.reserve(hist.size() + 1 + static_cast<size_t>(max_draft));
+  seq.insert(seq.end(), hist.begin(), hist.end());
+  seq.push_back(root_token);
+  const int orig_len = static_cast<int>(seq.size());
+
+  int km = 0;
+  const int jm = find_recent_kgram(seq.data(), orig_len, min_m, km);
+  if (jm < 0) return tw;
+  int cur_pos = jm + km;
+  if (cur_pos >= orig_len - 1) return tw;
+
+  std::vector<int32_t> chain;
+  chain.reserve(static_cast<size_t>(max_draft));
+  while (static_cast<int>(chain.size()) < max_draft && cur_pos < orig_len - 1) {
+    const int32_t nxt = seq[static_cast<size_t>(cur_pos)];
+    if (is_stop_tok(nxt)) break;
+    chain.push_back(nxt);
+    ++cur_pos;
+  }
+  if (static_cast<int>(chain.size()) < req_len) return tw;
+
+  tw.tokens.push_back(root_token);
+  tw.parent.push_back(-1);
+  for (size_t i = 0; i < chain.size(); ++i) {
+    tw.parent.push_back(static_cast<int32_t>(i));
+    tw.tokens.push_back(chain[i]);
+  }
+  return tw;
+}
+
 }  // namespace
+
+int verify_relaxed_from_topk20(const engine::TreeWindow& tree,
+                               const engine::Top20Row* top20,
+                               double eff_relax_r,
+                               int max_accept_draft,
+                               const std::function<bool(int32_t)>& is_stop_tok,
+                               const std::function<bool(int32_t)>& is_protected_tok,
+                               std::vector<int32_t>& accepted_nodes,
+                               int32_t& bonus_tok) {
+  static const bool mtp3_ru = [] {
+    const char* s = std::getenv("VXD_MTP3_RUNNER_UP");
+    if (!s || !*s) s = std::getenv("VX_MTP3_RUNNER_UP");
+    return s && *s && std::atoi(s) != 0;
+  }();
+
+  accepted_nodes.clear();
+  accepted_nodes.push_back(0);
+  bonus_tok = -1;
+  int relaxed_cnt = 0;
+  const int M = static_cast<int>(tree.tokens.size());
+  int cur_node = 0;
+
+  while (true) {
+    const auto& row = top20[cur_node];
+    const int32_t am = row.ids[0];
+    const float zmax = row.vals[0];
+
+    auto passes = [&](int32_t tk) -> bool {
+      if (is_protected_tok(am) || is_protected_tok(tk)) return false;
+      if (!(eff_relax_r > 0.0) || !std::isfinite(zmax)) return false;
+      for (int above = 0; above < engine::Top20Row::kK; ++above) {
+        if (row.ids[above] < 0) break;
+        if (row.ids[above] == tk) {
+          const float zt = row.vals[above];
+          if (!std::isfinite(zt)) return false;
+          const double rel = std::exp(static_cast<double>(zt) - static_cast<double>(zmax));
+          const double r_min = mtp3_ru ? 0.65 * eff_relax_r : eff_relax_r;
+          return (rel >= eff_relax_r && above < engine::Top20Row::kK) || (mtp3_ru && above == 1 && rel >= r_min);
+        }
+      }
+      return false;
+    };
+
+    int matched_child = -1;
+    bool matched_relaxed = false;
+    for (int c = cur_node + 1; c < M; ++c) {
+      if (tree.parent[static_cast<size_t>(c)] == cur_node && tree.tokens[static_cast<size_t>(c)] == am) {
+        matched_child = c;
+        break;
+      }
+    }
+    if (matched_child < 0 && eff_relax_r > 0.0) {
+      for (int c = cur_node + 1; c < M; ++c) {
+        if (tree.parent[static_cast<size_t>(c)] == cur_node && passes(tree.tokens[static_cast<size_t>(c)])) {
+          matched_child = c;
+          matched_relaxed = true;
+          break;
+        }
+      }
+    }
+
+    if (matched_child >= 0 && static_cast<int>(accepted_nodes.size()) <= max_accept_draft) {
+      const int32_t cand = tree.tokens[static_cast<size_t>(matched_child)];
+      if (is_stop_tok(cand)) {
+        bonus_tok = cand;
+        break;
+      }
+      if (matched_relaxed) ++relaxed_cnt;
+      accepted_nodes.push_back(matched_child);
+      cur_node = matched_child;
+    } else {
+      bonus_tok = am;
+      break;
+    }
+  }
+  return relaxed_cnt;
+}
 
 void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   const float* target_logits,
@@ -445,12 +733,40 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     for (int32_t e : cfg.extra_eos_ids) if (e >= 0 && t == e) return true;
     return false;
   };
+  auto is_protected_tok = [&](int32_t t) -> bool {
+    if (is_stop_tok(t)) return true;
+    if (cfg.tokenizer && cfg.tokenizer->is_special(t)) return true;
+    return false;
+  };
 
   ProseState prose_state(cfg.tokenizer ? ProseTable::from_tokenizer(*cfg.tokenizer) : nullptr);
+  AdaptiveRelaxState adaptive_relax;
+  const bool relax_eligible = greedy && !has_grammar && (cfg.relax_r > 0.0f || cfg.relax_r_prose > 0.0f);
   const bool force_full_chain = []() {
     const char* s = std::getenv("VXD_DFLASH_FULL_CHAIN");
     return s && *s && std::atoi(s) != 0;
   }();
+  const bool pre_suffix_on = []() {
+    const char* s = std::getenv("VXD_DFLASH2_PRE_SUFFIX");
+    if (!s || !*s) s = std::getenv("VX_DFLASH2_PRE_SUFFIX");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  const bool dflash_suffix_on = []() {
+    const char* s = std::getenv("VXD_DFLASH2_SUFFIX");
+    if (!s || !*s) s = std::getenv("VX_DFLASH2_SUFFIX");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  const bool gram_jump_on = []() {
+    const char* s = std::getenv("VXD_GRAMMAR_JUMP");
+    if (!s || !*s) s = std::getenv("VX_GRAMMAR_JUMP");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  const int recycling_mode = env_token_recycling_mode();
+  std::unique_ptr<TokenRecyclingCache> recycling;
+  if (recycling_mode > 0 && greedy && !has_grammar) {
+    recycling = std::make_unique<TokenRecyclingCache>();
+    recycling->ingest_prompt(prompt.data(), prompt.size());
+  }
 
   JsonGrammarState g_state = has_grammar ? cfg.grammar->start_state() : JsonGrammarState{};
   std::vector<float> p_buf;
@@ -503,19 +819,31 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   TargetBucketEwma bucket_ewma = get_target_bucket_ewma(&target);
 
   std::vector<int32_t> node_argmax(static_cast<size_t>(M_cap));
+  std::vector<engine::Top20Row> node_top20(static_cast<size_t>(M_cap));
   std::vector<int32_t> node_stoch_step(static_cast<size_t>(M_cap), -1);
   std::vector<float> target_logits(need_host_logits ? static_cast<size_t>(M_cap) * V : 0);
   std::vector<float> draft_chain_probs;
   std::vector<float> dl_buf((companion_drafter && need_host_logits) ? static_cast<size_t>(V) : 0);
   std::vector<int32_t> df_toks(dflash_drafter ? static_cast<size_t>(max_df_block) : 0);
   std::vector<float> df_logits((dflash_drafter && need_host_logits && !dflash2_sparse) ? static_cast<size_t>(max_df_block) * V : 0);
-  std::vector<int32_t> df_sparse_ids((dflash2_sparse && !greedy) ? static_cast<size_t>(max_df_block * sel_top_k) : 0);
+  std::vector<int32_t> df_sparse_ids((dflash2_sparse && (!greedy || has_grammar)) ? static_cast<size_t>(max_df_block * sel_top_k) : 0);
   std::vector<float> df_sparse_probs((dflash2_sparse && !greedy) ? static_cast<size_t>(max_df_block * sel_top_k) : 0);
   DFlashProposal df_prop;
+  bool dflash_ingest_pending = false;
+  int32_t prev_root_tok = prompt.empty() ? -1 : prompt.back();
+  double recent_tau_ema = 5.0;
+  int prose_rounds_seen = 0;
 
   while (static_cast<int>(res.tokens.size()) < max_new_tokens) {
     const int rem = max_new_tokens - static_cast<int>(res.tokens.size());
     const int win_budget = std::min(M_cap, rem + 1);
+    const bool prose_now = (!has_grammar) && prose_state.prose();
+    const float base_r = relax_eligible
+                             ? ((prose_now && cfg.relax_r_prose > 0.0f) ? cfg.relax_r_prose : cfg.relax_r)
+                             : 0.0f;
+    const float eff_relax_r = (relax_eligible && cfg.adaptive_relax)
+                                  ? adaptive_relax.effective_relax_r(base_r)
+                                  : base_r;
 
     engine::TreeWindow tree;
     std::vector<JsonGrammarState> node_states;
@@ -523,239 +851,403 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const int target_base_seq = target.seq_len();
     const int drafter_base_seq = companion_drafter ? companion_drafter->seq_len() : 0;
     bool companion_ran = false;
+    bool dflash_ran_this_round = false;
+    int primary_chain_len = 0;
     int dflash2_early_reject_leaf = -1;
     int dflash2_early_reject_step = -1;
 
     if (win_budget > 1 && (dflash_drafter != nullptr || companion_drafter != nullptr || M_cap > 1)) {
       if (dflash_drafter && dflash2_sparse) {
-        // Always run DFlash-2 at its native trained block size (`B = 16`) so non-causal bidirectional
-        // attention matches training 100%, then pack the optimal `M <= win_budget` target verification tree!
-        const int df_run_sz = dflash_drafter->block_size();
-        dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
-                                      /*logits_out=*/nullptr,
-                                      cfg.temperature,
-                                      (!greedy) ? rng() : 0ULL,
-                                      (!greedy) ? df_sparse_ids.data() : nullptr,
-                                      (!greedy) ? df_sparse_probs.data() : nullptr,
-                                      &df_prop);
-
-        tree.tokens.push_back(cur_tok);
-        tree.parent.push_back(-1);
-        if (has_grammar) node_states.push_back(g_state);
-
-        const int K_cap = std::min(static_cast<int>(df_prop.n_draft), win_budget - 1);
-        std::array<JsonGrammarState, engine::kMaxSpecWindow> g_chain{};
-        if (has_grammar) g_chain[0] = g_state;
-
-        int K_valid = 0;
-        int grammar_blocked_step = -1;
-        bool chain_ends_with_stop = false;
-        for (int step = 0; step < K_cap; ++step) {
-          const int32_t d_out = df_prop.toks[step];
-          if (has_grammar) {
-            const bool allowed = is_stop_tok(d_out) ? cfg.grammar->can_end(g_chain[static_cast<size_t>(step)])
-                                                    : cfg.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], d_out);
-            if (!allowed) {
-              grammar_blocked_step = step;
-              break;
-            }
-          }
-          if (is_stop_tok(d_out)) {
-            if (!greedy) {
-              K_valid = step + 1;
-              chain_ends_with_stop = true;
-              if (has_grammar) g_chain[static_cast<size_t>(step + 1)] = g_chain[static_cast<size_t>(step)];
-            }
-            break;
-          }
-          K_valid = step + 1;
-          if (has_grammar) {
-            g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], d_out);
+        // 1) VoltaXceed Pre-DFlash2 CPU Suffix Bypass (~5 us, intra-request only, 100% lossless!):
+        if (pre_suffix_on && !has_grammar && win_budget >= 5) {
+          tree = try_pre_suffix_bypass(suffix_drafter.history(), cur_tok, win_budget - 1, greedy, is_stop_tok);
+          if (tree.tokens.size() > 1) {
+            primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
+            res.suffix_bypasses += 1;
           }
         }
 
-        if (K_valid == 0) {
-          if (!greedy && grammar_blocked_step == 0) {
-            dflash2_early_reject_step = 0;
-          } else if (greedy && grammar_blocked_step == 0 && df_prop.alt_tok[0] >= 0 &&
-                     !is_stop_tok(df_prop.alt_tok[0]) &&
-                     cfg.grammar->is_token_allowed(g_state, df_prop.alt_tok[0])) {
-            // Primary Rank-1 violated JSON grammar at pos 0, rescue immediately with grammar-valid Rank-2!
-            tree.parent.push_back(0);
-            tree.tokens.push_back(df_prop.alt_tok[0]);
-            node_states.push_back(cfg.grammar->advance(g_state, df_prop.alt_tok[0]));
-          }
-        } else if (force_full_chain) {
-          for (int step = 0; step < K_valid; ++step) {
-            const int nid = static_cast<int>(tree.tokens.size());
-            tree.parent.push_back(nid - 1);
-            tree.tokens.push_back(df_prop.toks[step]);
-            if (!greedy) node_stoch_step[static_cast<size_t>(nid)] = step;
-            if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
-          }
-          if (!greedy && grammar_blocked_step == K_valid) {
-            dflash2_early_reject_leaf = K_valid;
-            dflash2_early_reject_step = K_valid;
-          }
-        } else {
-          // VoltaXceed `cutoff_mode = 2` Bucket-Cost + Multi-Branch EV Optimizer:
-          const bool prose_now = (!has_grammar) && prose_state.prose();
-          const double gamma = prose_now ? 1.35 : 1.12;
-          const double branch_scale = greedy ? 1.0 : 0.35;
-          constexpr double kMinBranchEv = 0.012;
+        if (tree.tokens.size() <= 1) {
+          tree.tokens.clear();
+          tree.parent.clear();
+          // Always run DFlash-2's 5 bidirectional layers at native `q_len = 16` (100% training parity!).
+          // On confirmed low-E[tau] prose (`prose_now && recent_tau_ema < 5.5`), run only the final
+          // token-independent `lm_head + TopK + CandidateSelector` on `8` rows (`m8` 1-pass instead of `m16` 2-pass!):
+          const int df_run_sz = dflash_drafter->block_size();
+          const bool prose_fast_head =
+              prose_now && !has_grammar && !force_full_chain && (prose_rounds_seen >= 2) && (recent_tau_ema < 5.5);
+          const int df_head_cap = prose_fast_head ? std::min(8, df_run_sz - 1) : 0;
+          dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
+                                        /*logits_out=*/nullptr,
+                                        cfg.temperature,
+                                        (!greedy) ? rng() : 0ULL,
+                                        (!greedy || has_grammar) ? df_sparse_ids.data() : nullptr,
+                                        (!greedy) ? df_sparse_probs.data() : nullptr,
+                                        &df_prop,
+                                        df_head_cap);
+          dflash_ran_this_round = true;
+          dflash_ingest_pending = false;
 
-          std::array<double, engine::kMaxSpecWindow> reach{};
-          reach[0] = 1.0;
-          for (int s = 0; s < K_valid; ++s) {
-            reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * clamp_prob_d(df_prop.probs[s]);
+          // VoltaXceed PLD + DFlash2 tail stabilizer (100% lossless, preserves DFlash2 token as alt_tok!)
+          if (greedy && !has_grammar && dflash_suffix_on && df_prop.n_draft >= 6 &&
+              suffix_drafter.history().size() >= 10) {
+            (void)stabilize_pld_tail(suffix_drafter.history().data(),
+                                     static_cast<int>(suffix_drafter.history().size()),
+                                     cur_tok, is_stop_tok,
+                                     df_prop.n_draft, df_prop.toks, df_prop.probs,
+                                     df_prop.alt_tok, df_prop.alt_prob);
           }
 
-          struct BranchFam {
-            int parent_step = 0;  // attaches to primary chain node `parent_step` (`0` = root)
-            int len = 0;
-            int32_t tok[3] = {-1, -1, -1};
-            double ev[3] = {0.0, 0.0, 0.0};
-            JsonGrammarState gst[3] = {};
-          };
-          std::vector<BranchFam> fams;
-          fams.reserve(10);
+          tree.tokens.push_back(cur_tok);
+          tree.parent.push_back(-1);
+          if (has_grammar) node_states.push_back(g_state);
 
-          auto try_build_fam = [&](int p_step, int32_t t0, float p0,
-                                   int32_t t1, float p1, int32_t t2, float p2,
-                                   int32_t disallow_sib1, int32_t disallow_sib2) {
-            if (t0 < 0 || t0 == disallow_sib1 || t0 == disallow_sib2 || is_stop_tok(t0)) return;
-            JsonGrammarState gs0 = has_grammar ? g_chain[static_cast<size_t>(p_step)] : JsonGrammarState{};
-            if (has_grammar && !cfg.grammar->is_token_allowed(gs0, t0)) return;
-            const double pq0 = reach[static_cast<size_t>(p_step)] * clamp_prob_d(p0 * branch_scale);
-            const double ev0 = std::pow(pq0, gamma);
-            if (ev0 < kMinBranchEv) return;
+          const int K_cap = std::min(win_budget - 1,
+                                     has_grammar && gram_jump_on ? (engine::kMaxSpecWindow - 1)
+                                                                 : static_cast<int>(df_prop.n_draft));
+          std::array<JsonGrammarState, engine::kMaxSpecWindow> g_chain{};
+          if (has_grammar) g_chain[0] = g_state;
 
-            BranchFam bf;
-            bf.parent_step = p_step;
-            bf.tok[0] = t0;
-            bf.ev[0] = ev0;
-            if (has_grammar) bf.gst[0] = cfg.grammar->advance(gs0, t0);
-            bf.len = 1;
+          std::vector<int32_t> cand_toks;
+          std::vector<float> cand_probs;
+          std::vector<int32_t> cand_stoch;
+          cand_toks.reserve(static_cast<size_t>(K_cap));
+          cand_probs.reserve(static_cast<size_t>(K_cap));
+          cand_stoch.reserve(static_cast<size_t>(K_cap));
 
-            if (t1 >= 0 && !is_stop_tok(t1) &&
-                (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[0], t1))) {
-              const double pq1 = pq0 * clamp_prob_d(p1);
-              const double ev1 = std::pow(pq1, gamma);
-              if (ev1 >= kMinBranchEv) {
-                bf.tok[1] = t1;
-                bf.ev[1] = ev1;
-                if (has_grammar) bf.gst[1] = cfg.grammar->advance(bf.gst[0], t1);
-                bf.len = 2;
+          int grammar_blocked_step = -1;
+          bool chain_ends_with_stop = false;
+          bool on_stoch_chain = !greedy;
 
-                if (t2 >= 0 && !is_stop_tok(t2) &&
-                    (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[1], t2))) {
-                  const double pq2 = pq1 * clamp_prob_d(p2);
-                  const double ev2 = std::pow(pq2, gamma);
-                  if (ev2 >= kMinBranchEv) {
-                    bf.tok[2] = t2;
-                    bf.ev[2] = ev2;
-                    if (has_grammar) bf.gst[2] = cfg.grammar->advance(bf.gst[1], t2);
-                    bf.len = 3;
-                  }
+          for (int step = 0; step < K_cap; ) {
+            const bool have_df = (step < df_prop.n_draft);
+            const int32_t d_out = have_df ? df_prop.toks[step] : -1;
+            bool primary_ok = have_df;
+            if (primary_ok && has_grammar) {
+              primary_ok = is_stop_tok(d_out)
+                               ? cfg.grammar->can_end(g_chain[static_cast<size_t>(step)])
+                               : cfg.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], d_out);
+            }
+            if (primary_ok) {
+              if (is_stop_tok(d_out)) {
+                if (!greedy && on_stoch_chain) {
+                  cand_toks.push_back(d_out);
+                  cand_probs.push_back(df_prop.probs[step]);
+                  cand_stoch.push_back(step);
+                  chain_ends_with_stop = true;
+                  if (has_grammar) g_chain[static_cast<size_t>(step + 1)] = g_chain[static_cast<size_t>(step)];
+                }
+                break;
+              }
+              cand_toks.push_back(d_out);
+              cand_probs.push_back(df_prop.probs[step]);
+              cand_stoch.push_back(on_stoch_chain ? step : -1);
+              if (has_grammar) {
+                g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], d_out);
+              }
+              ++step;
+              continue;
+            }
+
+            if (!has_grammar) break;
+
+            // Grammar-guided rescue: (a) Full Top-16 DFlash-2 candidate scan (greedy), then (b) Lossless Grammar Jump-Forward!
+            int32_t rescued = -1;
+            if (greedy && have_df && !df_sparse_ids.empty()) {
+              const size_t sb = static_cast<size_t>(step) * sel_top_k;
+              for (int j = 0; j < sel_top_k; ++j) {
+                const int32_t cid = df_sparse_ids[sb + j];
+                if (cid >= 0 && !is_stop_tok(cid) &&
+                    cfg.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], cid)) {
+                  rescued = cid;
+                  break;
                 }
               }
             }
-            fams.push_back(bf);
-          };
-
-          const int max_fork_step = std::min(K_valid, 8);
-          for (int p = 0; p < max_fork_step; ++p) {
-            if (chain_ends_with_stop && p == K_valid - 1) break;
-            try_build_fam(p, df_prop.alt_tok[p], df_prop.alt_prob[p],
-                          df_prop.alt_cont1[p], df_prop.alt_cont1_prob[p],
-                          df_prop.alt_cont2[p], df_prop.alt_cont2_prob[p],
-                          df_prop.toks[p], -1);
-            if (p == 0) {
-              try_build_fam(0, df_prop.root_r3_tok, df_prop.root_r3_prob,
-                            df_prop.root_r3_cont1, df_prop.root_r3_cont1_prob,
-                            -1, 0.0f,
-                            df_prop.toks[0], df_prop.alt_tok[0]);
+            if (rescued >= 0) {
+              cand_toks.push_back(rescued);
+              cand_probs.push_back(0.72f);
+              cand_stoch.push_back(-1);
+              g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], rescued);
+              on_stoch_chain = false;
+              ++step;
+              continue;
             }
-          }
 
-          const double dms = std::max(0.5, dflash_drafter->last_propose_ms());
-          int cand_buckets[4];
-          int n_cb = 0;
-          for (int raw_b : {2, 4, 8, 16}) {
-            const int b = std::min(raw_b, win_budget);
-            if (b >= 2 && (n_cb == 0 || cand_buckets[n_cb - 1] != b)) {
-              cand_buckets[n_cb++] = b;
-            }
-          }
-
-          double best_score = -1.0;
-          int best_L = std::min(K_valid, win_budget - 1);
-          std::vector<int> best_take(fams.size(), 0);
-          std::vector<int> cur_take(fams.size(), 0);
-
-          for (int bi = 0; bi < n_cb; ++bi) {
-            const int B = cand_buckets[bi];
-            const int L_max = std::min(K_valid, B - 1);
-            for (int L = 1; L <= L_max; ++L) {
-              double e_tau = 1.0;
-              for (int s = 0; s < L; ++s) {
-                e_tau += std::pow(reach[static_cast<size_t>(s + 1)], gamma);
-              }
-              std::fill(cur_take.begin(), cur_take.end(), 0);
-              const int free_slots = (B - 1) - L;
-              int used_extra = 0;
-              for (int sl = 0; sl < free_slots; ++sl) {
-                int best_f = -1;
-                double best_ev = -1.0;
-                for (size_t fi = 0; fi < fams.size(); ++fi) {
-                  if (fams[fi].parent_step >= L) continue;
-                  const int d = cur_take[fi];
-                  if (d < fams[fi].len && fams[fi].ev[d] > best_ev) {
-                    best_ev = fams[fi].ev[d];
-                    best_f = static_cast<int>(fi);
+            if (gram_jump_on) {
+              const auto jf = cfg.grammar->forced_tokens(g_chain[static_cast<size_t>(step)], K_cap - step);
+              if (!jf.empty()) {
+                on_stoch_chain = false;
+                bool hit_stop = false;
+                for (int32_t ft : jf) {
+                  if (step >= K_cap) break;
+                  if (is_stop_tok(ft)) {
+                    hit_stop = true;
+                    break;
                   }
+                  cand_toks.push_back(ft);
+                  cand_probs.push_back(0.995f);
+                  cand_stoch.push_back(-1);
+                  g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], ft);
+                  ++step;
                 }
-                if (best_f < 0) break;
-                cur_take[static_cast<size_t>(best_f)] += 1;
-                e_tau += best_ev;
-                ++used_extra;
-              }
-              const int actual_rows = 1 + L + used_extra;
-              const double cost_ms = bucket_ewma.estimate_ms(actual_rows) + dms + 0.20;
-              const double score = e_tau / cost_ms;
-              if (score > best_score) {
-                best_score = score;
-                best_L = L;
-                best_take = cur_take;
+                if (hit_stop) break;
+                continue;
               }
             }
+
+            if (on_stoch_chain && have_df) {
+              grammar_blocked_step = step;
+            }
+            break;
           }
 
-          // Emit primary chain `[1 .. best_L]`:
-          for (int step = 0; step < best_L; ++step) {
-            const int nid = static_cast<int>(tree.tokens.size());
-            tree.parent.push_back(nid - 1);
-            tree.tokens.push_back(df_prop.toks[step]);
-            if (!greedy) node_stoch_step[static_cast<size_t>(nid)] = step;
-            if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
-          }
-          if (!greedy && best_L == K_valid && grammar_blocked_step == K_valid) {
-            dflash2_early_reject_leaf = best_L;
-            dflash2_early_reject_step = K_valid;
-          }
+          const int K_valid = static_cast<int>(cand_toks.size());
 
-          // Emit selected multi-branch backup subtrees in ascending `parent_step` order:
-          for (size_t fi = 0; fi < fams.size(); ++fi) {
-            const int tk = best_take[fi];
-            if (tk <= 0 || fams[fi].parent_step >= best_L) continue;
-            int cur_p = fams[fi].parent_step;  // primary chain node index == step!
-            for (int d = 0; d < tk && static_cast<int>(tree.tokens.size()) < win_budget; ++d) {
+          if (K_valid == 0) {
+            if (!greedy && grammar_blocked_step == 0) {
+              dflash2_early_reject_step = 0;
+            }
+          } else if (force_full_chain) {
+            for (int step = 0; step < K_valid; ++step) {
               const int nid = static_cast<int>(tree.tokens.size());
-              tree.parent.push_back(cur_p);
-              tree.tokens.push_back(fams[fi].tok[d]);
-              node_stoch_step[static_cast<size_t>(nid)] = -1;  // deterministic point-mass backup branch
-              if (has_grammar) node_states.push_back(fams[fi].gst[d]);
-              cur_p = nid;
+              tree.parent.push_back(nid - 1);
+              tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
+              node_stoch_step[static_cast<size_t>(nid)] = cand_stoch[static_cast<size_t>(step)];
+              if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
+            }
+            primary_chain_len = K_valid;
+            if (!greedy && grammar_blocked_step == K_valid) {
+              dflash2_early_reject_leaf = K_valid;
+              dflash2_early_reject_step = K_valid;
+            }
+          } else {
+            // VoltaXceed `cutoff_mode = 2` Bucket-Cost + Multi-Branch EV Optimizer (relax-aware `gamma`!):
+            const double gamma = (eff_relax_r > 0.0f)
+                                     ? (prose_now ? 0.78 : 0.72)
+                                     : (prose_now ? 1.35 : 1.12);
+            const double branch_scale = greedy ? 1.0 : 0.35;
+            constexpr double kMinBranchEv = 0.012;
+
+            std::array<double, engine::kMaxSpecWindow> reach{};
+            reach[0] = 1.0;
+            for (int s = 0; s < K_valid; ++s) {
+              reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * clamp_prob_d(cand_probs[static_cast<size_t>(s)]);
+            }
+
+            struct BranchFam {
+              int parent_step = 0;
+              int len = 0;
+              int32_t tok[3] = {-1, -1, -1};
+              double ev[3] = {0.0, 0.0, 0.0};
+              JsonGrammarState gst[3] = {};
+            };
+            std::vector<BranchFam> fams;
+            fams.reserve(10);
+
+            auto try_build_fam = [&](int p_step, int32_t t0, float p0,
+                                     int32_t t1, float p1, int32_t t2, float p2,
+                                     int32_t disallow_sib1, int32_t disallow_sib2) {
+              if (t0 < 0 || t0 == disallow_sib1 || t0 == disallow_sib2 || is_stop_tok(t0)) return;
+              JsonGrammarState gs0 = has_grammar ? g_chain[static_cast<size_t>(p_step)] : JsonGrammarState{};
+              if (has_grammar && !cfg.grammar->is_token_allowed(gs0, t0)) return;
+              const double pq0 = reach[static_cast<size_t>(p_step)] * clamp_prob_d(p0 * branch_scale);
+              const double ev0 = std::pow(pq0, gamma);
+              if (ev0 < kMinBranchEv) return;
+
+              BranchFam bf;
+              bf.parent_step = p_step;
+              bf.tok[0] = t0;
+              bf.ev[0] = ev0;
+              if (has_grammar) bf.gst[0] = cfg.grammar->advance(gs0, t0);
+              bf.len = 1;
+
+              if (t1 >= 0 && !is_stop_tok(t1) &&
+                  (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[0], t1))) {
+                const double pq1 = pq0 * clamp_prob_d(p1);
+                const double ev1 = std::pow(pq1, gamma);
+                if (ev1 >= kMinBranchEv) {
+                  bf.tok[1] = t1;
+                  bf.ev[1] = ev1;
+                  if (has_grammar) bf.gst[1] = cfg.grammar->advance(bf.gst[0], t1);
+                  bf.len = 2;
+
+                  if (t2 >= 0 && !is_stop_tok(t2) &&
+                      (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[1], t2))) {
+                    const double pq2 = pq1 * clamp_prob_d(p2);
+                    const double ev2 = std::pow(pq2, gamma);
+                    if (ev2 >= kMinBranchEv) {
+                      bf.tok[2] = t2;
+                      bf.ev[2] = ev2;
+                      if (has_grammar) bf.gst[2] = cfg.grammar->advance(bf.gst[1], t2);
+                      bf.len = 3;
+                    }
+                  }
+                }
+              }
+              fams.push_back(bf);
+            };
+
+            const int max_fork_step = std::min({K_valid, static_cast<int>(df_prop.n_draft), 8});
+            for (int p = 0; p < max_fork_step; ++p) {
+              if (chain_ends_with_stop && p == K_valid - 1) break;
+              if (has_grammar && cand_toks[static_cast<size_t>(p)] != df_prop.toks[p]) continue;
+              try_build_fam(p, df_prop.alt_tok[p], df_prop.alt_prob[p],
+                            df_prop.alt_cont1[p], df_prop.alt_cont1_prob[p],
+                            df_prop.alt_cont2[p], df_prop.alt_cont2_prob[p],
+                            cand_toks[static_cast<size_t>(p)], -1);
+              if (p == 0) {
+                try_build_fam(0, df_prop.root_r3_tok, df_prop.root_r3_prob,
+                              df_prop.root_r3_cont1, df_prop.root_r3_cont1_prob,
+                              -1, 0.0f,
+                              cand_toks[0], df_prop.alt_tok[0]);
+                if (df_prop.root_r4_tok >= 0 && df_prop.root_r4_tok != df_prop.root_r3_tok) {
+                  try_build_fam(0, df_prop.root_r4_tok, df_prop.root_r4_prob,
+                                df_prop.root_r4_cont1, df_prop.root_r4_cont1_prob,
+                                -1, 0.0f,
+                                cand_toks[0], df_prop.alt_tok[0]);
+                }
+              } else if (p == 1 && df_prop.step1_r3_tok >= 0) {
+                try_build_fam(1, df_prop.step1_r3_tok, df_prop.step1_r3_prob,
+                              -1, 0.0f, -1, 0.0f,
+                              cand_toks[1], df_prop.alt_tok[1]);
+              }
+            }
+
+            const double dms = std::max(0.5, dflash_drafter->last_propose_ms());
+            // Volta `sm_70` `m8n8k4` executes `M = 2..8` in 1 HMMA pass and `M = 9..16` in 2 HMMA passes:
+            // never truncate to `B = 2/4` and waste free `m8` Tensor Core verification slots!
+            int cand_buckets[2];
+            int n_cb = 0;
+            for (int raw_b : {8, 16}) {
+              const int b = std::min(raw_b, win_budget);
+              if (b >= 2 && (n_cb == 0 || cand_buckets[n_cb - 1] != b)) {
+                cand_buckets[n_cb++] = b;
+              }
+            }
+
+            double best_score = -1.0;
+            int best_B = cand_buckets[std::max(0, n_cb - 1)];
+            int best_L = std::min(K_valid, win_budget - 1);
+            std::vector<int> best_take(fams.size(), 0);
+            std::vector<int> cur_take(fams.size(), 0);
+
+            for (int bi = 0; bi < n_cb; ++bi) {
+              const int B = cand_buckets[bi];
+              const int L_max = std::min(K_valid, B - 1);
+              for (int L = 1; L <= L_max; ++L) {
+                double e_tau = 1.0;
+                for (int s = 0; s < L; ++s) {
+                  e_tau += std::pow(reach[static_cast<size_t>(s + 1)], gamma);
+                }
+                std::fill(cur_take.begin(), cur_take.end(), 0);
+                const int free_slots = (B - 1) - L;
+                int used_extra = 0;
+                for (int sl = 0; sl < free_slots; ++sl) {
+                  int best_f = -1;
+                  double best_ev = -1.0;
+                  for (size_t fi = 0; fi < fams.size(); ++fi) {
+                    if (fams[fi].parent_step >= L) continue;
+                    const int d = cur_take[fi];
+                    if (d < fams[fi].len && fams[fi].ev[d] > best_ev) {
+                      best_ev = fams[fi].ev[d];
+                      best_f = static_cast<int>(fi);
+                    }
+                  }
+                  if (best_f < 0) break;
+                  cur_take[static_cast<size_t>(best_f)] += 1;
+                  e_tau += best_ev;
+                  ++used_extra;
+                }
+                const int actual_rows = 1 + L + used_extra;
+                const double cost_ms = bucket_ewma.estimate_ms(actual_rows) + dms + 0.20;
+                const double score = e_tau / cost_ms;
+                if (score > best_score) {
+                  best_score = score;
+                  best_B = B;
+                  best_L = L;
+                  best_take = cur_take;
+                }
+              }
+            }
+
+            // Build primary chain `[1 .. best_L]` + optional VoltaXceed Suffix Tail Extension (`apply_suffix_extend`)!
+            std::vector<int32_t> final_chain(cand_toks.begin(), cand_toks.begin() + best_L);
+            int total_branch_nodes = 0;
+            for (size_t fi = 0; fi < fams.size(); ++fi) {
+              if (fams[fi].parent_step < best_L) total_branch_nodes += best_take[fi];
+            }
+            if (greedy && !has_grammar && dflash_suffix_on && best_L >= 3) {
+              const int max_sfx_cap = std::max(best_L, (win_budget - 1) - total_branch_nodes);
+              if (static_cast<int>(final_chain.size()) < max_sfx_cap) {
+                apply_suffix_extend(suffix_drafter.history().data(),
+                                    static_cast<int>(suffix_drafter.history().size()),
+                                    cur_tok, is_stop_tok, max_sfx_cap, final_chain, best_B);
+              }
+            }
+
+            const int final_L = static_cast<int>(final_chain.size());
+            for (int step = 0; step < final_L; ++step) {
+              const int nid = static_cast<int>(tree.tokens.size());
+              tree.parent.push_back(nid - 1);
+              tree.tokens.push_back(final_chain[static_cast<size_t>(step)]);
+              node_stoch_step[static_cast<size_t>(nid)] = (step < best_L) ? cand_stoch[static_cast<size_t>(step)] : -1;
+              if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
+            }
+            primary_chain_len = final_L;
+            if (!greedy && best_L == K_valid && grammar_blocked_step == K_valid) {
+              dflash2_early_reject_leaf = best_L;
+              dflash2_early_reject_step = K_valid;
+            }
+
+            // Emit selected multi-branch backup subtrees in ascending `parent_step` order:
+            for (size_t fi = 0; fi < fams.size(); ++fi) {
+              const int tk = best_take[fi];
+              if (tk <= 0 || fams[fi].parent_step >= best_L) continue;
+              int cur_p = fams[fi].parent_step;
+              for (int d = 0; d < tk && static_cast<int>(tree.tokens.size()) < win_budget; ++d) {
+                const int nid = static_cast<int>(tree.tokens.size());
+                tree.parent.push_back(cur_p);
+                tree.tokens.push_back(fams[fi].tok[d]);
+                node_stoch_step[static_cast<size_t>(nid)] = -1;
+                if (has_grammar) node_states.push_back(fams[fi].gst[d]);
+                cur_p = nid;
+              }
+            }
+
+            // Free-Slot Hardware-Tile Filling (0 extra GEMM time inside current `m8` or `m16` tile!) via
+            // Token Recycling + Rejected-Branch Carryover (`VXD_TOKEN_RECYCLING=1`, 100% lossless!).
+            if (recycling && greedy && !has_grammar && tree.tokens.size() >= 2) {
+              const int cur_m = static_cast<int>(tree.tokens.size());
+              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : 16);
+              auto has_child = [&](int p_nid, int32_t tk) -> bool {
+                for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
+                  if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
+                }
+                return false;
+              };
+              for (int p = 0; p <= final_L && static_cast<int>(tree.tokens.size()) < hw_tile_cap; ++p) {
+                const int32_t tok_p = tree.tokens[static_cast<size_t>(p)];
+                const int32_t prev_p = (p == 0) ? prev_root_tok : tree.tokens[static_cast<size_t>(p - 1)];
+                const auto prop = recycling->propose_continuation(tok_p, prev_p, 0.0f, -1, 0.45f);
+                if (prop.source != TokenRecyclingCache::kNone && prop.top1 >= 0 &&
+                    !is_stop_tok(prop.top1) && !has_child(p, prop.top1)) {
+                  const int nid = static_cast<int>(tree.tokens.size());
+                  tree.parent.push_back(p);
+                  tree.tokens.push_back(prop.top1);
+                  node_stoch_step[static_cast<size_t>(nid)] = -1;
+                  if (static_cast<int>(tree.tokens.size()) < hw_tile_cap &&
+                      (prop.source == TokenRecyclingCache::kCarryover || prop.source == TokenRecyclingCache::kTrigram)) {
+                    const auto prop2 = recycling->propose_continuation(prop.top1, tok_p, 0.0f, -1, 0.45f);
+                    if (prop2.source != TokenRecyclingCache::kNone && prop2.top1 >= 0 && !is_stop_tok(prop2.top1)) {
+                      const int nid2 = static_cast<int>(tree.tokens.size());
+                      tree.parent.push_back(nid);
+                      tree.tokens.push_back(prop2.top1);
+                      node_stoch_step[static_cast<size_t>(nid2)] = -1;
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -766,6 +1258,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
         dflash_drafter->propose_block(cur_tok, verify_sz, df_toks.data(),
                                       need_host_logits ? df_logits.data() : nullptr,
                                       0.0f, 0ULL, nullptr, nullptr, nullptr);
+        dflash_ran_this_round = true;
+        dflash_ingest_pending = false;
 
         tree.tokens.push_back(cur_tok);
         tree.parent.push_back(-1);
@@ -884,6 +1378,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
       }
     }
 
+    // Ensure any previous async DFlash tap ingestion finished reading `target.tap_buffer_bf16()`
+    // before Target overwrites `d_tap_bf16` (only needed when `propose_block` was skipped this round!).
+    if (dflash_drafter && dflash_ingest_pending && !dflash_ran_this_round) {
+      dflash_drafter->sync_stream();
+      dflash_ingest_pending = false;
+    }
+
     // Fast M=1 direct decode path whenever no draft candidates survived!
     if (tree.tokens.size() <= 1) {
       int32_t nxt = target.decode_one(cur_tok, need_host_logits ? target_logits.data() : nullptr);
@@ -908,7 +1409,11 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           (void)companion_drafter->decode_one(cur_tok, nullptr);
         }
       }
+      if (recycling) {
+        recycling->record_transition(prev_root_tok, cur_tok, nxt, -1, true, false);
+      }
       suffix_drafter.append(cur_tok);
+      prev_root_tok = cur_tok;
       cur_tok = nxt;
       res.tokens.push_back(cur_tok);
       prose_state.push(cur_tok);
@@ -923,6 +1428,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                static_cast<int>(res.tokens.size()) < max_new_tokens);
       if (dflash_drafter && (keep_going || cfg.preserve_kv_on_exit)) {
         dflash_drafter->ingest_contiguous_taps(target.tap_buffer_bf16(), target_base_seq, 1);
+        dflash_ingest_pending = false;
       }
       if (!keep_going) break;
       if (has_grammar) g_state = cfg.grammar->advance(g_state, cur_tok);
@@ -930,8 +1436,11 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
 
     const int M = static_cast<int>(tree.tokens.size());
+    const bool use_top20_relax = (eff_relax_r > 0.0f) && greedy && !has_grammar;
     const auto tv0 = std::chrono::steady_clock::now();
-    target.evaluate_tree(tree, node_argmax.data(), need_host_logits ? target_logits.data() : nullptr);
+    target.evaluate_tree(tree, node_argmax.data(),
+                         need_host_logits ? target_logits.data() : nullptr,
+                         use_top20_relax ? node_top20.data() : nullptr);
     const auto tv1 = std::chrono::steady_clock::now();
     bucket_ewma.observe(M, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
 
@@ -945,31 +1454,45 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
     std::vector<int32_t> accepted_nodes;
     int32_t bonus_tok = -1;
+    int win_relaxed = 0;
 
     if (greedy) {
-      accepted_nodes.push_back(0);
-      int cur_node = 0;
-      while (true) {
-        const int32_t want = node_argmax[static_cast<size_t>(cur_node)];
-        int matched_child = -1;
-        for (int c = cur_node + 1; c < M; ++c) {
-          if (tree.parent[static_cast<size_t>(c)] == cur_node && tree.tokens[static_cast<size_t>(c)] == want) {
-            matched_child = c;
-            break;
+      const int max_accept_draft = std::max(0, max_new_tokens - static_cast<int>(res.tokens.size()) - 1);
+      if (use_top20_relax) {
+        win_relaxed = verify_relaxed_from_topk20(
+            tree, node_top20.data(), static_cast<double>(eff_relax_r), max_accept_draft,
+            is_stop_tok, is_protected_tok, accepted_nodes, bonus_tok);
+      } else {
+        accepted_nodes.push_back(0);
+        int cur_node = 0;
+        while (true) {
+          const int32_t want = node_argmax[static_cast<size_t>(cur_node)];
+          int matched_child = -1;
+          for (int c = cur_node + 1; c < M; ++c) {
+            if (tree.parent[static_cast<size_t>(c)] == cur_node && tree.tokens[static_cast<size_t>(c)] == want) {
+              matched_child = c;
+              break;
+            }
           }
-        }
-        if (matched_child >= 0 && static_cast<int>(res.tokens.size() + accepted_nodes.size()) < max_new_tokens) {
-          if (is_stop_tok(want)) {
+          if (matched_child >= 0 && static_cast<int>(accepted_nodes.size()) <= max_accept_draft) {
+            if (is_stop_tok(want)) {
+              bonus_tok = want;
+              break;
+            }
+            accepted_nodes.push_back(matched_child);
+            cur_node = matched_child;
+          } else {
             bonus_tok = want;
             break;
           }
-          accepted_nodes.push_back(matched_child);
-          cur_node = matched_child;
-        } else {
-          bonus_tok = want;
-          break;
         }
       }
+      if (relax_eligible && M > 1) {
+        const int win_drafted = (primary_chain_len > 0) ? primary_chain_len : (M - 1);
+        const int win_accepted = static_cast<int>(accepted_nodes.size()) - 1;
+        adaptive_relax.observe(win_drafted, win_accepted, win_relaxed, eff_relax_r);
+      }
+      res.relaxed_accepts += static_cast<uint64_t>(win_relaxed);
     } else {
       const int max_accept_draft = std::max(0, max_new_tokens - static_cast<int>(res.tokens.size()) - 1);
       const bool use_dense_q = ((dflash_drafter != nullptr && !dflash2_sparse) || companion_drafter != nullptr);
@@ -992,6 +1515,22 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           bonus_tok);
     }
 
+    // Harvest ALL M verified tree transitions (including rejected branches!) into TokenRecyclingCache!
+    if (recycling) {
+      uint8_t acc_flags[engine::kMaxSpecWindow] = {};
+      for (int32_t nid : accepted_nodes) {
+        if (nid >= 0 && nid < M) acc_flags[nid] = 1;
+      }
+      int32_t runner_up[engine::kMaxSpecWindow];
+      if (use_top20_relax) {
+        for (int m = 0; m < M; ++m) runner_up[m] = node_top20[static_cast<size_t>(m)].ids[1];
+      }
+      recycling->record_verified_window(tree.tokens.data(), tree.parent.data(),
+                                        node_argmax.data(),
+                                        use_top20_relax ? runner_up : nullptr,
+                                        acc_flags, M, prev_root_tok);
+    }
+
     bool mid_tree_stop = false;
     for (size_t i = 1; i < accepted_nodes.size(); ++i) {
       const int32_t tok_i = tree.tokens[static_cast<size_t>(accepted_nodes[i])];
@@ -1008,7 +1547,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     target.commit_tree_path(accepted_nodes);
 
     for (size_t i = 0; i < accepted_nodes.size(); ++i) {
-      suffix_drafter.append(tree.tokens[static_cast<size_t>(accepted_nodes[i])]);
+      const int32_t t_acc = tree.tokens[static_cast<size_t>(accepted_nodes[i])];
+      suffix_drafter.append(t_acc);
+      prev_root_tok = t_acc;
     }
 
     if (companion_drafter) {
@@ -1030,10 +1571,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
     res.rounds += 1;
     res.total_accepted += accepted_nodes.size();
+    recent_tau_ema = 0.65 * recent_tau_ema + 0.35 * static_cast<double>(accepted_nodes.size());
+    if (prose_now) ++prose_rounds_seen;
+    else prose_rounds_seen = 0;
 
     if (mid_tree_stop) {
       if (dflash_drafter && cfg.preserve_kv_on_exit) {
-        dflash_drafter->ingest_indexed_taps(target.tap_buffer_bf16(), accepted_nodes, target_base_seq);
+        dflash_drafter->ingest_indexed_taps(target.tap_buffer_bf16(), accepted_nodes, target_base_seq, /*sync_after=*/true);
       }
       break;
     }
@@ -1051,7 +1595,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const bool keep_going = (!res.hit_stop_token && !res.stopped_by_callback &&
                              static_cast<int>(res.tokens.size()) < max_new_tokens);
     if (dflash_drafter && (keep_going || cfg.preserve_kv_on_exit)) {
-      dflash_drafter->ingest_indexed_taps(target.tap_buffer_bf16(), accepted_nodes, target_base_seq);
+      dflash_drafter->ingest_indexed_taps(target.tap_buffer_bf16(), accepted_nodes, target_base_seq,
+                                          /*sync_after=*/!keep_going);
+      dflash_ingest_pending = keep_going;
     }
     if (!keep_going) break;
     if (has_grammar) {

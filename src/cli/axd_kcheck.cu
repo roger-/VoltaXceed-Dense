@@ -13,6 +13,7 @@
 #include "core/ggml_types.h"
 #include "engine/hybrid_engine.h"
 #include "kern/cpu_fitq_avx2.h"
+#include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "plan/dense_planner.h"
@@ -543,6 +544,17 @@ int run_gpu_kcheck(int device) {
       kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_vtq, K_vtq, dv_x, K_vtq, nullptr, nullptr, nullptr,
                                           M_vtq, dv_y_qp_m16, N_vtq, false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                           dv_x_rot_f16, /*force_wmma_fp16=*/true, nullptr, 0, /*fitq_sp=*/true);
+      // Check M=2..8 vs M=16 strict HMMA.884 batch invariance (`0.0f` diff) AND M=1 power-cool HFMA2 fast path (`cos > 0.999995`):
+      float* dv_y_qp_m2 = nullptr;
+      (void)cudaMalloc(&dv_y_qp_m2, y_ref.size() * sizeof(float));
+      for (int m = 0; m < M_vtq; m += 2) {
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_vtq, K_vtq,
+                                            dv_x + static_cast<size_t>(m) * K_vtq, K_vtq, nullptr, nullptr, nullptr,
+                                            2, dv_y_qp_m2 + static_cast<size_t>(m) * N_vtq, N_vtq,
+                                            false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                            dv_x_rot_f16 + static_cast<size_t>(m) * K_vtq,
+                                            /*force_wmma_fp16=*/true, nullptr, 0, /*fitq_sp=*/true);
+      }
       for (int m = 0; m < M_vtq; ++m) {
         kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_vtq, K_vtq,
                                             dv_x + static_cast<size_t>(m) * K_vtq, K_vtq, nullptr, nullptr, nullptr,
@@ -551,34 +563,54 @@ int run_gpu_kcheck(int device) {
                                             dv_x_rot_f16 + static_cast<size_t>(m) * K_vtq,
                                             /*force_wmma_fp16=*/true, nullptr, 0, /*fitq_sp=*/true);
       }
+      // Verify GPU VTQ batch embedding dequant (`launch_dequant_vtq_rows_f32`) vs CPU `dequant_row`:
+      float* dv_emb_gpu = nullptr;
+      (void)cudaMalloc(&dv_emb_gpu, static_cast<size_t>(N_vtq) * K_vtq * sizeof(float));
+      (void)kern::vtq_gpu::launch_dequant_vtq_rows_f32(nullptr, tp, dw_canon, N_vtq, K_vtq, 1.5f, dv_emb_gpu);
       (void)cudaDeviceSynchronize();
 
-      std::vector<float> h_exact(y_ref.size()), h_dp4a(y_ref.size()), h_qp_m16(y_ref.size()), h_qp_m1(y_ref.size());
+      std::vector<float> h_exact(y_ref.size()), h_dp4a(y_ref.size()), h_qp_m16(y_ref.size()),
+          h_qp_m2(y_ref.size()), h_qp_m1(y_ref.size()), h_emb_gpu(static_cast<size_t>(N_vtq) * K_vtq);
       (void)cudaMemcpy(h_exact.data(), dv_y_exact, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_dp4a.data(), dv_y_dp4a, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_qp_m16.data(), dv_y_qp_m16, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_qp_m2.data(), dv_y_qp_m2, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_qp_m1.data(), dv_y_qp_m1, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_emb_gpu.data(), dv_emb_gpu, h_emb_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(dv_y_qp_m2);
+      (void)cudaFree(dv_emb_gpu);
       (void)cudaFree(dw_canon);
       (void)cudaFree(dw_qp);
 
-      float max_exact_diff = 0.0f, max_qp_vs_ref = 0.0f, max_qp_invar = 0.0f;
+      float max_emb_diff = 0.0f;
+      for (int r = 0; r < N_vtq; ++r) {
+        vx::quant::dequant_row(tp, w_q.data() + static_cast<size_t>(r) * rb, K_vtq, row_deq.data());
+        for (int k = 0; k < K_vtq; ++k) {
+          max_emb_diff = std::max(max_emb_diff, std::fabs(h_emb_gpu[static_cast<size_t>(r) * K_vtq + k] - row_deq[k] * 1.5f));
+        }
+      }
+
+      float max_exact_diff = 0.0f, max_qp_vs_ref = 0.0f, max_qp_m2_invar = 0.0f;
       for (size_t i = 0; i < y_ref.size(); ++i) {
         max_exact_diff = std::max(max_exact_diff, std::fabs(h_exact[i] - y_ref[i]));
         max_qp_vs_ref = std::max(max_qp_vs_ref, std::fabs(h_qp_m16[i] - y_ref[i]));
-        max_qp_invar = std::max(max_qp_invar, std::fabs(h_qp_m16[i] - h_qp_m1[i]));
+        max_qp_m2_invar = std::max(max_qp_m2_invar, std::fabs(h_qp_m16[i] - h_qp_m2[i]));
       }
       const double cos_qp = cosine_similarity(h_qp_m16, y_ref);
+      const double cos_m1 = cosine_similarity(h_qp_m1, y_ref);
       const double cos_dp4a = cosine_similarity(h_dp4a, y_ref);
       const bool ok_v = (rc == 0) &&
                         (sqnr >= vtq_min_sqnr[ti]) &&
                         (max_exact_diff < 1e-4f) &&
+                        (max_emb_diff < 1e-5f) &&
                         (cos_qp > 0.999995) &&
+                        (cos_m1 > 0.999995) &&
                         (cos_dp4a > 0.99992) &&
-                        (max_qp_invar == 0.0f);
+                        (max_qp_m2_invar == 0.0f);
       if (!ok_v) ++failures;
-      std::printf(" [%s] %-10s SQNR=%5.2f dB | VTQ-QP-m8n8k4 cos=%.7f (err=%.1e, M1/M16_diff=%.1e) | dp4a cos=%.7f\n",
+      std::printf(" [%s] %-10s SQNR=%5.2f dB | QP-m8n8k4 cos=%.7f (M2/M16=%.1e) | M1-f16dot cos=%.7f | gpu_deq=%.1e | dp4a=%.7f\n",
                   ok_v ? "PASS" : "FAIL", std::string(vx::ggml_type_name(tp)).c_str(),
-                  sqnr, cos_qp, max_qp_vs_ref, max_qp_invar, cos_dp4a);
+                  sqnr, cos_qp, max_qp_m2_invar, cos_m1, max_emb_diff, cos_dp4a);
     }
 
     // M = 140 VTQ-QP Strip-Unpacked Prefill Tensor Core (`k_unpack_vtq_strip_f16` + cuBLAS/WMMA-sm70, N = 131 non-mult-8!):
@@ -696,6 +728,63 @@ int run_gpu_kcheck(int device) {
     if (!ok_vtq_muse) ++failures;
     std::printf(" [%s] Muse Glimmer 1.5 + Volta VTQ_T4 Quadpair m8n8k4 (Fused QKVG/GateUp + B=16 SpecTree): gold_KL=%.2e, pf_KL=%.2e, spec_mm=%d/%zu\n",
                 ok_vtq_muse ? "PASS" : "FAIL", max_v_kl, v_pf_kl, v_spec_mm, vtq_ar.size());
+
+    // GPU Zero-Full-Vocab-D2H Top-20 (`launch_logit_softcap_and_topk20`) Bit-Exact Parity Check (`M=4, V=202048`):
+    {
+      const int M_tk = 4;
+      const int V_tk = 202048;
+      std::vector<float> h_log(static_cast<size_t>(M_tk) * V_tk);
+      for (float& v : h_log) v = nd(rng) * 3.0f;
+      // Inject exact tie pair to verify ascending token-ID tie-breaking!
+      h_log[1234] = 25.0f;
+      h_log[99999] = 25.0f;
+      float *d_log = nullptr, *d_s1v = nullptr, *d_ov = nullptr;
+      int32_t *d_s1i = nullptr, *d_oi = nullptr, *d_am = nullptr;
+      (void)cudaMalloc(&d_log, h_log.size() * sizeof(float));
+      (void)cudaMalloc(&d_s1v, static_cast<size_t>(M_tk) * kern::gpu::kTopK20Chunks * kern::gpu::kTopK20 * sizeof(float));
+      (void)cudaMalloc(&d_s1i, static_cast<size_t>(M_tk) * kern::gpu::kTopK20Chunks * kern::gpu::kTopK20 * sizeof(int32_t));
+      (void)cudaMalloc(&d_ov, static_cast<size_t>(M_tk) * kern::gpu::kTopK20 * sizeof(float));
+      (void)cudaMalloc(&d_oi, static_cast<size_t>(M_tk) * kern::gpu::kTopK20 * sizeof(int32_t));
+      (void)cudaMalloc(&d_am, static_cast<size_t>(M_tk) * sizeof(int32_t));
+      (void)cudaMemcpy(d_log, h_log.data(), h_log.size() * sizeof(float), cudaMemcpyHostToDevice);
+      kern::gpu::launch_logit_softcap_and_topk20(nullptr, d_log, M_tk, V_tk, /*softcap=*/30.0f, /*mult=*/0.8f,
+                                                 /*need_scaled_logits=*/false, d_s1v, d_s1i, d_ov, d_oi, d_am);
+      (void)cudaDeviceSynchronize();
+      std::vector<float> h_ov(static_cast<size_t>(M_tk) * kern::gpu::kTopK20);
+      std::vector<int32_t> h_oi(static_cast<size_t>(M_tk) * kern::gpu::kTopK20);
+      std::vector<int32_t> h_am(static_cast<size_t>(M_tk));
+      (void)cudaMemcpy(h_ov.data(), d_ov, h_ov.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_oi.data(), d_oi, h_oi.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_am.data(), d_am, h_am.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+      (void)cudaFree(d_log); (void)cudaFree(d_s1v); (void)cudaFree(d_s1i);
+      (void)cudaFree(d_ov); (void)cudaFree(d_oi); (void)cudaFree(d_am);
+
+      int tk_mismatches = 0;
+      float tk_max_vdiff = 0.0f;
+      for (int m = 0; m < M_tk; ++m) {
+        std::vector<std::pair<float, int32_t>> ref_row(static_cast<size_t>(V_tk));
+        for (int i = 0; i < V_tk; ++i) {
+          float v = h_log[static_cast<size_t>(m) * V_tk + i] * 0.8f;
+          v = 30.0f * std::tanh(v / 30.0f);
+          ref_row[static_cast<size_t>(i)] = {v, i};
+        }
+        std::partial_sort(ref_row.begin(), ref_row.begin() + kern::gpu::kTopK20, ref_row.end(),
+                          [](const auto& a, const auto& b) {
+                            return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                          });
+        if (h_am[static_cast<size_t>(m)] != ref_row[0].second) ++tk_mismatches;
+        for (int k = 0; k < kern::gpu::kTopK20; ++k) {
+          const int32_t gi = h_oi[static_cast<size_t>(m) * kern::gpu::kTopK20 + k];
+          const float gv = h_ov[static_cast<size_t>(m) * kern::gpu::kTopK20 + k];
+          if (gi != ref_row[static_cast<size_t>(k)].second) ++tk_mismatches;
+          tk_max_vdiff = std::max(tk_max_vdiff, std::fabs(gv - ref_row[static_cast<size_t>(k)].first));
+        }
+      }
+      const bool ok_tk = (tk_mismatches == 0) && (tk_max_vdiff < 1e-5f);
+      if (!ok_tk) ++failures;
+      std::printf(" [%s] GPU Top-20 Relaxed Verifier (M=%d, V=%d, softcap=30, ties): id_mm=%d/84, max_vdiff=%.1e\n",
+                  ok_tk ? "PASS" : "FAIL", M_tk, V_tk, tk_mismatches, tk_max_vdiff);
+    }
   }
 
   std::printf("================================================================================\n");

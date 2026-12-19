@@ -94,6 +94,14 @@ class JsonSchemaGrammar {
   bool is_token_allowed(const JsonGrammarState& st, int32_t token_id) const;
   JsonGrammarState advance(const JsonGrammarState& st, int32_t token_id) const;
 
+  // Returns the unique allowed token ID if `popcount(allowed_bitset) == 1`, else `-1`.
+  int32_t single_allowed_token(const JsonGrammarState& st) const;
+
+  // Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`): returns up to `max_tokens` deterministic
+  // draft tokens for mandatory literal spans (unique JSON property keys, `:`, `true`/`false`/`null`,
+  // or single-allowed states). Always verified by the target model (`100%` strict lossless).
+  std::vector<int32_t> forced_tokens(const JsonGrammarState& st, int max_tokens) const;
+
   // Masks disallowed tokens in `logits[0 .. V-1]` to `-1e38f` and returns the argmax valid token ID.
   int32_t mask_logits(const JsonGrammarState& st, float* logits, int V) const;
 

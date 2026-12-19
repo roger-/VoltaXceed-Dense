@@ -113,6 +113,8 @@ struct ServerConfig {
   std::string model_id = "gemma-4-31b-fitq";
   int default_spec_window = 16;
   int max_context = 4096;
+  float default_relax_r = 0.30f;
+  float default_relax_r_prose = 0.10f;
   std::string api_key;
 };
 
