@@ -69,17 +69,19 @@ struct DFlashProposal {
   int32_t alt_cont2[kMaxDraft] = {};
   float alt_cont2_prob[kMaxDraft] = {};
 
-  // Root (`pos = 0`) Rank-3 & Rank-4 backup forks + Step-1 Rank-3 fork (for 0-cost Volta `m8` Prose tile packing!)
-  int32_t root_r3_tok = -1;
-  float root_r3_prob = 0.0f;
-  int32_t root_r3_cont1 = -1;
-  float root_r3_cont1_prob = 0.0f;
-  int32_t root_r4_tok = -1;
-  float root_r4_prob = 0.0f;
-  int32_t root_r4_cont1 = -1;
-  float root_r4_cont1_prob = 0.0f;
-  int32_t step1_r3_tok = -1;
-  float step1_r3_prob = 0.0f;
+  // Full Selector-ranked Root (`pos = 0`) Top-16, Step-1 (`pos = 1`) Top-8 & Step-2 (`pos = 2`) Top-4 candidates
+  // plus depth-2 trilinear continuations for Root Rank-3..6 (zero-cost Volta `m8` / `m16` Prose tile packing!).
+  static constexpr int kRootTopK = 16;
+  static constexpr int kStep1TopK = 8;
+  static constexpr int kStep2TopK = 4;
+  int32_t root_rank_tok[kRootTopK] = {};
+  float root_rank_prob[kRootTopK] = {};
+  int32_t root_rank_cont1[8] = {};
+  float root_rank_cont1_prob[8] = {};
+  int32_t step1_rank_tok[kStep1TopK] = {};
+  float step1_rank_prob[kStep1TopK] = {};
+  int32_t step2_rank_tok[kStep2TopK] = {};
+  float step2_rank_prob[kStep2TopK] = {};
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);

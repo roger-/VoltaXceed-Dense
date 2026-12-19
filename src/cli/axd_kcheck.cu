@@ -729,6 +729,76 @@ int run_gpu_kcheck(int device) {
     std::printf(" [%s] Muse Glimmer 1.5 + Volta VTQ_T4 Quadpair m8n8k4 (Fused QKVG/GateUp + B=16 SpecTree): gold_KL=%.2e, pf_KL=%.2e, spec_mm=%d/%zu\n",
                 ok_vtq_muse ? "PASS" : "FAIL", max_v_kl, v_pf_kl, v_spec_mm, vtq_ar.size());
 
+    // Regression Test for Global-KV Multi-Branch Commit Race (`k_commit_kv_all_layers`, accepted_nodes = {0, 2, 3, 4} & {0, 4, 5, 6}):
+    {
+      const std::vector<int32_t> path1 = {11, 22, 33, 44};
+      const std::vector<int32_t> path2 = {55, 66, 77, 88};
+      const std::vector<int32_t> probe = {99, 101, 102, 103};
+
+      // Reference 1: contiguous linear M=8 tree commits `{0, 1, 2, 3}` (same `m8n8k4` kernel -> exact 0.0 KL parity!).
+      vtq_eng.reset_kv();
+      (void)vtq_eng.prefill(v_toks, nullptr);
+      engine::TreeWindow ref_tw1;
+      ref_tw1.tokens = {path1[0], path1[1], path1[2], path1[3], 1, 2, 3, 4};
+      ref_tw1.parent = {-1,       0,        1,        2,        0, 0, 0, 0};
+      std::vector<int32_t> ref_am(8);
+      vtq_eng.evaluate_tree(ref_tw1, ref_am.data(), nullptr, nullptr);
+      const std::array<int32_t, 4> ref_acc = {0, 1, 2, 3};
+      vtq_eng.commit_tree_path(ref_acc);
+      engine::TreeWindow ref_tw2;
+      ref_tw2.tokens = {path2[0], path2[1], path2[2], path2[3], 7, 8, 9, 10};
+      ref_tw2.parent = {-1,       0,        1,        2,        0, 0, 0, 0};
+      vtq_eng.evaluate_tree(ref_tw2, ref_am.data(), nullptr, nullptr);
+      vtq_eng.commit_tree_path(ref_acc);
+      std::vector<float> ref_tree_logits(probe.size() * 256);
+      for (size_t i = 0; i < probe.size(); ++i) {
+        (void)vtq_eng.decode_one(probe[i], ref_tree_logits.data() + i * 256);
+      }
+
+      // Reference 2: sequential `decode_one` (`m1` kernel -> cross-kernel KL < 1e-4).
+      vtq_eng.reset_kv();
+      (void)vtq_eng.prefill(v_toks, nullptr);
+      for (int32_t tk : path1) (void)vtq_eng.decode_one(tk, nullptr);
+      for (int32_t tk : path2) (void)vtq_eng.decode_one(tk, nullptr);
+      std::vector<float> ref_seq_logits(probe.size() * 256);
+      for (size_t i = 0; i < probe.size(); ++i) {
+        (void)vtq_eng.decode_one(probe[i], ref_seq_logits.data() + i * 256);
+      }
+
+      // Test: multi-branch tree commit with non-contiguous Global-KV indices `{0, 2, 3, 4}` then `{0, 4, 5, 6}`:
+      vtq_eng.reset_kv();
+      (void)vtq_eng.prefill(v_toks, nullptr);
+      engine::TreeWindow tw1;
+      tw1.tokens = {path1[0], 1, path1[1], path1[2], path1[3], 2, 3, 4};
+      tw1.parent = {-1,       0, 0,        2,        3,        1, 0, 6};
+      std::vector<int32_t> am1(tw1.tokens.size());
+      vtq_eng.evaluate_tree(tw1, am1.data(), nullptr, nullptr);
+      const std::array<int32_t, 4> acc1 = {0, 2, 3, 4};
+      vtq_eng.commit_tree_path(acc1);
+
+      engine::TreeWindow tw2;
+      tw2.tokens = {path2[0], 7, 8, 9, path2[1], path2[2], path2[3], 10};
+      tw2.parent = {-1,       0, 1, 2, 0,        4,        5,        0};
+      std::vector<int32_t> am2(tw2.tokens.size());
+      vtq_eng.evaluate_tree(tw2, am2.data(), nullptr, nullptr);
+      const std::array<int32_t, 4> acc2 = {0, 4, 5, 6};
+      vtq_eng.commit_tree_path(acc2);
+
+      double max_tree_kl = 0.0, max_seq_kl = 0.0;
+      std::vector<float> test_l(256);
+      for (size_t i = 0; i < probe.size(); ++i) {
+        (void)vtq_eng.decode_one(probe[i], test_l.data());
+        max_tree_kl = std::max(max_tree_kl,
+                               kl_divergence_logits(ref_tree_logits.data() + i * 256, test_l.data(), 256));
+        max_seq_kl = std::max(max_seq_kl,
+                              kl_divergence_logits(ref_seq_logits.data() + i * 256, test_l.data(), 256));
+      }
+      const bool ok_commit = (max_tree_kl < 1e-5) && (max_seq_kl < 1e-4);
+      if (!ok_commit) ++failures;
+      std::printf(" [%s] Global-KV Multi-Branch Commit Race Regression ({0,2,3,4}+{0,4,5,6}): tree_KL=%.2e, seq_KL=%.2e\n",
+                  ok_commit ? "PASS" : "FAIL", max_tree_kl, max_seq_kl);
+    }
+
     // GPU Zero-Full-Vocab-D2H Top-20 (`launch_logit_softcap_and_topk20`) Bit-Exact Parity Check (`M=4, V=202048`):
     {
       const int M_tk = 4;

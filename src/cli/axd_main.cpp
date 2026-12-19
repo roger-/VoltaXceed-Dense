@@ -900,6 +900,9 @@ int cmd_run(int argc, char** argv) {
   ecfg.device = device;
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
+  if (const char* ef = std::getenv("VXD_EXACT_FP32"); ef && *ef && std::atoi(ef) != 0) {
+    ecfg.exact_fp32_fitq = true;
+  }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
   {
     const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, bound);
@@ -983,7 +986,11 @@ int cmd_run(int argc, char** argv) {
         if (bound.spec.family == axd::model::Family::MuseGlimmer &&
             formatted.find("<|start|>") == std::string::npos) {
           std::vector<axd::server::ChatMessage> msgs = {{"user", formatted, ""}};
-          formatted = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/false);
+          const bool think_on = [] {
+            const char* s = std::getenv("VXD_CHAT_THINK");
+            return s && *s && std::atoi(s) != 0;
+          }();
+          formatted = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/think_on);
         } else if (bound.spec.family == axd::model::Family::Gemma4 &&
                    formatted.find("<|turn>") == std::string::npos) {
           formatted = "<|turn>user\n" + formatted + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
@@ -1162,6 +1169,9 @@ int cmd_serve(int argc, char** argv) {
   ecfg.device = device;
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
+  if (const char* ef = std::getenv("VXD_EXACT_FP32"); ef && *ef && std::atoi(ef) != 0) {
+    ecfg.exact_fp32_fitq = true;
+  }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
   {
     const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, bound);

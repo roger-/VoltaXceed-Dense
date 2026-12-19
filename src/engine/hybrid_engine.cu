@@ -167,34 +167,46 @@ struct TreeCommitPlan32 {
 template <bool KV_INT8>
 static __global__ void __launch_bounds__(256) k_commit_kv_all_layers(
     const LayerKvCommitDesc* __restrict__ layers,
-    TreeCommitPlan32 plan) {
+    TreeCommitPlan32 plan,
+    int K) {
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-  const int step = static_cast<int>(blockIdx.y);
-  const int l = static_cast<int>(blockIdx.z);
+  const int l = static_cast<int>(blockIdx.y);
   const LayerKvCommitDesc d = layers[l];
-  const int src_slot = d.is_sliding ? plan.src_swa[step] : plan.src_glob[step];
-  const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
-  if (src_slot == dst_slot) return;
 
+  // Sequential ascending step commit (`step = 0 .. K-1`) inside each thread eliminates the Global-KV
+  // parallel read/write data race whenever a multi-branch backup path of length >= 2 is accepted
+  // (e.g., `accepted_nodes = [0, 2, 3]` -> `dst[1] = base+1 <- src[1] = base+2`, then `dst[2] = base+2 <- src[2] = base+3`).
+  // Because `accepted_nodes` is strictly increasing, `dst_glob[step] <= src_glob[step]` and
+  // `dst_glob[step] < src_glob[step']` for all `step' > step`, so ascending order is 100% race-free with zero extra VRAM.
   if constexpr (KV_INT8) {
     int8_t* kc = static_cast<int8_t*>(d.d_k);
     int8_t* vc = static_cast<int8_t*>(d.d_v);
-    if (idx < d.kv_dim) {
-      kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
-      vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
-    }
-    if (idx < d.n_head_kv) {
-      d.d_ks[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-          d.d_ks[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
-      d.d_vs[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
-          d.d_vs[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+    for (int step = 0; step < K; ++step) {
+      const int src_slot = d.is_sliding ? plan.src_swa[step] : plan.src_glob[step];
+      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
+      if (src_slot == dst_slot) continue;
+      if (idx < d.kv_dim) {
+        kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+        vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+      }
+      if (idx < d.n_head_kv) {
+        d.d_ks[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
+            d.d_ks[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+        d.d_vs[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
+            d.d_vs[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+      }
     }
   } else {
     __half* kc = static_cast<__half*>(d.d_k);
     __half* vc = static_cast<__half*>(d.d_v);
-    if (idx < d.kv_dim) {
-      kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
-      vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+    for (int step = 0; step < K; ++step) {
+      const int src_slot = d.is_sliding ? plan.src_swa[step] : plan.src_glob[step];
+      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
+      if (src_slot == dst_slot) continue;
+      if (idx < d.kv_dim) {
+        kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+        vc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = vc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
+      }
     }
   }
 }
@@ -1916,12 +1928,11 @@ void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes
   }
   const int max_kv_blocks = (impl_->max_kv_dim + 255) / 256;
   const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
-                  static_cast<unsigned>(K),
                   static_cast<unsigned>(impl_->spec.n_layer));
   if (impl_->kv_int8) {
-    k_commit_kv_all_layers<true><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan);
+    k_commit_kv_all_layers<true><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
   } else {
-    k_commit_kv_all_layers<false><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan);
+    k_commit_kv_all_layers<false><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
   }
   impl_->seq_len += K;
   impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);

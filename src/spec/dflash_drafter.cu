@@ -658,16 +658,22 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
     s_pred = (root_token >= 0 && root_token < n_vocab) ? root_token : 0;
     if (prop_out) {
       prop_out->n_draft = n_draft;
-      prop_out->root_r3_tok = -1;
-      prop_out->root_r3_prob = 0.0f;
-      prop_out->root_r3_cont1 = -1;
-      prop_out->root_r3_cont1_prob = 0.0f;
-      prop_out->root_r4_tok = -1;
-      prop_out->root_r4_prob = 0.0f;
-      prop_out->root_r4_cont1 = -1;
-      prop_out->root_r4_cont1_prob = 0.0f;
-      prop_out->step1_r3_tok = -1;
-      prop_out->step1_r3_prob = 0.0f;
+      for (int i = 0; i < DFlashProposal::kRootTopK; ++i) {
+        prop_out->root_rank_tok[i] = -1;
+        prop_out->root_rank_prob[i] = 0.0f;
+      }
+      for (int i = 0; i < 8; ++i) {
+        prop_out->root_rank_cont1[i] = -1;
+        prop_out->root_rank_cont1_prob[i] = 0.0f;
+      }
+      for (int i = 0; i < DFlashProposal::kStep1TopK; ++i) {
+        prop_out->step1_rank_tok[i] = -1;
+        prop_out->step1_rank_prob[i] = 0.0f;
+      }
+      for (int i = 0; i < DFlashProposal::kStep2TopK; ++i) {
+        prop_out->step2_rank_tok[i] = -1;
+        prop_out->step2_rank_prob[i] = 0.0f;
+      }
       for (int i = 0; i < DFlashProposal::kMaxDraft; ++i) {
         prop_out->toks[i] = 0;
         prop_out->probs[i] = 0.0f;
@@ -845,46 +851,49 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
             prop_out->alt_prob[pos] = p_best_cal * __expf(sec_s - best_g_s);
           }
         }
-        if ((pos == 0 || pos == 1) && top_k >= 3) {
-          int third_k = -1;
-          float third_s = -1e38f;
+        if (pos <= 2) {
+          // Sort all `top_k` candidates by trilinear score descending (`chosen_k` pinned at rank 0).
+          int ord[kMaxSelTopK];
+          ord[0] = chosen_k;
+          int n_ord = 1;
           for (int k = 0; k < top_k; ++k) {
-            if (k == chosen_k || k == sec_k) continue;
-            if (s_scores[k] > third_s) {
-              third_s = s_scores[k];
-              third_k = k;
+            if (k == chosen_k) continue;
+            int ins = n_ord;
+            while (ins > 1 && s_scores[k] > s_scores[ord[ins - 1]]) {
+              ord[ins] = ord[ins - 1];
+              --ins;
             }
+            ord[ins] = k;
+            ++n_ord;
           }
-          if (third_k >= 0) {
-            const int32_t r3_id = cand_ids[static_cast<size_t>(pos) * top_k + third_k];
-            if (r3_id >= 0 && r3_id < n_vocab && r3_id != s_pred && r3_id != prop_out->alt_tok[pos]) {
-              if (pos == 0) {
-                prop_out->root_r3_tok = r3_id;
-                prop_out->root_r3_prob = p_best_cal * __expf(third_s - best_g_s);
-              } else {
-                prop_out->step1_r3_tok = r3_id;
-                prop_out->step1_r3_prob = p_best_cal * __expf(third_s - best_g_s);
-              }
+          const int lim = (pos == 0) ? ((n_ord < DFlashProposal::kRootTopK) ? n_ord : DFlashProposal::kRootTopK)
+                        : (pos == 1) ? ((n_ord < DFlashProposal::kStep1TopK) ? n_ord : DFlashProposal::kStep1TopK)
+                                     : ((n_ord < DFlashProposal::kStep2TopK) ? n_ord : DFlashProposal::kStep2TopK);
+          int out_idx = 0;
+          for (int j = 0; j < n_ord && out_idx < lim; ++j) {
+            const int kk = ord[j];
+            const int32_t cid = cand_ids[static_cast<size_t>(pos) * top_k + kk];
+            if (cid < 0 || cid >= n_vocab) continue;
+            bool dup = false;
+            for (int u = 0; u < out_idx; ++u) {
+              const int32_t prev_id = (pos == 0) ? prop_out->root_rank_tok[u]
+                                    : (pos == 1) ? prop_out->step1_rank_tok[u]
+                                                 : prop_out->step2_rank_tok[u];
+              if (prev_id == cid) { dup = true; break; }
             }
-          }
-          if (pos == 0 && top_k >= 4) {
-            int fourth_k = -1;
-            float fourth_s = -1e38f;
-            for (int k = 0; k < top_k; ++k) {
-              if (k == chosen_k || k == sec_k || k == third_k) continue;
-              if (s_scores[k] > fourth_s) {
-                fourth_s = s_scores[k];
-                fourth_k = k;
-              }
+            if (dup) continue;
+            const float pr = (j == 0) ? chosen_cal_prob : (p_best_cal * __expf(s_scores[kk] - best_g_s));
+            if (pos == 0) {
+              prop_out->root_rank_tok[out_idx] = cid;
+              prop_out->root_rank_prob[out_idx] = pr;
+            } else if (pos == 1) {
+              prop_out->step1_rank_tok[out_idx] = cid;
+              prop_out->step1_rank_prob[out_idx] = pr;
+            } else {
+              prop_out->step2_rank_tok[out_idx] = cid;
+              prop_out->step2_rank_prob[out_idx] = pr;
             }
-            if (fourth_k >= 0) {
-              const int32_t r4_id = cand_ids[fourth_k];
-              if (r4_id >= 0 && r4_id < n_vocab && r4_id != s_pred &&
-                  r4_id != prop_out->alt_tok[0] && r4_id != prop_out->root_r3_tok) {
-                prop_out->root_r4_tok = r4_id;
-                prop_out->root_r4_prob = p_best_cal * __expf(fourth_s - best_g_s);
-              }
-            }
+            ++out_idx;
           }
         }
       }
@@ -892,7 +901,7 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
     __syncthreads();
   }
 
-  // 2) Parallel trilinear continuations for Rank-2 (`pos = 0..7`) & Root Rank-3 (`pos = 0`) backup branches:
+  // 2) Parallel trilinear continuations for Rank-2 (`pos = 0..7`) & Root Rank-3..6 (`pos = 0`) backup branches:
   if (prop_out) {
     const int fork_lim = (n_draft - 1 < 8) ? (n_draft - 1) : 8;
     for (int f = 0; f < fork_lim; ++f) {
@@ -906,6 +915,10 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
           pick_greedy_best_and_prob(f + 1, c1_tok, c1_prob);
           prop_out->alt_cont1[f] = c1_tok;
           prop_out->alt_cont1_prob[f] = c1_prob;
+          if (f == 0) {
+            prop_out->root_rank_cont1[1] = c1_tok;
+            prop_out->root_rank_cont1_prob[1] = c1_prob;
+          }
           s_branch_pred = (f < 4 && (f + 2) < n_draft) ? c1_tok : -1;
           s_branch_prob = c1_prob;
         }
@@ -925,31 +938,20 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
     }
 
     if (n_draft >= 2) {
-      if (tid == 0) s_branch_pred = prop_out->root_r3_tok;
-      __syncthreads();
-      if (s_branch_pred >= 0) {
-        eval_step_16warps(1, s_branch_pred);
-        if (tid == 0) {
-          int32_t r3_c1 = 0;
-          float r3_p1 = 0.0f;
-          pick_greedy_best_and_prob(1, r3_c1, r3_p1);
-          prop_out->root_r3_cont1 = r3_c1;
-          prop_out->root_r3_cont1_prob = r3_p1;
-        }
+      for (int rk = 2; rk < 6; ++rk) {
+        if (tid == 0) s_branch_pred = prop_out->root_rank_tok[rk];
         __syncthreads();
-      }
-      if (tid == 0) s_branch_pred = prop_out->root_r4_tok;
-      __syncthreads();
-      if (s_branch_pred >= 0) {
-        eval_step_16warps(1, s_branch_pred);
-        if (tid == 0) {
-          int32_t r4_c1 = 0;
-          float r4_p1 = 0.0f;
-          pick_greedy_best_and_prob(1, r4_c1, r4_p1);
-          prop_out->root_r4_cont1 = r4_c1;
-          prop_out->root_r4_cont1_prob = r4_p1;
+        if (s_branch_pred >= 0) {
+          eval_step_16warps(1, s_branch_pred);
+          if (tid == 0) {
+            int32_t rc1 = 0;
+            float rp1 = 0.0f;
+            pick_greedy_best_and_prob(1, rc1, rp1);
+            prop_out->root_rank_cont1[rk] = rc1;
+            prop_out->root_rank_cont1_prob[rk] = rp1;
+          }
+          __syncthreads();
         }
-        __syncthreads();
       }
     }
   }
