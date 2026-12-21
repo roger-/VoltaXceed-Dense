@@ -22,6 +22,10 @@
 
 namespace axd::engine {
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional alignas(64) cacheline separation on hot spin atomics
+#endif
 class DualRankExecutor {
  public:
   explicit DualRankExecutor(int dev0, int dev1) : dev_{dev0, dev1} {
@@ -205,5 +209,8 @@ class DualRankExecutor {
   alignas(64) std::atomic<uint64_t> barrier_arrived_[2]{{0}, {0}};
   uint64_t barrier_gen_[2] = {0, 0};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 }  // namespace axd::engine

@@ -389,9 +389,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     eff_bytes_ffn_total += eff_layer_ffn_bytes[static_cast<size_t>(l)];
   }
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
-  // Rank 0 retains full LM head when sharing with single-GPU DFlash; otherwise LM head is also sharded across TP ranks.
+  // Under TP>1, LM head is vocab-sharded across TP ranks unless Rank 0 explicitly retains the full head
+  // (e.g. single-GPU DFlash sharing Rank 0's output head when DFlash itself is not TP2-sharded).
   const uint64_t eff_bytes_head =
-      (tp > 1 && p.drafter_vram_bytes == 0)
+      (tp > 1 && !opts.tp_keep_full_head_on_rank0)
           ? ((m.bytes_head + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp))
           : m.bytes_head;
 

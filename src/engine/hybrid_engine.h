@@ -31,6 +31,11 @@ enum class TpLinkMode : int {
   Host = 2,  // Force mapped host LL8 (for ablation / non-P2P testing)
 };
 
+// Probes and enables bidirectional CUDA P2P access between `dev0` and `dev1` according to `link_mode`.
+// Returns true iff bidirectional CUDA P2P access is active; fails closed via vx::fail() if
+// `link_mode == TpLinkMode::P2P` and peer access cannot be enabled.
+bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode);
+
 struct EngineConfig {
   int device = 0;
   std::vector<int> tp_devices;  // Empty or size 1 -> single GPU (`device`); size 2 -> 2-GPU NVLink/P2P TP=2

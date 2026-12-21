@@ -1895,7 +1895,24 @@ void test_tp2_nvlink_planner_sharding() {
   AXD_EXPECT(txt.find("[TP=2 NVLink P2P]") != std::string::npos,
              "format_split_plan displays TP=2 NVLink P2P banner");
 
+  // TP=2 planner must shard LM head by default even when a TP2 DFlash drafter is reserved,
+  // and ONLY reserve the full LM head on Rank 0 when `tp_keep_full_head_on_rank0` is explicitly set.
+  {
+    axd::plan::PlanOptions po2_full = po2;
+    po2_full.tp_keep_full_head_on_rank0 = true;
+    const auto sp2_full = axd::plan::build_split_plan(muse_t5, v100, po2_full);
+    const uint64_t expected_sharded = (muse_t5.bytes_head + 1ull) / 2ull + muse_t5.bytes_norms;
+    const uint64_t expected_full = muse_t5.bytes_head + muse_t5.bytes_norms;
+    AXD_EXPECT(sp2.pinned_head_vram_bytes == expected_sharded,
+               "TP=2 with sharded DFlash reserves half LM head per GPU (no full-head overcharge)");
+    AXD_EXPECT(sp2_full.pinned_head_vram_bytes == expected_full,
+               "TP=2 with tp_keep_full_head_on_rank0=true reserves full LM head on Rank 0");
+    AXD_EXPECT(sp2_full.total_vram_used_bytes > sp2.total_vram_used_bytes + (300ull << 20),
+               "Sharded vs full LM head accounting matches actual Rank-0 head allocation delta");
+  }
+
   // TP=2 planner must fail closed when a model exceeds per-GPU Full-VRAM capacity (e.g. Llama-3.3-70B VTQ_T4 on 2x V100-16G)
+  // while remaining feasible on larger cards (2x V100-32G).
   {
     const auto l70_t4 = axd::model::make_preset_spec(
         "llama3-70b",
@@ -1916,6 +1933,10 @@ void test_tp2_nvlink_planner_sharding() {
       rejected = true;
     }
     AXD_EXPECT(rejected, "TP=2 planner fails closed when model cannot fit 100% Full-VRAM per GPU");
+    const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+    const auto sp_32 = axd::plan::build_split_plan(l70_t4, v100_32, po_over);
+    AXD_EXPECT(sp_32.ffn_vram_ratio > 0.999 && sp_32.host_pinned_dma_bytes == 0 && sp_32.host_avx2_ram_bytes == 0,
+               "Llama-3.3-70B VTQ_T4 TP=2 fits 100% Full-VRAM on 2x V100-32G");
   }
 
 #if defined(AXD_HAVE_CUDA)

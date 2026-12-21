@@ -232,7 +232,7 @@ def run_parallel_encode_pipeline(
     devices: list[int],
     plan: list[dict],
     done_init: int,
-    tensor_rem_chunks: list[int],
+    tensor_rem_chunks: dict[int, int],
     total_src_bytes: int,
     fd: int,
     write_lock: threading.Lock,
@@ -315,8 +315,12 @@ def run_parallel_encode_pipeline(
                     entry = ready_q.get(timeout=0.05)
                 except queue.Empty:
                     if reader_done_ev.is_set():
-                        break
-                    continue
+                        try:
+                            entry = ready_q.get_nowait()
+                        except queue.Empty:
+                            break
+                    else:
+                        continue
                 if abort_ev.is_set():
                     break
                 item, buf = entry
@@ -362,6 +366,17 @@ def run_parallel_encode_pipeline(
 
     if first_error[0] is not None:
         raise first_error[0]
+    incomplete = [
+        (idx, rem, plan[idx]["gguf_name"])
+        for idx, rem in tensor_rem_chunks.items()
+        if rem != 0
+    ]
+    if incomplete or state["done_src_bytes"] != total_src_bytes or state["done_tensors"] != len(plan):
+        raise RuntimeError(
+            f"Encode pipeline exited incomplete: {len(incomplete)} unfinished tensor(s) "
+            f"(first={incomplete[:3]}), done_tensors={state['done_tensors']}/{len(plan)}, "
+            f"done_src_bytes={state['done_src_bytes']}/{total_src_bytes}"
+        )
     return state
 
 
@@ -602,8 +617,12 @@ def main():
     ap.add_argument("out_gguf", help="Output FITQ-128 GGUF path (place on D: or M:, NOT C:!)")
     ap.add_argument("--dll", "--lib", dest="dll", default="", help="Path to fitq_encoder.dll / libfitq_encoder.so")
     ap.add_argument("--attn-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
-    ap.add_argument("--local-ffn-type", "--ffn-type", dest="ffn_type", default=None, choices=list(FITQ_TYPES.keys()))
-    ap.add_argument("--global-ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()))
+    ap.add_argument("--ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()),
+                    help="Common FFN tier for both local and global layers (overridden by --local-ffn-type / --global-ffn-type)")
+    ap.add_argument("--local-ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()),
+                    help="Local/sliding-window FFN tier (defaults to --ffn-type or FITQ_T3)")
+    ap.add_argument("--global-ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()),
+                    help="Global/full-attention FFN tier (defaults to --ffn-type or FITQ_T4)")
     ap.add_argument("--head-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--embd-type", default="", help="Optional separate FITQ tier for token_embd (defaults to --head-type)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
@@ -611,13 +630,8 @@ def main():
     ap.add_argument("--device", type=int, default=0)
     args = ap.parse_args()
 
-    local_ffn_type = args.ffn_type if args.ffn_type is not None else "FITQ_T3"
-    if args.global_ffn_type:
-        global_ffn_type = args.global_ffn_type
-    elif args.ffn_type is not None:
-        global_ffn_type = args.ffn_type
-    else:
-        global_ffn_type = "FITQ_T4"
+    local_ffn_type = args.local_ffn_type or args.ffn_type or "FITQ_T3"
+    global_ffn_type = args.global_ffn_type or args.ffn_type or "FITQ_T4"
 
     devices = [int(x.strip()) for x in args.devices.split(",") if x.strip()] if args.devices.strip() else [args.device]
     if not devices:
@@ -911,7 +925,7 @@ def main():
             )
             os.fsync(fd)
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()

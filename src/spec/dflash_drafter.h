@@ -119,7 +119,7 @@ class DFlashDrafter {
                            int start_pos,
                            bool sync_after = true);
 
-  void sync_stream() const;
+  void sync_stream();
 
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs

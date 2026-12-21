@@ -485,41 +485,12 @@ struct HybridDenseEngine::Tp2Impl::State {
       check_mat("ffn_down", lw.ffn_down, ft, spec.n_embd, ls.n_ff);
     }
 
-    // Resolve effective TP link mode (explicit config / legacy flag / VXD_TP_LINK env).
+    // Resolve effective TP link mode (explicit config / legacy flag) and activate bidirectional P2P if allowed.
     TpLinkMode eff_link = cfg.tp_link_mode;
     if (cfg.tp_force_host_link) {
       eff_link = TpLinkMode::Host;
-    } else if (eff_link == TpLinkMode::Auto) {
-      if (const char* env_link = std::getenv("VXD_TP_LINK"); env_link && env_link[0] != '\0') {
-        if (std::strcmp(env_link, "host") == 0) eff_link = TpLinkMode::Host;
-        else if (std::strcmp(env_link, "p2p") == 0) eff_link = TpLinkMode::P2P;
-      }
     }
-
-    // Probe bidirectional P2P / NVLink peer access.
-    int can01 = 0, can10 = 0;
-    AXD_TP2_CK(cudaDeviceCanAccessPeer(&can01, rk[0].dev, rk[1].dev));
-    AXD_TP2_CK(cudaDeviceCanAccessPeer(&can10, rk[1].dev, rk[0].dev));
-    const bool allow_p2p = (eff_link != TpLinkMode::Host) && (can01 != 0) && (can10 != 0);
-    if (allow_p2p) {
-      auto enable_peer = [](int src, int dst) -> bool {
-        if (cudaSetDevice(src) != cudaSuccess) return false;
-        const cudaError_t st = cudaDeviceEnablePeerAccess(dst, 0);
-        if (st == cudaSuccess) return true;
-        if (st == cudaErrorPeerAccessAlreadyEnabled) {
-          (void)cudaGetLastError();
-          return true;
-        }
-        (void)cudaGetLastError();
-        return false;
-      };
-      p2p_active = enable_peer(rk[0].dev, rk[1].dev) && enable_peer(rk[1].dev, rk[0].dev);
-    }
-    if (eff_link == TpLinkMode::P2P && !p2p_active) {
-      vx::fail("Tp2Impl: --tp-link p2p requested, but CUDA P2P/NVLink between devices {} and {} could not be enabled "
-               "(canAccessPeer={}/{})",
-               rk[0].dev, rk[1].dev, can01, can10);
-    }
+    p2p_active = prepare_tp2_p2p(rk[0].dev, rk[1].dev, eff_link);
     keep_r0_full_head = cfg.keep_full_head_on_rank0 || (cfg.keep_full_head_if_no_p2p && !p2p_active);
 
     if (const char* pfe = std::getenv("VXD_PROFILE_PREFILL"); pfe && pfe[0] == '1') {
@@ -2060,21 +2031,49 @@ struct HybridDenseEngine::Tp2Impl::State {
     });
 
     if (fetch.sync) {
-      const uint32_t t0 = rk[0].h_timeout_pin ? *rk[0].h_timeout_pin : 0u;
-      const uint32_t t1 = rk[1].h_timeout_pin ? *rk[1].h_timeout_pin : 0u;
-      if (t0 != 0u || t1 != 0u) {
-        clear_decode_graphs();
-        exec->run_both([&](int r) {
-          if (rk[r].d_timeout_flag) (void)cudaMemset(rk[r].d_timeout_flag, 0, sizeof(uint32_t));
-          if (rk[r].h_timeout_pin) *rk[r].h_timeout_pin = 0u;
-        });
-        seq_len = 0;
-        max_seq_since_reset = 0;
-        last_tree_m = 0;
-        vx::fail("Tp2Impl: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); KV state and decode graphs reset",
-                 t0, t1);
-      }
+      check_and_handle_timeout("forward_body");
     }
+  }
+
+  void check_and_handle_timeout(const char* caller) {
+    const uint32_t t0 = rk[0].h_timeout_pin ? *rk[0].h_timeout_pin : 0u;
+    const uint32_t t1 = rk[1].h_timeout_pin ? *rk[1].h_timeout_pin : 0u;
+    if (t0 == 0u && t1 == 0u) return;
+    // Wait until all work on both compute and comm streams has quiesced on BOTH GPUs before resetting shared state.
+    exec->run_both([&](int r) {
+      if (rk[r].compute_stream) (void)cudaStreamSynchronize(rk[r].compute_stream);
+      if (rk[r].comm_stream) (void)cudaStreamSynchronize(rk[r].comm_stream);
+    });
+    clear_decode_graphs();
+    if (h_ll8_shared != nullptr) {
+      const size_t ll8_bytes =
+          static_cast<size_t>(kern::tp2::kTp2Slots) * 2ull * ll8_slot_stride_u2 * sizeof(uint2);
+      std::memset(h_ll8_shared, 0, ll8_bytes);
+    }
+    exec->run_both([&](int r) {
+      auto& rs = rk[r];
+      if (rs.d_row_bars) {
+        const size_t bar_bytes = static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
+        (void)cudaMemsetAsync(rs.d_row_bars, 0, bar_bytes, rs.compute_stream);
+      }
+      if (rs.d_ll16_inbox) {
+        const size_t ll16_bytes =
+            static_cast<size_t>(kern::tp2::kTp2Slots) * ll16_slot_stride_u4 * sizeof(uint4);
+        (void)cudaMemsetAsync(rs.d_ll16_inbox, 0, ll16_bytes, rs.compute_stream);
+      }
+      if (rs.d_timeout_flag) {
+        (void)cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.compute_stream);
+      }
+      if (rs.compute_stream) (void)cudaStreamSynchronize(rs.compute_stream);
+      if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
+      rs.embd_raw_copy_pending = false;
+    });
+    seq_len = 0;
+    max_seq_since_reset = 0;
+    last_tree_m = 0;
+    vx::fail("Tp2Impl::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); "
+             "row barriers, inboxes, KV state, and decode graphs reset",
+             caller, t0, t1);
   }
 
   void merge_sharded_argmax(int M, int32_t* out_argmax) const {
@@ -2234,9 +2233,15 @@ int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_toke
     if (st->on_prefill_tap_chunk && st->rk[0].d_tap_bf16 != nullptr) {
       if (!is_last) {
         st->exec->run_both([&](int r) {
-          AXD_TP2_CK(cudaStreamSynchronize(st->rk[r].compute_stream));
-          st->rk[r].embd_raw_copy_pending = false;
+          auto& rs = st->rk[r];
+          if (rs.d_timeout_flag && rs.h_timeout_pin) {
+            AXD_TP2_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, rs.compute_stream));
+          }
+          AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+          rs.embd_raw_copy_pending = false;
         });
+        st->check_and_handle_timeout("prefill_chunk");
       }
       const size_t tap_row_elems = st->tap_layer_ids.size() * static_cast<size_t>(st->spec.n_embd);
       for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
@@ -2486,6 +2491,87 @@ void HybridDenseEngine::Tp2Impl::dequant_token_embedding(int32_t token_id, float
   if (scale != 1.0f) {
     for (int i = 0; i < st->spec.n_embd; ++i) out_f32[i] *= scale;
   }
+}
+
+bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode) {
+  TpLinkMode eff = link_mode;
+  if (eff == TpLinkMode::Auto) {
+    if (const char* env_link = std::getenv("VXD_TP_LINK"); env_link && env_link[0] != '\0') {
+      if (std::strcmp(env_link, "host") == 0) eff = TpLinkMode::Host;
+      else if (std::strcmp(env_link, "p2p") == 0) eff = TpLinkMode::P2P;
+    }
+  }
+  if (eff == TpLinkMode::Host) return false;
+  if (dev0 < 0 || dev1 < 0 || dev0 == dev1) {
+    if (eff == TpLinkMode::P2P) {
+      vx::fail("TP=2: --tp-link p2p requires two distinct valid CUDA devices (got {}, {})", dev0, dev1);
+    }
+    return false;
+  }
+
+  int orig_dev = 0;
+  const bool have_orig = (cudaGetDevice(&orig_dev) == cudaSuccess);
+  if (!have_orig) (void)cudaGetLastError();
+
+  int can01 = 0, can10 = 0;
+  const cudaError_t q01 = cudaDeviceCanAccessPeer(&can01, dev0, dev1);
+  const cudaError_t q10 = cudaDeviceCanAccessPeer(&can10, dev1, dev0);
+  if (q01 != cudaSuccess || q10 != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (have_orig) {
+      (void)cudaSetDevice(orig_dev);
+      (void)cudaGetLastError();
+    }
+    if (eff == TpLinkMode::P2P) {
+      vx::fail("TP=2: --tp-link p2p failed querying cudaDeviceCanAccessPeer({}, {})", dev0, dev1);
+    }
+    return false;
+  }
+
+  bool p2p_active = false;
+  if (can01 != 0 && can10 != 0) {
+    auto enable_peer = [](int src, int dst, bool& newly_enabled) -> bool {
+      newly_enabled = false;
+      if (cudaSetDevice(src) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      const cudaError_t st = cudaDeviceEnablePeerAccess(dst, 0);
+      if (st == cudaSuccess) {
+        newly_enabled = true;
+        return true;
+      }
+      if (st == cudaErrorPeerAccessAlreadyEnabled) {
+        (void)cudaGetLastError();
+        return true;
+      }
+      (void)cudaGetLastError();
+      return false;
+    };
+    bool new01 = false, new10 = false;
+    const bool ok01 = enable_peer(dev0, dev1, new01);
+    const bool ok10 = ok01 ? enable_peer(dev1, dev0, new10) : false;
+    if (ok01 && ok10) {
+      p2p_active = true;
+    } else if (new01) {
+      if (cudaSetDevice(dev0) == cudaSuccess) {
+        (void)cudaDeviceDisablePeerAccess(dev1);
+      }
+      (void)cudaGetLastError();
+    }
+  }
+
+  if (have_orig) {
+    (void)cudaSetDevice(orig_dev);
+    (void)cudaGetLastError();
+  }
+
+  if (eff == TpLinkMode::P2P && !p2p_active) {
+    vx::fail("TP=2: --tp-link p2p requested, but CUDA P2P/NVLink between devices {} and {} could not be enabled "
+             "(canAccessPeer={}/{})",
+             dev0, dev1, can01, can10);
+  }
+  return p2p_active;
 }
 
 }  // namespace axd::engine

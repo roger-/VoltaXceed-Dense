@@ -126,7 +126,9 @@ axd::engine::TpLinkMode resolve_tp_link_mode(std::string_view cli_tp_link, std::
 axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
                                                const std::vector<int>& devices,
                                                axd::engine::TpLinkMode link_mode,
+                                               bool& out_tp_p2p,
                                                bool& out_tp_nvlink) {
+  out_tp_p2p = false;
   out_tp_nvlink = false;
   if (devices.empty()) return axd::plan::envelope_from_probe(pr, 0);
   auto hw = axd::plan::envelope_from_probe(pr, devices[0]);
@@ -137,8 +139,9 @@ axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
     hw.vram_free_bytes = std::min(hw.vram_free_bytes, hwi.vram_free_bytes);
     hw.gddr_bw_gbs = std::min(hw.gddr_bw_gbs, hwi.gddr_bw_gbs);
   }
-  if (link_mode != axd::engine::TpLinkMode::Host) {
-    out_tp_nvlink = vx::probe::all_pairs_nvlink(devices);
+  if (devices.size() == 2) {
+    out_tp_p2p = axd::engine::prepare_tp2_p2p(devices[0], devices[1], link_mode);
+    out_tp_nvlink = out_tp_p2p && vx::probe::all_pairs_nvlink(devices);
   }
   return hw;
 }
@@ -152,11 +155,10 @@ struct PreparedCompanionDrafter {
 };
 
 // Shared TP2/DFlash policy used identically by both `vxd run` and `vxd serve`:
-// aligns VRAM reservation, DFlash sharding, and Rank-0 full-head fallback with effective TP link mode.
+// aligns VRAM reservation, DFlash sharding, and Rank-0 full-head sizing with actual activated CUDA P2P state.
 PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_arg,
                                                    const std::vector<int>& devices,
-                                                   axd::engine::TpLinkMode link_mode,
-                                                   bool tp_nvlink,
+                                                   bool tp_p2p_active,
                                                    int max_ctx) {
   PreparedCompanionDrafter out;
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
@@ -170,8 +172,7 @@ PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_ar
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
   if (axd::spec::is_dflash_gguf(*out.draft_mf)) {
     out.use_dflash = true;
-    const bool allow_p2p = (link_mode != axd::engine::TpLinkMode::Host) && tp_nvlink;
-    out.dflash_tp2_active = (devices.size() == 2) && allow_p2p && !force_dflash_tp1 &&
+    out.dflash_tp2_active = (devices.size() == 2) && tp_p2p_active && !force_dflash_tp1 &&
                             axd::spec::can_shard_dflash_tp2(*out.draft_mf);
     out.drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(
         *out.draft_mf, max_ctx, out.dflash_tp2_active ? 2 : 1);
@@ -374,12 +375,31 @@ int cmd_plan(int argc, char** argv) {
     cards.push_back(axd::plan::make_preset_card(card));
   }
 
+  const bool multi_card = (cards.size() > 1);
+  int feasible_cards = 0;
   for (const auto& hw : cards) {
-    const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
-    const std::string txt = axd::plan::format_split_plan(mspec, sp);
-    std::fwrite(txt.data(), 1, txt.size(), stdout);
+    if (!multi_card) {
+      const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
+      const std::string txt = axd::plan::format_split_plan(mspec, sp);
+      std::fwrite(txt.data(), 1, txt.size(), stdout);
+      ++feasible_cards;
+    } else {
+      try {
+        const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
+        const std::string txt = axd::plan::format_split_plan(mspec, sp);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        ++feasible_cards;
+      } catch (const std::exception& e) {
+        std::printf(
+            "================================================================================\n"
+            " Target GPU     : %dx %s [TP=%d] -> INFEASIBLE\n"
+            " Reason         : %s\n"
+            "================================================================================\n",
+            popts.tp_world, hw.gpu_name.c_str(), popts.tp_world, e.what());
+      }
+    }
   }
-  return 0;
+  return (multi_card && feasible_cards == 0) ? 1 : 0;
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -1253,8 +1273,9 @@ int cmd_run(int argc, char** argv) {
   vx::probe::Options po;
   po.devices = devices;
   auto pr = vx::probe::load_or_run_cached(po, vx::probe::probe_gpus);
+  bool tp_p2p_active = false;
   bool tp_nvlink = false;
-  const auto hw = select_tp_envelope(pr, devices, tp_link_mode, tp_nvlink);
+  const auto hw = select_tp_envelope(pr, devices, tp_link_mode, tp_p2p_active, tp_nvlink);
   std::vector<std::string> gpu_pci_ids(devices.size());
   for (size_t di = 0; di < devices.size(); ++di) {
     for (const auto& g : pr.gpus) {
@@ -1280,7 +1301,7 @@ int cmd_run(int argc, char** argv) {
   std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
 
-  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_link_mode, tp_nvlink, max_ctx);
+  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, max_ctx);
   auto& draft_mf = comp.draft_mf;
   auto& draft_rw = comp.draft_rw;
   const bool use_dflash = comp.use_dflash;
@@ -1302,6 +1323,7 @@ int cmd_run(int argc, char** argv) {
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
+  popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
@@ -1747,8 +1769,9 @@ int cmd_serve(int argc, char** argv) {
   vx::probe::Options po;
   po.devices = devices;
   auto pr = vx::probe::load_or_run_cached(po, vx::probe::probe_gpus);
+  bool tp_p2p_active = false;
   bool tp_nvlink = false;
-  const auto hw = select_tp_envelope(pr, devices, tp_link_mode, tp_nvlink);
+  const auto hw = select_tp_envelope(pr, devices, tp_link_mode, tp_p2p_active, tp_nvlink);
 
   auto mf_holder = std::make_unique<vx::gguf::ModelFiles>(
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path)));
@@ -1765,7 +1788,7 @@ int cmd_serve(int argc, char** argv) {
   std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
 
-  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_link_mode, tp_nvlink, max_ctx);
+  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, max_ctx);
   auto& draft_mf = comp.draft_mf;
   auto& draft_rw = comp.draft_rw;
   const bool use_dflash = comp.use_dflash;
@@ -1787,6 +1810,7 @@ int cmd_serve(int argc, char** argv) {
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
+  popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);

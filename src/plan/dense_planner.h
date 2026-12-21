@@ -52,6 +52,7 @@ struct PlanOptions {
   double cpu_geglu_skip_ratio = 0.0;
   int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 = 2-GPU NVLink/P2P TP=2)
   bool tp_nvlink = true;      // True when TP peers communicate over NVLink P2P
+  bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP=2 target)
 };
 
 struct LayerSlicePlan {

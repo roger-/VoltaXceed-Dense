@@ -69,8 +69,12 @@ def main():
     ap.add_argument("out_gguf", help="Output VTQ GGUF path")
     ap.add_argument("--lib", "--dll", dest="lib", default="", help="Path to libvtq_encoder.so / vtq_encoder.dll")
     ap.add_argument("--attn-type", default="VTQ_T4", choices=list(VTQ_TYPES.keys()))
-    ap.add_argument("--ffn-type", "--local-ffn-type", dest="ffn_type", default="VTQ_T4", choices=list(VTQ_TYPES.keys()))
-    ap.add_argument("--global-ffn-type", default="", help="Optional separate VTQ tier for full_attention FFNs (defaults to --ffn-type)")
+    ap.add_argument("--ffn-type", default="", choices=[""] + list(VTQ_TYPES.keys()),
+                    help="Common VTQ tier for both local and global FFNs (overridden by --local-ffn-type / --global-ffn-type)")
+    ap.add_argument("--local-ffn-type", default="", choices=[""] + list(VTQ_TYPES.keys()),
+                    help="Local/sliding-window FFN tier (defaults to --ffn-type or VTQ_T4)")
+    ap.add_argument("--global-ffn-type", default="", choices=[""] + list(VTQ_TYPES.keys()),
+                    help="Global/full-attention FFN tier (defaults to --ffn-type or VTQ_T4)")
     ap.add_argument("--head-type", default="VTQ_T4", choices=list(VTQ_TYPES.keys()))
     ap.add_argument("--embd-type", default="", help="Optional separate VTQ tier for token_embd (defaults to --head-type)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
@@ -82,7 +86,8 @@ def main():
     if not devices:
         devices = [0]
 
-    global_ffn_type = args.global_ffn_type if args.global_ffn_type else args.ffn_type
+    local_ffn_type = args.local_ffn_type or args.ffn_type or "VTQ_T4"
+    global_ffn_type = args.global_ffn_type or args.ffn_type or "VTQ_T4"
     embd_tier = args.embd_type if args.embd_type else args.head_type
     model_dir = Path(args.hf_dir)
     out_path = Path(args.out_gguf)
@@ -192,7 +197,7 @@ def main():
         lp = f"{prefix}layers.{l}."
         has_v = (lp + "self_attn.v_proj.weight") in tensors
         is_global = (not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types)
-        ffn_tier = global_ffn_type if is_global else args.ffn_type
+        ffn_tier = global_ffn_type if is_global else local_ffn_type
 
         def req_tensor(hf_name: str, gguf_name: str, tier: str | None, centered_norm: bool = False):
             if not add_file_tensor(hf_name, gguf_name, tier, centered_norm=centered_norm):
@@ -240,7 +245,7 @@ def main():
     print(
         f"[VTQ Plan] arch={arch} | {len(plan)} tensors -> {out_path} "
         f"(File ~{cur_off/(1024**3):.2f} GiB | VRAM weights ~{vram_bytes/(1024**3):.2f} GiB | "
-        f"Attn={args.attn_type}, LocFFN={args.ffn_type}, GlobFFN={global_ffn_type}, "
+        f"Attn={args.attn_type}, LocFFN={local_ffn_type}, GlobFFN={global_ffn_type}, "
         f"Head={args.head_type}, Embd={embd_tier} | GPUs={devices})",
         flush=True,
     )
@@ -371,7 +376,7 @@ def main():
             )
             os.fsync(fd)
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()

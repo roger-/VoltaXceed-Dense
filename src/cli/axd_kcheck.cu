@@ -874,6 +874,7 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
       plan::PlanOptions po2 = po1;
       po2.tp_world = 2;
       po2.tp_nvlink = (link_mode != engine::TpLinkMode::Host);
+      po2.tp_keep_full_head_on_rank0 = true;
       const auto sp2 = plan::build_split_plan(rw.spec, hw1, po2);
 
       engine::EngineConfig c1;

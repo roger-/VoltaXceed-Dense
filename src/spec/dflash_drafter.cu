@@ -2408,15 +2408,45 @@ struct DFlashDrafter::Tp2Impl {
     const uint32_t t0 = rk[0].h_timeout_pin ? *rk[0].h_timeout_pin : 0u;
     const uint32_t t1 = rk[1].h_timeout_pin ? *rk[1].h_timeout_pin : 0u;
     if (t0 == 0u && t1 == 0u) return;
+    exec->run_both([&](int r) {
+      if (rk[r].stream) (void)cudaStreamSynchronize(rk[r].stream);
+    });
     clear_propose_graphs();
     exec->run_both([&](int r) {
-      if (rk[r].d_timeout_flag) (void)cudaMemset(rk[r].d_timeout_flag, 0, sizeof(uint32_t));
-      if (rk[r].h_timeout_pin) *rk[r].h_timeout_pin = 0u;
+      auto& rs = rk[r];
+      if (rs.d_ll16_inbox) {
+        const size_t ll16_bytes =
+            static_cast<size_t>(kern::tp2::kTp2Slots) * ll16_slot_stride_u4 * sizeof(uint4);
+        (void)cudaMemsetAsync(rs.d_ll16_inbox, 0, ll16_bytes, rs.stream);
+      }
+      if (rs.d_peer_topk_seq) {
+        (void)cudaMemsetAsync(rs.d_peer_topk_seq, 0, sizeof(uint32_t), rs.stream);
+      }
+      if (rs.d_timeout_flag) {
+        (void)cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.stream);
+      }
+      if (rs.stream) (void)cudaStreamSynchronize(rs.stream);
+      if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
+      rs.row_idx_event_pending = false;
     });
     committed_len = 0;
     max_committed_since_reset = 0;
-    vx::fail("DFlashDrafter(TP=2)::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); drafter KV reset",
+    vx::fail("DFlashDrafter(TP=2)::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); "
+             "inboxes, graphs, and drafter KV reset",
              caller, t0, t1);
+  }
+
+  void sync_stream_and_check_timeout(const char* caller) {
+    exec->run_both([&](int r) {
+      auto& rs = rk[r];
+      if (rs.d_timeout_flag && rs.h_timeout_pin) {
+        AXD_DF_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
+                                  cudaMemcpyDeviceToHost, rs.stream));
+      }
+      AXD_DF_CK(cudaStreamSynchronize(rs.stream));
+      rs.row_idx_event_pending = false;
+    });
+    check_and_handle_timeout(caller);
   }
 
   void resolve_rank_taps(const uint16_t* d_taps_bf16_rank0, const uint16_t* out_taps[2]) const {
@@ -2523,15 +2553,7 @@ struct DFlashDrafter::Tp2Impl {
         ingest_chunk_rank(r, taps_r[r], nullptr, off, start_pos + off, chunk, ep);
       });
     }
-    exec->run_both([&](int r) {
-      if (rk[r].d_timeout_flag && rk[r].h_timeout_pin) {
-        AXD_DF_CK(cudaMemcpyAsync(rk[r].h_timeout_pin, rk[r].d_timeout_flag, sizeof(uint32_t),
-                                  cudaMemcpyDeviceToHost, rk[r].stream));
-      }
-      AXD_DF_CK(cudaStreamSynchronize(rk[r].stream));
-      rk[r].row_idx_event_pending = false;
-    });
-    check_and_handle_timeout("ingest_contiguous_taps");
+    sync_stream_and_check_timeout("ingest_contiguous_taps");
     committed_len = std::max(committed_len, start_pos + num_tokens);
     max_committed_since_reset = std::max(max_committed_since_reset, committed_len);
     const auto t1 = std::chrono::steady_clock::now();
@@ -2551,28 +2573,17 @@ struct DFlashDrafter::Tp2Impl {
       const uint32_t ep = next_epoch();
       exec->run_both([&](int r) {
         ingest_chunk_rank(r, taps_r[r], row_indices.data() + off, 0, start_pos + off, chunk, ep);
-        if (sync_after && off + chunk >= total) {
-          if (rk[r].d_timeout_flag && rk[r].h_timeout_pin) {
-            AXD_DF_CK(cudaMemcpyAsync(rk[r].h_timeout_pin, rk[r].d_timeout_flag, sizeof(uint32_t),
-                                      cudaMemcpyDeviceToHost, rk[r].stream));
-          }
-          AXD_DF_CK(cudaStreamSynchronize(rk[r].stream));
-          rk[r].row_idx_event_pending = false;
-        }
       });
     }
-    if (sync_after) check_and_handle_timeout("ingest_indexed_taps");
+    if (sync_after) sync_stream_and_check_timeout("ingest_indexed_taps");
     committed_len = start_pos + total;
     max_committed_since_reset = std::max(max_committed_since_reset, committed_len);
     const auto t1 = std::chrono::steady_clock::now();
     total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
   }
 
-  void sync_stream() const {
-    exec->run_both([&](int r) {
-      AXD_DF_CK(cudaStreamSynchronize(rk[r].stream));
-      const_cast<RankState&>(rk[r]).row_idx_event_pending = false;
-    });
+  void sync_stream() {
+    sync_stream_and_check_timeout("sync_stream");
   }
 
   void propose_block(int32_t root_token, int verify_size,
@@ -3116,7 +3127,7 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-void DFlashDrafter::sync_stream() const {
+void DFlashDrafter::sync_stream() {
   if (tp2_impl_) { tp2_impl_->sync_stream(); return; }
   AXD_DF_CK(cudaSetDevice(impl_->device));
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
