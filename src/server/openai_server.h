@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -90,6 +91,30 @@ struct ToolDef {
   std::string parameters_json;  // JSON Schema object string
 };
 
+enum class ToolChoiceMode : uint8_t {
+  Auto = 0,
+  None = 1,
+  Required = 2,
+  Specific = 3,
+};
+
+struct ToolCallPolicy {
+  ToolChoiceMode mode = ToolChoiceMode::Auto;
+  std::string forced_name;
+  std::vector<std::string> allowed_names;
+
+  bool allows_any_tool() const { return mode != ToolChoiceMode::None && !allowed_names.empty(); }
+  bool requires_tool_call() const {
+    return mode == ToolChoiceMode::Required || mode == ToolChoiceMode::Specific;
+  }
+  bool is_tool_allowed(std::string_view name) const;
+};
+
+bool parse_tool_choice_policy(const JsonValue* tool_choice_val,
+                              const std::vector<ToolDef>& tools,
+                              ToolCallPolicy& out,
+                              std::string& err_out);
+
 struct ChatMessage {
   std::string role;
   std::string content;
@@ -128,10 +153,13 @@ std::vector<int32_t> encode_chat_messages(const tok::Tokenizer& tok,
 
 // Parses Muse-Glimmer 1.5 ATEM `<atem:function_calls><atem:invoke name="..."><atem:parameter ...>` blocks
 // (and raw JSON object fallback under `to=<tool_name>`) into OpenAI `ToolCall` records.
+// Only confirmed closed tags (or explicit self-closing `/>`) are accepted; when `policy != nullptr`,
+// only tool calls allowed by `policy` are returned.
 std::vector<ToolCall> parse_atem_function_calls(std::string_view body,
                                                 std::string_view default_recipient,
                                                 uint64_t& call_seq,
-                                                const std::vector<ToolDef>* tools = nullptr);
+                                                const std::vector<ToolDef>* tools = nullptr,
+                                                const ToolCallPolicy* policy = nullptr);
 
 // Stateful Multi-Segment Muse-Glimmer 1.5 Recipient & ATEM Tool Call Stream Parser.
 // Reusable across both HTTP/SSE (`OpenAIServer`) and CLI (`vxd run`).
@@ -155,6 +183,7 @@ class MuseStreamParser {
     std::vector<ToolCall> completed_tool_calls;
     bool exited_self_segment = false;
     bool hit_foreign_turn_header = false;
+    bool discarded_incomplete_tool_call = false;
   };
 
   explicit MuseStreamParser(const tok::Tokenizer& tok,
@@ -164,16 +193,17 @@ class MuseStreamParser {
                             int32_t eom_tok_id = -1,
                             int32_t eot_tok_id = -1,
                             const std::vector<ToolDef>* tools = nullptr,
-                            uint64_t initial_call_seq = 0);
+                            uint64_t initial_call_seq = 0,
+                            const ToolCallPolicy* policy = nullptr);
 
   StepOutput push(int32_t tok_id);
-  StepOutput flush();
+  StepOutput flush(bool truncated = false);
 
   State state() const { return state_; }
   const std::string& current_recipient() const { return current_recipient_; }
 
  private:
-  void finish_current_body(StepOutput& out, bool final_flush);
+  void finish_current_body(StepOutput& out, bool final_flush, bool truncated = false);
   bool transition_from_header(StepOutput& out);
 
   const tok::Tokenizer& tok_;
@@ -183,6 +213,7 @@ class MuseStreamParser {
   int32_t eom_tok_id_ = -1;
   int32_t eot_tok_id_ = -1;
   const std::vector<ToolDef>* tools_ = nullptr;
+  const ToolCallPolicy* policy_ = nullptr;
   uint64_t call_seq_ = 0;
 
   tok::StreamDecoder header_dec_;
@@ -195,7 +226,34 @@ class MuseStreamParser {
   std::string tool_buf_;
 };
 
-// HTTP security & protocol helpers (unit-testable without sockets).
+// HTTP security, URI, prompt, and sampling helpers (unit-testable without sockets or CUDA).
+struct ServerConfig {
+  std::string host = "127.0.0.1";
+  uint16_t port = 8080;
+  std::string model_id = "voltaxceed-dense";
+  int default_spec_window = 16;
+  int max_context = 4096;
+  float default_relax_r = 0.0f;
+  float default_relax_r_prose = 0.0f;
+  std::string api_key;
+  bool allow_local_images = false;
+  int max_connections = 64;
+};
+
+struct ParsedSamplingParams {
+  float temperature = 0.0f;
+  float top_p = 1.0f;
+  int top_k = 0;
+  float min_p = 0.0f;
+  float repetition_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  std::vector<std::pair<int32_t, float>> logit_bias;
+  int max_tokens = 512;
+  bool has_seed = false;
+  uint64_t seed = 42;
+};
+
 bool is_auth_exempt_endpoint(std::string_view method, std::string_view path);
 bool verify_bearer_auth(std::string_view api_key,
                         std::string_view method,
@@ -203,6 +261,14 @@ bool verify_bearer_auth(std::string_view api_key,
                         std::string_view authorization_header);
 std::string resolve_cors_origin(std::string_view req_origin, bool has_api_key);
 bool parse_strict_content_length(std::string_view sv, size_t max_bytes, size_t& out_len, bool& out_too_large);
+bool percent_decode_uri_segment(std::string_view raw, std::string& decoded_out);
+bool parse_completions_prompt(const JsonValue& body, std::string& prompt_out, std::string& err_out);
+bool parse_sampling_params_from_json(const JsonValue& body,
+                                     int max_context,
+                                     int vocab_size,
+                                     ParsedSamplingParams& out,
+                                     std::string& err_out);
+std::string_view playground_html_view();
 
 // Streaming string stop-sequence holdback filter:
 // Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,
@@ -235,19 +301,6 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
                                 std::vector<int32_t>& expanded_ids_out,
                                 std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
 
-struct ServerConfig {
-  std::string host = "127.0.0.1";
-  uint16_t port = 8080;
-  std::string model_id = "voltaxceed-dense";
-  int default_spec_window = 16;
-  int max_context = 4096;
-  float default_relax_r = 0.0f;
-  float default_relax_r_prose = 0.0f;
-  std::string api_key;
-  bool allow_local_images = false;
-  int max_connections = 64;
-};
-
 class OpenAIServer {
  public:
   OpenAIServer(engine::HybridDenseEngine& target,
@@ -275,6 +328,19 @@ class OpenAIServer {
   void reap_finished_workers();
   void join_all_workers();
   void handle_client(uintptr_t sock_handle);
+  size_t compute_kv_prefix_lcp(std::span<const int32_t> prompt_ids,
+                               std::span<const uint64_t> req_img_hashes,
+                               std::span<const engine::MultimodalEmbedSpan> mm_spans) const;
+  bool execute_generation_locked(uintptr_t sock_handle,
+                                 std::string_view cors_origin,
+                                 std::span<const int32_t> prompt_ids,
+                                 int max_tokens,
+                                 const spec::SpecConfig& scfg,
+                                 std::vector<uint64_t>&& req_img_hashes,
+                                 std::vector<vision::VisionEncodeResult>&& req_img_results,
+                                 const bool& sse_headers_sent,
+                                 const bool& client_disconnected,
+                                 spec::SpecResult& res_out);
 
   engine::HybridDenseEngine& target_;
   engine::HybridDenseEngine* companion_drafter_ = nullptr;

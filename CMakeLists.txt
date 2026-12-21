@@ -130,6 +130,8 @@ if(VXD_CUDA)
   target_include_directories(vtq_encoder PRIVATE src)
   target_compile_definitions(vtq_encoder PRIVATE AXD_VTQ_DLL_EXPORT=1)
   target_link_libraries(vtq_encoder PRIVATE CUDA::cudart_static)
+else()
+  target_sources(vxdhost PRIVATE src/server/openai_server.cpp)
 endif()
 
 add_executable(vxd src/cli/axd_main.cpp)

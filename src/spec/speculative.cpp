@@ -615,7 +615,7 @@ void build_sampling_probs(const float* logits,
   }
 
   // 1) Min-P filter relative to peak probability (always retains argmax).
-  const float min_p_cut = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? (sp.min_p * p_max) : 0.0f;
+  const float min_p_cut = (sp.min_p > 0.0f && sp.min_p <= 1.0f) ? (sp.min_p * p_max) : 0.0f;
   std::vector<int32_t> cands;
   cands.reserve(256);
   for (int i = 0; i < V; ++i) {

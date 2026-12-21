@@ -40,6 +40,7 @@
 #include "quant/vtq.h"
 #include "ref/dense_ref.h"
 #include "tokenizer/tokenizer.h"
+#include "vision/vision_encoder.h"
 
 #if defined(AXD_HAVE_CUDA)
 #include "cli/axd_kcheck.h"
@@ -49,7 +50,6 @@
 #include "server/openai_server.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
-#include "vision/vision_encoder.h"
 #endif
 
 namespace {
@@ -71,6 +71,19 @@ uint32_t parse_type_name(std::string_view s) {
   if (s == "F16") return static_cast<uint32_t>(vx::GgmlType::F16);
   if (s == "BF16") return static_cast<uint32_t>(vx::GgmlType::BF16);
   vx::fail("Unknown quantization type '{}' (expected FITQ_T2..T5, VTQ_T2..T5, Q8_0, F16, BF16)", s);
+}
+
+axd::plan::VisionVramBudget estimate_mmproj_vram_budget(const std::string& mmproj_path,
+                                                        axd::vision::VisionOffloadMode vision_mode,
+                                                        int explicit_vram_layers) {
+  if (mmproj_path.empty()) return {};
+  std::error_code ec;
+  const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
+  if (!ec && mm_sz > 0) {
+    return axd::plan::estimate_vision_vram_budget(static_cast<uint64_t>(mm_sz), vision_mode, explicit_vram_layers);
+  }
+  constexpr uint64_t kFallbackAct = 512ull * 1024 * 1024;
+  return axd::plan::VisionVramBudget{kFallbackAct, 0, kFallbackAct};
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -131,18 +144,18 @@ void print_usage() {
       "               [--global-ffn-type FITQ_T3P5] [--head-type FITQ_T4] [--device 0]\n"
       "      Native GPU-accelerated mixed-tier FITQ-128 GGUF converter.\n"
       "  vxd run --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--image <img.png>]\n"
+      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-vram-layers <N>] [--image <img.png>]\n"
       "          [--prompt \"...\" | --prompt-file <sparkdash.json>] [--chat|--no-chat]\n"
       "          [--reasoning-effort auto|low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 8192]\n"
       "          [--temp 0.0] [--reps 1] [--cooldown-temp 0] [--cooldown-sec 0] [--vram-margin-mb <MiB>]\n"
       "          [--relax 0.30] [--relax-prose 0.10] [--no-relax] [--device 0]\n"
-      "      Run end-to-end Full-VRAM / 3-Way Hybrid + DFlash-2 + Vision inference / sparkDash benchmark.\n"
+      "      Run end-to-end Full-VRAM / 3-Way Hybrid + DFlash-2 + Vision inference / sparkDash benchmark (env: VXD_MAX_BATCH=256..4096).\n"
       "  vxd serve --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--allow-local-images]\n"
+      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-vram-layers <N>] [--allow-local-images]\n"
       "            [--host 127.0.0.1] [--port 8080] [--ctx 8192] [--spec-m 16] [--vram-margin-mb <MiB>]\n"
       "            [--relax <r>] [--relax-prose <r>] [--no-relax]\n"
       "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0]\n"
-      "      Start OpenAI-compatible HTTP/SSE Vision + Text server (/v1/chat/completions + Web UI + KV Cache).\n");
+      "      Start OpenAI-compatible HTTP/SSE Vision + Text server (/v1/chat/completions + Web UI + KV Cache; env: VXD_MAX_BATCH=256..4096).\n");
 }
 
 int cmd_probe() {
@@ -165,6 +178,9 @@ int cmd_plan(int argc, char** argv) {
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
   uint32_t global_ffn_type = 0;
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  std::string mmproj_path;
+  axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
+  int vision_vram_layers = -1;
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
 
@@ -194,16 +210,23 @@ int cmd_plan(int argc, char** argv) {
       if (mb < 0) vx::fail("vxd plan: --vram-margin-mb must be >= 0");
       popts.vram_margin_mb_override = mb;
     } else if (a == "--mmproj") {
-      const std::string mm = std::string(next());
-      std::error_code ec;
-      const auto sz = std::filesystem::file_size(vx::platform::utf8_path(mm), ec);
-      popts.mmproj_vram_bytes = ((!ec && sz > 0) ? static_cast<uint64_t>(sz) : 0ull) + (512ull * 1024 * 1024);
+      mmproj_path = std::string(next());
+    } else if (a == "--vision-mode") {
+      vision_mode = axd::vision::parse_vision_offload_mode(next());
+    } else if (a == "--vision-vram-layers") {
+      vision_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
+      if (vision_vram_layers < 0) vx::fail("vxd plan: --vision-vram-layers must be >= 0");
     } else if (a == "--geglu-skip") popts.cpu_geglu_skip_ratio = vx::cli::parse_strict_double(next(), "--geglu-skip");
     else if (a == "--kv-q8") popts.kv_fp8_or_q8 = true;
     else if (a == "--kv-f16") popts.kv_fp8_or_q8 = false;
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
     else vx::fail("vxd plan: unknown argument '{}'", a);
+  }
+  if (!mmproj_path.empty()) {
+    const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
+    popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
+    popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
   }
 
   axd::model::DenseModelSpec mspec;
@@ -851,21 +874,6 @@ int query_gpu_temp_c(const std::string& pci_bus_id, int device) {
   return temp;
 }
 
-uint64_t estimate_mmproj_vram_reserve(const std::string& mmproj_path,
-                                      axd::vision::VisionOffloadMode vision_mode) {
-  if (mmproj_path.empty()) return 0;
-  constexpr uint64_t kVisionActPeakBytes = 512ull * 1024 * 1024;
-  if (vision_mode == axd::vision::VisionOffloadMode::Stream) {
-    return (128ull * 1024 * 1024) + kVisionActPeakBytes;
-  }
-  std::error_code ec;
-  const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-  if (!ec && mm_sz > 0) {
-    return static_cast<uint64_t>(mm_sz) + kVisionActPeakBytes;
-  }
-  return kVisionActPeakBytes;
-}
-
 void cooldown_gpu(const std::string& pci_bus_id, int device, int target_temp_c, int min_sec, const char* tag) {
   if (target_temp_c <= 0 && min_sec <= 0) return;
   const auto t0 = std::chrono::steady_clock::now();
@@ -906,8 +914,10 @@ int cmd_vision_check(int argc, char** argv) {
       device = vx::cli::parse_strict_int(next(), "--device");
       if (device < 0) vx::fail("vxd vision-check: --device must be >= 0");
     } else if (a == "--vision-mode") vmode = axd::vision::parse_vision_offload_mode(next());
-    else if (a == "--vision-vram-layers") explicit_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
-    else vx::fail("vxd vision-check: unknown argument '{}'", a);
+    else if (a == "--vision-vram-layers") {
+      explicit_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
+      if (explicit_vram_layers < 0) vx::fail("vxd vision-check: --vision-vram-layers must be >= 0");
+    } else vx::fail("vxd vision-check: unknown argument '{}'", a);
   }
   if (mmproj_path.empty()) vx::fail("vxd vision-check: --mmproj <vision.gguf> is required");
   if (image_path.empty()) vx::fail("vxd vision-check: --image <path> is required");
@@ -1000,8 +1010,10 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--drafter") drafter_arg = std::string(next());
     else if (a == "--mmproj") mmproj_path = std::string(next());
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
-    else if (a == "--vision-vram-layers") vision_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
-    else if (a == "--image") image_paths.push_back(std::string(next()));
+    else if (a == "--vision-vram-layers") {
+      vision_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
+      if (vision_vram_layers < 0) vx::fail("vxd run: --vision-vram-layers must be >= 0");
+    } else if (a == "--image") image_paths.push_back(std::string(next()));
     else if (a == "--prompt") prompt_text = std::string(next());
     else if (a == "--prompt-file") prompt_files.push_back(std::string(next()));
     else if (a == "--max-tokens") {
@@ -1124,14 +1136,15 @@ int cmd_run(int argc, char** argv) {
     }
   }
 
-  const uint64_t mmproj_vram_reserve = estimate_mmproj_vram_reserve(mmproj_path, vision_mode);
+  const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
   popts.spec_window_m = (drafter_arg == "none") ? 1 : spec_m;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.drafter_vram_bytes = drafter_vram_reserve;
-  popts.mmproj_vram_bytes = mmproj_vram_reserve;
+  popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
+  popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
   popts.vram_margin_mb_override = vram_margin_mb;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
@@ -1143,7 +1156,7 @@ int cmd_run(int argc, char** argv) {
   ecfg.device = device;
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
-  ecfg.reserved_vram_after_engine = mmproj_vram_reserve;
+  ecfg.reserved_vram_after_engine = mm_budget.post_engine_reserve;
   if (const char* ef = std::getenv("VXD_EXACT_FP32"); ef && *ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
   }
@@ -1411,7 +1424,7 @@ int cmd_run(int argc, char** argv) {
           decoded += st_out.content_delta;
           if (st_out.hit_foreign_turn_header) break;
         }
-        auto fl = parser.flush();
+        auto fl = parser.flush(!best_res.hit_stop_token && !best_res.stopped_by_callback);
         reasoning_decoded += fl.reasoning_delta;
         decoded += fl.content_delta;
       } else {
@@ -1494,8 +1507,10 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--drafter") drafter_arg = std::string(next());
     else if (a == "--mmproj") mmproj_path = std::string(next());
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
-    else if (a == "--vision-vram-layers") vision_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
-    else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
+    else if (a == "--vision-vram-layers") {
+      vision_vram_layers = vx::cli::parse_strict_int(next(), "--vision-vram-layers");
+      if (vision_vram_layers < 0) vx::fail("vxd serve: --vision-vram-layers must be >= 0");
+    } else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
     else if (a == "--host") srv_cfg.host = std::string(next());
     else if (a == "--port") {
       const int p = vx::cli::parse_strict_int(next(), "--port");
@@ -1592,14 +1607,15 @@ int cmd_serve(int argc, char** argv) {
     }
   }
 
-  const uint64_t mmproj_vram_reserve = estimate_mmproj_vram_reserve(mmproj_path, vision_mode);
+  const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
   popts.spec_window_m = srv_cfg.default_spec_window;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.drafter_vram_bytes = drafter_vram_reserve;
-  popts.mmproj_vram_bytes = mmproj_vram_reserve;
+  popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
+  popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
   popts.vram_margin_mb_override = vram_margin_mb;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
@@ -1611,7 +1627,7 @@ int cmd_serve(int argc, char** argv) {
   ecfg.device = device;
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
-  ecfg.reserved_vram_after_engine = mmproj_vram_reserve;
+  ecfg.reserved_vram_after_engine = mm_budget.post_engine_reserve;
   if (const char* ef = std::getenv("VXD_EXACT_FP32"); ef && *ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
   }

@@ -88,6 +88,64 @@ uint64_t query_nvml_physical_free_vram(const std::string& pci_bus_id, int gpu_id
 
 }  // namespace
 
+VisionVramBudget estimate_vision_vram_budget(uint64_t mmproj_file_bytes,
+                                             vision::VisionOffloadMode mode,
+                                             int explicit_vram_layers,
+                                             int total_vision_layers) {
+  VisionVramBudget out;
+  if (mmproj_file_bytes == 0) return out;
+  constexpr uint64_t kVisionActPeakBytes = 512ull * 1024 * 1024;
+  constexpr uint64_t kVisionActMinBytes = 256ull * 1024 * 1024;
+  constexpr uint64_t kVisionScratchBytes = 64ull * 1024 * 1024;  // unpack + chunk scratch
+
+  const int n_layers = std::max(1, total_vision_layers);
+  const uint64_t fixed_w = std::clamp<uint64_t>(
+      mmproj_file_bytes / 20ull, 48ull * 1024 * 1024, 160ull * 1024 * 1024);
+  const uint64_t layers_w = (mmproj_file_bytes > fixed_w) ? (mmproj_file_bytes - fixed_w) : 0ull;
+  const uint64_t one_layer = layers_w / static_cast<uint64_t>(n_layers);
+  const uint64_t pingpong_2 = 2ull * one_layer;
+  const uint64_t stream_mandatory = fixed_w + pingpong_2 + kVisionScratchBytes;
+  const uint64_t full_need = mmproj_file_bytes + kVisionActPeakBytes;
+
+  if (explicit_vram_layers >= 0) {
+    const int n_pin = std::clamp(explicit_vram_layers, 0, n_layers);
+    if (n_pin == 0) {
+      out.mandatory_vram_bytes = stream_mandatory;
+      out.optional_vram_bytes = 0;
+      out.post_engine_reserve = stream_mandatory + kVisionActPeakBytes;
+      return out;
+    }
+    const uint64_t pinned_w =
+        (n_pin == n_layers) ? layers_w : (static_cast<uint64_t>(n_pin) * one_layer);
+    const uint64_t pp_w = (n_pin < n_layers) ? pingpong_2 : 0ull;
+    out.mandatory_vram_bytes = fixed_w + pinned_w + pp_w + kVisionScratchBytes + kVisionActMinBytes;
+    out.optional_vram_bytes = 0;
+    out.post_engine_reserve = out.mandatory_vram_bytes + (kVisionActPeakBytes - kVisionActMinBytes);
+    return out;
+  }
+
+  if (mode == vision::VisionOffloadMode::Vram) {
+    out.mandatory_vram_bytes = full_need;
+    out.optional_vram_bytes = 0;
+    out.post_engine_reserve = full_need;
+    return out;
+  }
+  if (mode == vision::VisionOffloadMode::Stream) {
+    out.mandatory_vram_bytes = stream_mandatory;
+    out.optional_vram_bytes = 0;
+    out.post_engine_reserve = stream_mandatory + kVisionActPeakBytes;
+    return out;
+  }
+
+  // Auto or Hybrid: reserve only the minimal mandatory streaming baseline ahead of text FFN
+  // placement (preserving 0% text FFN eviction on tight 16GB GPUs), and claim optional vision
+  // layer VRAM strictly from spare budget remaining AFTER text + DFlash + KV are placed.
+  out.mandatory_vram_bytes = stream_mandatory;
+  out.optional_vram_bytes = (full_need > stream_mandatory) ? (full_need - stream_mandatory) : 0ull;
+  out.post_engine_reserve = full_need;
+  return out;
+}
+
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
   HardwareEnvelope env;
   env.host_ram_avail_bytes = pr.mem.available > 0 ? pr.mem.available : pr.mem.total;
@@ -551,6 +609,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
         p.host_pinned_dma_bytes -= b_per_blk;
       }
     }
+  }
+
+  // Claim optional Vision Encoder VRAM (auto/hybrid mode) purely from spare VRAM remaining AFTER text FFN placement.
+  if (opts.mmproj_optional_vram_bytes > 0 && rem_vram > 0) {
+    const uint64_t extra_mm = std::min(rem_vram, opts.mmproj_optional_vram_bytes);
+    p.mmproj_vram_bytes += extra_mm;
+    rem_vram -= extra_mm;
   }
 
   p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.drafter_vram_bytes +

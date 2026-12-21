@@ -91,6 +91,7 @@ class HybridDenseEngine {
   void reset_kv();
   void truncate_kv(int new_seq_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
+  int device_id() const;
   int seq_len() const;
   bool uses_int8_kv() const;
   const model::DenseModelSpec& spec() const;

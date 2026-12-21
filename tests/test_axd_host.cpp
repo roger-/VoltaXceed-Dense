@@ -11,14 +11,15 @@
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
 #include "kern/fitq_sp.cuh"
+#include "server/openai_server.h"
 #include "spec/adaptive_relax.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
 #include "tokenizer/tokenizer.h"
+#include "vision/vision_encoder.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
-#include "server/openai_server.h"
 #include "spec/speculative.h"
 #endif
 
@@ -98,7 +99,72 @@ void test_gemma4_31b_anatomy_and_planner() {
   AXD_EXPECT(v100_plan.attn_layers_in_vram == 52, "All 52 Gated-Attention layers fit in V100 16GB VRAM");
   AXD_EXPECT(v100_plan.host_pinned_dma_bytes == 0 && v100_plan.host_avx2_ram_bytes == 0,
              "Muse-Glimmer-1.5-30B + DFlash-2 + 32K KV runs 100% ALL-VRAM (0 PCIe/CPU offload!) on a single 16GB V100!");
-  std::printf(" [PASS] Muse-Glimmer-1.5-30B (Single V100 16GB 100%% Full-VRAM!) & Gemma-4 3-Way Split Planner\n");
+
+  // P1 #3 Regression: Exact README V100 16GB All-VTQ_T4 + DFlash-2 + 32K KV + 1.15 GiB VTQ_T5 mmproj
+  // under `--vision-mode auto`, `hybrid`, `stream`, and `--vision-vram-layers 0` MUST keep 0% text FFN offload!
+  {
+    const auto muse_vtq4 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const uint64_t mmproj_vtq5_bytes = static_cast<uint64_t>(1.15 * 1073741824.0);  // 1.15 GiB VTQ_T5 mmproj
+    const uint64_t dflash_vtq4_bytes = 1663ull * 1024 * 1024;  // Matches README/Codex V100 16GB DFlash-2 budget
+
+    auto run_v100_vis = [&](axd::vision::VisionOffloadMode mode, int expl_layers = -1) {
+      const auto vb = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, mode, expl_layers);
+      axd::plan::PlanOptions o;
+      o.max_context = 32768;
+      o.spec_window_m = 16;
+      o.drafter_vram_bytes = dflash_vtq4_bytes;
+      o.mmproj_vram_bytes = vb.mandatory_vram_bytes;
+      o.mmproj_optional_vram_bytes = vb.optional_vram_bytes;
+      return axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), o);
+    };
+
+    const auto p_auto = run_v100_vis(axd::vision::VisionOffloadMode::Auto);
+    AXD_EXPECT(p_auto.host_pinned_dma_bytes == 0 && p_auto.host_avx2_ram_bytes == 0 && p_auto.ffn_vram_ratio >= 0.9999,
+               "V100 16GB All-VTQ_T4 + DFlash-2 + 32K KV + 1.15 GiB mmproj (--vision-mode auto) preserves 0% text FFN offload");
+    AXD_EXPECT(p_auto.total_vram_used_bytes <= p_auto.usable_vram_budget, "V100 auto vision plan stays within usable budget");
+
+    const auto p_hyb = run_v100_vis(axd::vision::VisionOffloadMode::Hybrid);
+    AXD_EXPECT(p_hyb.host_pinned_dma_bytes == 0 && p_hyb.host_avx2_ram_bytes == 0,
+               "V100 16GB All-VTQ_T4 + 1.15 GiB mmproj (--vision-mode hybrid) preserves 0% text FFN offload");
+
+    const auto p_l0 = run_v100_vis(axd::vision::VisionOffloadMode::Auto, 0);
+    AXD_EXPECT(p_l0.host_pinned_dma_bytes == 0 && p_l0.host_avx2_ram_bytes == 0,
+               "V100 16GB All-VTQ_T4 + --vision-vram-layers 0 preserves 0% text FFN offload");
+
+    const auto vb_0 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 0);
+    const auto vb_25 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 25);
+    const auto vb_50 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 50);
+    const auto vb_vram = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Vram);
+    AXD_EXPECT(vb_0.mandatory_vram_bytes < vb_25.mandatory_vram_bytes &&
+                   vb_25.mandatory_vram_bytes < vb_50.mandatory_vram_bytes &&
+                   vb_vram.mandatory_vram_bytes >= mmproj_vtq5_bytes + (512ull << 20),
+               "--vision-vram-layers scales proportionally and --vision-mode vram reserves full mmproj + 512 MiB");
+
+    // On All-VTQ_T3P5 (3.625 bpw), auto mode claims the full mmproj + 512 MiB from spare VRAM AFTER text FFN!
+    const auto muse_vtq35 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5));
+    const auto vb_auto = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto);
+    axd::plan::PlanOptions o35;
+    o35.max_context = 32768;
+    o35.spec_window_m = 16;
+    o35.drafter_vram_bytes = 1380ull * 1024 * 1024;
+    o35.mmproj_vram_bytes = vb_auto.mandatory_vram_bytes;
+    o35.mmproj_optional_vram_bytes = vb_auto.optional_vram_bytes;
+    const auto p_35 = axd::plan::build_split_plan(muse_vtq35, axd::plan::make_preset_card("v100-16g"), o35);
+    AXD_EXPECT(p_35.host_pinned_dma_bytes == 0 && p_35.host_avx2_ram_bytes == 0 &&
+                   p_35.mmproj_vram_bytes >= mmproj_vtq5_bytes + (512ull << 20),
+               "V100 16GB All-VTQ_T3P5 auto claims full 1.15 GiB mmproj + 512 MiB from spare VRAM with 0% text offload");
+  }
+  std::printf(" [PASS] Muse-Glimmer-1.5-30B (Single V100 16GB 100%% Full-VRAM + Vision Auto!) & Gemma-4 3-Way Split Planner\n");
 }
 
 void test_dual_tokenizer() {
@@ -393,7 +459,96 @@ void test_json_schema_grammar() {
   }
   AXD_EXPECT(range_threw, "JsonSchemaGrammar catches out-of-range float numbers cleanly");
 
-  std::printf(" [PASS] Byte-Trie JSON Schema Grammar (UTF-8, 70B keys, enum/const/nullable/$ref/anyOf, depth cap)\n");
+  // 7) P1 #2 Regression: `anyOf`/`oneOf` alongside sibling parent `type`/`properties`/`required`
+  {
+    const char* contact_anyof = R"JSON({
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer"},
+        "email": {"type": "string"},
+        "phone": {"type": "string"}
+      },
+      "required": ["id"],
+      "anyOf": [
+        {"required": ["email"]},
+        {"required": ["phone"]}
+      ]
+    })JSON";
+    axd::spec::JsonSchemaGrammar g_any(contact_anyof, trie, {2});
+    AXD_EXPECT(!g_any.validate_complete_json("42"), "Parent object + anyOf rejects bare integer 42");
+    AXD_EXPECT(!g_any.validate_complete_json(R"({"id": 1})"), "Parent object + anyOf rejects missing email/phone");
+    AXD_EXPECT(!g_any.validate_complete_json(R"({"email": "a@b.c"})"), "Parent object + anyOf enforces parent required 'id'");
+    AXD_EXPECT(!g_any.validate_complete_json(R"({"id": "bad", "email": "a@b.c"})"), "Parent object + anyOf enforces parent property type");
+    AXD_EXPECT(g_any.validate_complete_json(R"({"id": 1, "email": "a@b.c"})"), "Parent object + anyOf accepts id + email");
+    AXD_EXPECT(g_any.validate_complete_json(R"({"id": 1, "phone": "555-0100"})"), "Parent object + anyOf accepts id + phone");
+    AXD_EXPECT(g_any.validate_complete_json(R"({"id": 1, "email": "a@b.c", "phone": "555"})"),
+               "Parent object + anyOf accepts id + both email and phone");
+
+    const char* contact_oneof = R"JSON({
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer"},
+        "email": {"type": "string"},
+        "phone": {"type": "string"}
+      },
+      "required": ["id"],
+      "oneOf": [
+        {"required": ["email"]},
+        {"required": ["phone"]}
+      ]
+    })JSON";
+    axd::spec::JsonSchemaGrammar g_one(contact_oneof, trie, {2});
+    AXD_EXPECT(!g_one.validate_complete_json("42"), "Parent object + oneOf rejects 42");
+    AXD_EXPECT(!g_one.validate_complete_json(R"({"id": 1})"), "Parent object + oneOf rejects missing both");
+    AXD_EXPECT(g_one.validate_complete_json(R"({"id": 1, "email": "a@b.c"})"), "Parent object + oneOf accepts exactly one");
+    AXD_EXPECT(!g_one.validate_complete_json(R"({"id": 1, "email": "a@b.c", "phone": "555"})"),
+               "Parent object + oneOf rejects both branches satisfied simultaneously");
+
+    // Unsupported divergent sibling + anyOf MUST fail at compile time instead of silently dropping constraints.
+    bool unsupported_threw = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_bad(
+          R"({"type":"object","properties":{"id":{"type":"integer"}},"anyOf":[{"properties":{"x":{"type":"string"}}},{"properties":{"y":{"type":"integer"}}}]})",
+          trie, {2});
+      (void)g_bad;
+    } catch (const std::exception&) {
+      unsupported_threw = true;
+    }
+    AXD_EXPECT(unsupported_threw, "Unsupported divergent sibling + anyOf throws compile error instead of degrading to Any");
+  }
+
+  // 8) P1 #10 Regression: Escaped JSON keys (`\uXXXX`, UTF-16 surrogates, single-char escapes) preserve property types
+  {
+    axd::spec::JsonSchemaGrammar g_esc(
+        R"({"type":"object","properties":{"name":{"type":"integer"}}})", trie, {2});
+    AXD_EXPECT(!g_esc.validate_complete_json(R"({"na\u006de":"wrong"})"),
+               "Escaped key na\\u006de resolves to declared 'name' and rejects string value");
+    AXD_EXPECT(g_esc.validate_complete_json(R"({"na\u006de":42})"),
+               "Escaped key na\\u006de resolves to declared 'name' and accepts integer value");
+
+    axd::spec::JsonSchemaGrammar g_strict(
+        R"({"type":"object","properties":{"name":{"type":"integer"},"\uc11c\uc6b8":{"type":"integer"},"a\"b":{"type":"boolean"}},"required":["name","\uc11c\uc6b8"],"additionalProperties":false})",
+        trie, {2});
+    AXD_EXPECT(g_strict.validate_complete_json(R"({"na\u006de":42,"\uC11C\uC6B8":1,"a\"b":true})"),
+               "Strict schema accepts ASCII \\u006d, Korean \\uC11C\\uC6B8 ('서울'), and \\\" escaped keys");
+    AXD_EXPECT(!g_strict.validate_complete_json(R"({"na\u006de":42,"\uC11C\uC6B8":"bad"})"),
+               "Korean Unicode escape key enforces integer value type");
+    AXD_EXPECT(!g_strict.validate_complete_json(R"({"na\u006de":42})"),
+               "Missing required Korean key still rejected");
+    AXD_EXPECT(!g_strict.validate_complete_json(R"({"na\u006de":42,"\uC11C\uC6B8":1,"\u0078":0})"),
+               "additionalProperties:false rejects escaped unknown key");
+
+    // UTF-16 surrogate pair in object key (`\uD83D\uDE00` -> U+1F600 emoji)
+    axd::spec::JsonSchemaGrammar g_surr(
+        "{\"type\":\"object\",\"properties\":{\"\xF0\x9F\x98\x80\":{\"type\":\"integer\"}},\"required\":[\"\xF0\x9F\x98\x80\"],\"additionalProperties\":false}",
+        trie, {2});
+    AXD_EXPECT(g_surr.validate_complete_json(R"({"\uD83D\uDE00":7})"),
+               "UTF-16 surrogate pair key \\uD83D\\uDE00 matches UTF-8 emoji property");
+    AXD_EXPECT(!g_surr.validate_complete_json(R"({"\uD83D\uDE00":"no"})"),
+               "UTF-16 surrogate pair key enforces declared property type");
+  }
+
+  std::printf(" [PASS] Byte-Trie JSON Schema Grammar (UTF-8, escaped keys, anyOf/oneOf intersection, depth cap)\n");
 }
 
 void test_fitq_sp_roundtrip_and_prose_detector() {
@@ -471,7 +626,6 @@ void test_fitq_sp_roundtrip_and_prose_detector() {
   std::printf(" [PASS] FITQ-SP 6-Tier Concat Roundtrip & VoltaXceed ProseState (EN/KO/Fence/JSON)\n");
 }
 
-#if defined(AXD_HAVE_CUDA)
 void test_openai_server_protocol_and_chat() {
   // 1) JSON DOM parse & dump roundtrip (nested JSON Schema + Hangul UTF-8 + integer preservation)
   const char* req_raw = R"JSON({
@@ -791,9 +945,209 @@ void test_openai_server_protocol_and_chat() {
   out += chunk;
   AXD_EXPECT(out == "Hello END world", "Matched stop sequence and trailing text excluded from output");
 
-  std::printf(" [PASS] OpenAI HTTP/SSE JSON DOM, Gemma 4 Multi-Turn Prefix Template & StopSequenceFilter\n");
+  // 4) P1 #1 Regression: Truncated ATEM invoke/parameter MUST NOT become valid tool calls!
+  {
+    uint64_t seq = 0;
+    const auto trunc_param = axd::server::parse_atem_function_calls(
+        R"(<atem:invoke name="get_weather"><atem:parameter name="city">Seo)", "get_weather", seq, &tools);
+    AXD_EXPECT(trunc_param.empty(), "Truncated <atem:parameter> without closing tag yields 0 tool calls");
+
+    const auto trunc_invoke = axd::server::parse_atem_function_calls(
+        R"(<atem:invoke name="get_weather"><atem:parameter name="city">Seoul</atem:parameter>)", "get_weather", seq, &tools);
+    AXD_EXPECT(trunc_invoke.empty(), "Truncated <atem:invoke> without </atem:invoke> yields 0 tool calls");
+
+    const auto self_close = axd::server::parse_atem_function_calls(
+        R"(<atem:invoke name="get_weather"/>)", "get_weather", seq, &tools);
+    AXD_EXPECT(self_close.size() == 1 && self_close[0].name == "get_weather" && self_close[0].arguments == "{}",
+               "Explicit self-closing <atem:invoke .../> is accepted");
+
+    // Streaming MuseStreamParser hit max_tokens mid-tool call -> flush(truncated=true) discards call!
+    axd::tok::VocabConfig tvc = mvc;
+    tvc.tokens.push_back(R"(<atem:invoke name="get_weather"><atem:parameter name="city">Seo)");
+    tvc.types.push_back(1);
+    const int32_t trunc_tok = static_cast<int32_t>(tvc.tokens.size() - 1);
+    axd::tok::Tokenizer ttok(tvc);
+    axd::server::MuseStreamParser mp_trunc(ttok, axd::server::MuseStreamParser::State::HeaderAccum,
+                                           -1, -1, -1, -1, &tools, 0);
+    std::vector<axd::server::ToolCall> trunc_calls;
+    for (int32_t tid : {8, 2, trunc_tok}) {  // to=get_weather <|message|> <atem:invoke ...Seo (no <|eom|>)
+      auto st = mp_trunc.push(tid);
+      for (auto& tc : st.completed_tool_calls) trunc_calls.push_back(std::move(tc));
+    }
+    auto fl_trunc = mp_trunc.flush(/*truncated=*/true);
+    for (auto& tc : fl_trunc.completed_tool_calls) trunc_calls.push_back(std::move(tc));
+    AXD_EXPECT(trunc_calls.empty() && fl_trunc.discarded_incomplete_tool_call,
+               "MuseStreamParser::flush(truncated=true) discards incomplete ATEM call on max_tokens");
+  }
+
+  // 5) P1 #5 Regression: `tool_choice` enforcement across XML + JSON fallback + policy validation
+  {
+    axd::server::ToolCallPolicy forced_pol;
+    std::string pol_err;
+    const auto tc_obj = axd::server::JsonValue::parse(
+        R"({"type":"function","function":{"name":"get_weather"}})");
+    AXD_EXPECT(axd::server::parse_tool_choice_policy(&tc_obj, tools, forced_pol, pol_err) &&
+                   forced_pol.mode == axd::server::ToolChoiceMode::Specific &&
+                   forced_pol.forced_name == "get_weather" &&
+                   forced_pol.requires_tool_call() &&
+                   forced_pol.is_tool_allowed("get_weather") &&
+                   !forced_pol.is_tool_allowed("get_time"),
+               "Specific function tool_choice allows ONLY the forced function");
+
+    // Apply Sequence 2 (parallel get_weather + get_time) with forced get_weather policy -> get_time MUST be rejected!
+    axd::server::MuseStreamParser mp_forced(mtok, axd::server::MuseStreamParser::State::HeaderAccum,
+                                            -1, -1, -1, -1, &tools, 200, &forced_pol);
+    std::vector<axd::server::ToolCall> forced_tcs;
+    for (int32_t tid : {5, 2, 11, 3, 1, 10, 8, 2, 15, 3}) {
+      auto st = mp_forced.push(tid);
+      for (auto& tc : st.completed_tool_calls) forced_tcs.push_back(std::move(tc));
+    }
+    auto fl_f = mp_forced.flush();
+    for (auto& tc : fl_f.completed_tool_calls) forced_tcs.push_back(std::move(tc));
+    AXD_EXPECT(forced_tcs.size() == 1 && forced_tcs[0].name == "get_weather",
+               "Forced tool_choice='get_weather' filters out disallowed parallel get_time call");
+
+    // JSON fallback under disallowed recipient is also rejected!
+    uint64_t jseq = 0;
+    const auto fb_bad = axd::server::parse_atem_function_calls(
+        R"({"tz":"Asia/Seoul"})", "get_time", jseq, &tools, &forced_pol);
+    AXD_EXPECT(fb_bad.empty(), "JSON fallback rejects disallowed tool get_time under forced get_weather policy");
+    const auto fb_ok = axd::server::parse_atem_function_calls(
+        R"({"city":"Seoul"})", "get_weather", jseq, &tools, &forced_pol);
+    AXD_EXPECT(fb_ok.size() == 1 && fb_ok[0].name == "get_weather",
+               "JSON fallback accepts forced tool get_weather");
+
+    // `tool_choice: "none"` rejects all calls; undeclared forced tool fails policy parsing!
+    axd::server::ToolCallPolicy none_pol;
+    const auto tc_none = axd::server::JsonValue::parse(R"("none")");
+    AXD_EXPECT(axd::server::parse_tool_choice_policy(&tc_none, tools, none_pol, pol_err) &&
+                   !none_pol.allows_any_tool(),
+               "tool_choice='none' disables all tool calls");
+    const auto none_calls = axd::server::parse_atem_function_calls(
+        R"(<atem:invoke name="get_weather"><atem:parameter name="city">Seoul</atem:parameter></atem:invoke>)",
+        "get_weather", jseq, &tools, &none_pol);
+    AXD_EXPECT(none_calls.empty(), "tool_choice='none' filters out all ATEM calls");
+
+    const auto tc_req = axd::server::JsonValue::parse(R"("required")");
+    axd::server::ToolCallPolicy req_pol;
+    AXD_EXPECT(axd::server::parse_tool_choice_policy(&tc_req, tools, req_pol, pol_err) &&
+                   req_pol.requires_tool_call() && req_pol.is_tool_allowed("get_weather") &&
+                   req_pol.is_tool_allowed("get_time"),
+               "tool_choice='required' requires a call from declared tools");
+    const auto tc_undecl = axd::server::JsonValue::parse(
+        R"({"type":"function","function":{"name":"nonexistent_fn"}})");
+    axd::server::ToolCallPolicy bad_pol;
+    AXD_EXPECT(!axd::server::parse_tool_choice_policy(&tc_undecl, tools, bad_pol, pol_err),
+               "Undeclared tool_choice function is rejected with error");
+  }
+
+  // 6) P1 #6 Regression: Nullable string ATEM parameters (type array & anyOf) must NOT coerce to number/bool!
+  {
+    std::vector<axd::server::ToolDef> null_tools = {
+        {"lookup_addr", "Lookup address",
+         R"({"type":"object","properties":{"zip":{"type":["string","null"]},"code":{"anyOf":[{"type":"string"},{"type":"null"}]},"count":{"type":["integer","null"]},"mixed":{"anyOf":[{"type":"string"},{"type":"integer"}]}}})"},
+    };
+    uint64_t nseq = 0;
+    const auto calls = axd::server::parse_atem_function_calls(
+        "<atem:invoke name=\"lookup_addr\">"
+        "<atem:parameter name=\"zip\">12345</atem:parameter>"
+        "<atem:parameter name=\"code\">true</atem:parameter>"
+        "<atem:parameter name=\"count\">42</atem:parameter>"
+        "<atem:parameter name=\"mixed\">007</atem:parameter>"
+        "</atem:invoke>",
+        "lookup_addr", nseq, &null_tools);
+    AXD_EXPECT(calls.size() == 1, "Nullable schema ATEM call parsed");
+    const auto args = axd::server::JsonValue::parse(calls[0].arguments);
+    AXD_EXPECT(args.find("zip")->is_string() && args.find("zip")->as_string() == "12345",
+               "type:['string','null'] preserves '12345' as JSON string");
+    AXD_EXPECT(args.find("code")->is_string() && args.find("code")->as_string() == "true",
+               "anyOf:[string,null] preserves 'true' as JSON string");
+    AXD_EXPECT(args.find("count")->is_number() && args.find("count")->is_int && args.find("count")->as_int64() == 42,
+               "type:['integer','null'] coerces '42' to JSON integer");
+    AXD_EXPECT(args.find("mixed")->is_string() && args.find("mixed")->as_string() == "007",
+               "Ambiguous declared union preserves raw string instead of coercing");
+
+    const auto null_calls = axd::server::parse_atem_function_calls(
+        "<atem:invoke name=\"lookup_addr\">"
+        "<atem:parameter name=\"zip\">null</atem:parameter>"
+        "<atem:parameter name=\"count\">null</atem:parameter>"
+        "</atem:invoke>",
+        "lookup_addr", nseq, &null_tools);
+    const auto nargs = axd::server::JsonValue::parse(null_calls[0].arguments);
+    AXD_EXPECT(nargs.find("zip")->is_null() && nargs.find("count")->is_null(),
+               "Nullable ATEM parameters emit JSON null for literal 'null'");
+  }
+
+  // 7) P1 #7 Regression: `/v1/completions` prompt array validation (reject >1 or empty)
+  {
+    std::string p_out, p_err;
+    AXD_EXPECT(axd::server::parse_completions_prompt(
+                   axd::server::JsonValue::parse(R"({"prompt":"서울"})"), p_out, p_err) &&
+                   p_out == "서울",
+               "/v1/completions accepts single string prompt");
+    AXD_EXPECT(axd::server::parse_completions_prompt(
+                   axd::server::JsonValue::parse(R"({"prompt":["서울"]})"), p_out, p_err) &&
+                   p_out == "서울",
+               "/v1/completions accepts 1-element string array prompt");
+    AXD_EXPECT(!axd::server::parse_completions_prompt(
+                   axd::server::JsonValue::parse(R"({"prompt":["서울","부산"]})"), p_out, p_err),
+               "/v1/completions rejects multi-prompt array instead of silently dropping arr[1..]");
+    AXD_EXPECT(!axd::server::parse_completions_prompt(
+                   axd::server::JsonValue::parse(R"({"prompt":[]})"), p_out, p_err),
+               "/v1/completions rejects empty prompt array");
+  }
+
+  // 8) P1 #8 Regression: Percent-decoding model IDs (spaces & UTF-8 Korean) in `GET /v1/models/{id}`
+  {
+    std::string dec;
+    AXD_EXPECT(axd::server::percent_decode_uri_segment("Muse%2030B", dec) && dec == "Muse 30B",
+               "percent_decode_uri_segment decodes 'Muse%2030B' -> 'Muse 30B'");
+    AXD_EXPECT(axd::server::percent_decode_uri_segment("%EC%84%9C%EC%9A%B8%20%EB%AA%A8%EB%8D%B8", dec) &&
+                   dec == "\xEC\x84\x9C\xEC\x9A\xB8 \xEB\xAA\xA8\xEB\x8D\xB8",
+               "percent_decode_uri_segment decodes UTF-8 Korean model ID cleanly");
+    AXD_EXPECT(axd::server::percent_decode_uri_segment("a%2520b", dec) && dec == "a%20b",
+               "percent_decode_uri_segment decodes strictly once (no double decode)");
+    AXD_EXPECT(!axd::server::percent_decode_uri_segment("bad%2", dec) &&
+                   !axd::server::percent_decode_uri_segment("bad%ZZ", dec) &&
+                   !axd::server::percent_decode_uri_segment("bad%00", dec),
+               "percent_decode_uri_segment rejects malformed or NUL percent escapes");
+  }
+
+  // 9) P1 #9 Regression: Playground JS guards async abort/finally with `chatGen` generation counter
+  {
+    const std::string_view html = axd::server::playground_html_view();
+    AXD_EXPECT(html.find("let chatGen = 0;") != std::string_view::npos &&
+                   html.find("chatGen++;") != std::string_view::npos &&
+                   html.find("const myGen = chatGen;") != std::string_view::npos &&
+                   html.find("if(myGen !== chatGen) return;") != std::string_view::npos &&
+                   html.find("if(myGen === chatGen){") != std::string_view::npos,
+               "Playground JS protects history and UI controls across New Chat via monotonic chatGen");
+  }
+
+  // 10) P2 Regression: Reject non-integer floats for `top_k`, `max_tokens`, `max_completion_tokens`, and accept `min_p=1.0`
+  {
+    axd::server::ParsedSamplingParams sp;
+    std::string serr;
+    AXD_EXPECT(axd::server::parse_sampling_params_from_json(
+                   axd::server::JsonValue::parse(R"({"top_k":40,"max_tokens":128,"min_p":1.0})"),
+                   4096, 200000, sp, serr) &&
+                   sp.top_k == 40 && sp.max_tokens == 128 && sp.min_p == 1.0f,
+               "Valid integer top_k/max_tokens and min_p=1.0 accepted");
+    AXD_EXPECT(!axd::server::parse_sampling_params_from_json(
+                   axd::server::JsonValue::parse(R"({"top_k":1.5})"), 4096, 200000, sp, serr),
+               "Fractional float top_k=1.5 rejected with 400");
+    AXD_EXPECT(!axd::server::parse_sampling_params_from_json(
+                   axd::server::JsonValue::parse(R"({"max_tokens":1.5})"), 4096, 200000, sp, serr),
+               "Fractional float max_tokens=1.5 rejected with 400");
+    AXD_EXPECT(!axd::server::parse_sampling_params_from_json(
+                   axd::server::JsonValue::parse(R"({"max_completion_tokens":2.5})"), 4096, 200000, sp, serr),
+               "Fractional float max_completion_tokens=2.5 rejected with 400");
+  }
+
+  std::printf(" [PASS] OpenAI HTTP/SSE Protocol, ATEM Truncation/ToolChoice/Nullable, Completions, URI Decode & Playground\n");
 }
 
+#if defined(AXD_HAVE_CUDA)
 void test_specinfer_multibranch_unbiasedness() {
   // Verify Theorem 3.1 exact target distribution (`KL == 0`) on a 5-node hybrid multi-branch tree:
   //   node 0 (root) -> child 1 (stochastic primary), child 2 (deterministic Rank-2) -> child 4 (det cont), child 3 (det Rank-3)
@@ -957,6 +1311,13 @@ void test_specinfer_multibranch_unbiasedness() {
     sp.min_p = 0.5f;  // keeps tokens with p >= 0.5 * p_max (exp(5-4)=e > 2 -> only tok 0 survives!)
     axd::spec::build_sampling_probs(raw_l, 5, sp, probs);
     AXD_EXPECT(probs[0] > 0.999f && probs[1] == 0.0f, "min_p=0.5 filters tokens below 0.5*p_max");
+
+    sp = {};
+    sp.temperature = 1.0f;
+    sp.min_p = 1.0f;  // P2 fix: min_p=1.0 retains only peak probability tokens (no silent disable!)
+    axd::spec::build_sampling_probs(raw_l, 5, sp, probs);
+    AXD_EXPECT(probs[0] > 0.999f && probs[1] == 0.0f && probs[2] == 0.0f,
+               "min_p=1.0 actively filters to peak probability instead of disabling Min-P");
 
     sp = {};
     sp.temperature = 1.0f;
@@ -1203,14 +1564,12 @@ void test_vision_preprocessing_and_geometry() {
     }
   }
 
-#if defined(AXD_HAVE_CUDA)
   // 6) Sentinel-safe Muse chat template preserves real image placeholder while escaping user '<|'
   std::vector<axd::server::ChatMessage> vm = {
       {"user", std::string(axd::server::kImagePlaceholderSentinel) + "What is <|patch|> in this photo?", "", {"a.png"}}};
   const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
   AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
              "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
-#endif
   std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Geometry, LFI/PNG-Bomb Defense & Sentinel Safety\n");
 }
 
@@ -1226,8 +1585,8 @@ int main() {
     test_json_schema_grammar();
     test_fitq_sp_roundtrip_and_prose_detector();
     test_vision_preprocessing_and_geometry();
-#if defined(AXD_HAVE_CUDA)
     test_openai_server_protocol_and_chat();
+#if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
 #endif

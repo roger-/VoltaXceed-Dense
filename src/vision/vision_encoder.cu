@@ -434,14 +434,6 @@ float kv_float_or(const vx::gguf::ModelFiles& mf, const std::string& key, float 
 
 }  // namespace
 
-VisionOffloadMode parse_vision_offload_mode(std::string_view s) {
-  if (s.empty() || s == "auto") return VisionOffloadMode::Auto;
-  if (s == "vram" || s == "gpu" || s == "full") return VisionOffloadMode::Vram;
-  if (s == "hybrid" || s == "split") return VisionOffloadMode::Hybrid;
-  if (s == "stream" || s == "ram" || s == "cpu") return VisionOffloadMode::Stream;
-  vx::fail("vision: unknown --vision-mode '{}' (expected auto, vram, hybrid, or stream)", s);
-}
-
 bool is_vision_mmproj_gguf(const vx::gguf::ModelFiles& mf) {
   const auto* arch = mf.kv("general.architecture");
   if (!arch || arch->type != vx::gguf::ValueType::STRING) return false;

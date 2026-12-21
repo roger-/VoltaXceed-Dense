@@ -27,7 +27,7 @@ struct SamplingParams {
   float temperature = 0.0f;
   float top_p = 1.0f;               // Nucleus threshold in (0, 1]; 1.0 = disabled
   int top_k = 0;                    // Top-K truncation; <= 0 = disabled
-  float min_p = 0.0f;               // Min-P relative threshold in [0, 1); 0.0 = disabled
+  float min_p = 0.0f;               // Min-P relative threshold in [0, 1]; 0.0 = disabled
   float repetition_penalty = 1.0f;  // Multiplicative penalty (> 1.0 penalizes seen tokens)
   float presence_penalty = 0.0f;    // Additive penalty for tokens appearing >= 1 time in generated output
   float frequency_penalty = 0.0f;   // Additive penalty proportional to generated occurrence count
@@ -38,7 +38,7 @@ struct SamplingParams {
            frequency_penalty != 0.0f || !logit_bias.empty();
   }
   bool has_prob_filters() const {
-    return (top_k > 0) || (top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f && min_p < 1.0f);
+    return (top_k > 0) || (top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f && min_p <= 1.0f);
   }
 };
 

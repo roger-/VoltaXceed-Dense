@@ -4,8 +4,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -511,6 +513,18 @@ struct HybridDenseEngine::Impl {
       if (!pf_ev0) AXD_CU_CK(cudaEventCreate(&pf_ev0));
       if (!pf_ev1) AXD_CU_CK(cudaEventCreate(&pf_ev1));
     }
+    int max_batch_cap = 4096;
+    const char* mb_env = std::getenv("VXD_MAX_BATCH");
+    if (!mb_env || mb_env[0] == '\0') mb_env = std::getenv("AXD_MAX_BATCH");
+    if (mb_env && mb_env[0] != '\0') {
+      errno = 0;
+      char* endp = nullptr;
+      const long v = std::strtol(mb_env, &endp, 10);
+      if (errno != ERANGE && endp && endp != mb_env && *endp == '\0' && v > 0) {
+        max_batch_cap = static_cast<int>(std::clamp<long>(v, 256, 4096));
+      }
+    }
+    max_batch = std::min(kPrefillChunkSize, max_batch_cap);
     if (plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0) {
       const uint64_t raw_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
@@ -572,12 +586,16 @@ struct HybridDenseEngine::Impl {
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
 
       for (int cand : {4096, 2048, 1024}) {
-        const uint64_t extra_toks = static_cast<uint64_t>(cand - kPrefillChunkSize);
+        const int eff_cand = std::min(cand, max_batch_cap);
+        if (eff_cand <= max_batch) continue;
+        const uint64_t extra_toks = (eff_cand > kPrefillChunkSize)
+                                        ? static_cast<uint64_t>(eff_cand - kPrefillChunkSize)
+                                        : 0ull;
         const uint64_t incremental_need =
             extra_toks * (swa_bytes_per_tok + act_bytes_per_tok + tap_bytes_per_tok) +
             extra_wmma_unpack + kPromoteSafetyCushion;
         if (spare_vram >= incremental_need) {
-          max_batch = cand;
+          max_batch = eff_cand;
           break;
         }
       }
@@ -1144,6 +1162,7 @@ struct HybridDenseEngine::Impl {
   }
 
   ~Impl() {
+    (void)cudaSetDevice(cfg.device);
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
     if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
     if (dec_prof_enabled && dec_prof_steps > 0) {
@@ -2162,6 +2181,7 @@ bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const {
   return true;
 }
 
+int HybridDenseEngine::device_id() const { return impl_->cfg.device; }
 int HybridDenseEngine::seq_len() const { return impl_->seq_len; }
 bool HybridDenseEngine::uses_int8_kv() const { return impl_->kv_int8; }
 const model::DenseModelSpec& HybridDenseEngine::spec() const { return impl_->spec; }
@@ -2172,6 +2192,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                                    float* last_logits_out,
                                    std::span<const MultimodalEmbedSpan> mm_spans) {
   if (prompt_tokens.empty()) vx::fail("HybridDenseEngine::prefill: empty prompt");
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const auto t0 = std::chrono::steady_clock::now();
   if (impl_->pf_prof_enabled) {
     for (int i = 0; i < 15; ++i) impl_->pf_prof_ms[i] = 0.0;
@@ -2270,6 +2291,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 }
 
 int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out) {
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   impl_->check_kv_capacity(impl_->seq_len + 1, "decode_one");
   const auto t0 = std::chrono::steady_clock::now();
   const int32_t pos = impl_->seq_len;
@@ -2300,6 +2322,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
                                       int32_t* argmax_per_node,
                                       float* logits_out,
                                       Top20Row* top20_out) {
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const int M = static_cast<int>(tree.tokens.size());
   if (M <= 0 || M > kMaxSpecWindow) {
     vx::fail("HybridDenseEngine::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
@@ -2383,6 +2406,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
 
 void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes) {
   if (accepted_nodes.empty()) return;
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const int K = static_cast<int>(accepted_nodes.size());
   if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
   impl_->check_kv_capacity(impl_->seq_len + K, "commit_tree_path");

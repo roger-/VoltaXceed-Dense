@@ -1351,6 +1351,7 @@ struct DFlashDrafter::Impl {
   }
 
   ~Impl() {
+    (void)cudaSetDevice(device);
     clear_propose_graphs();
     auto cf = [](void* p) { if (p) (void)cudaFree(p); };
     for (auto& lg : layers) {

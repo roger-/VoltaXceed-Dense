@@ -42,6 +42,7 @@ static_assert(sizeof(JsonGrammarFrame) == 24, "JsonGrammarFrame must have zero p
 
 struct JsonGrammarState {
   std::vector<JsonGrammarFrame> frames;
+  uint16_t key_hi_surr = 0;  // Pending UTF-16 high surrogate (0xD800..0xDBFF) inside escaped JSON object key
   uint8_t utf8_rem = 0;
   uint8_t utf8_min = 0x80;
   uint8_t utf8_max = 0xBF;
@@ -49,8 +50,9 @@ struct JsonGrammarState {
   bool dead = false;
 
   bool operator==(const JsonGrammarState& o) const {
-    return dead == o.dead && utf8_rem == o.utf8_rem && utf8_min == o.utf8_min &&
-           utf8_max == o.utf8_max && ws_run == o.ws_run && frames == o.frames;
+    return dead == o.dead && key_hi_surr == o.key_hi_surr && utf8_rem == o.utf8_rem &&
+           utf8_min == o.utf8_min && utf8_max == o.utf8_max && ws_run == o.ws_run &&
+           frames == o.frames;
   }
 };
 
@@ -134,6 +136,8 @@ class JsonSchemaGrammar {
     int items_idx = 0;
     std::vector<Prop> props;
     uint64_t required_mask = 0;
+    std::vector<uint64_t> required_any_of;  // For object schemas with sibling `anyOf`/`oneOf` required refinements
+    bool required_one_of = false;
     bool additional_props = true;
     int additional_props_schema_idx = 0;
     std::vector<std::string> enum_literals;
