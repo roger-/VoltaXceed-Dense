@@ -1081,6 +1081,53 @@ JsonGrammarState JsonSchemaGrammar::start_state() const {
   return st;
 }
 
+size_t JsonSchemaGrammar::count_req_any_matched(const SchemaNode& sn, uint64_t seen_mask) {
+  size_t matched = 0;
+  for (uint64_t rm : sn.required_any_of) {
+    if ((seen_mask & rm) == rm) ++matched;
+  }
+  return matched;
+}
+
+bool JsonSchemaGrammar::obj_required_satisfied(const SchemaNode& sn, uint64_t seen_mask) {
+  if ((seen_mask & sn.required_mask) != sn.required_mask) return false;
+  if (sn.required_any_of.empty()) return true;
+  const size_t matched = count_req_any_matched(sn, seen_mask);
+  return sn.required_one_of ? (matched == 1) : (matched >= 1);
+}
+
+bool JsonSchemaGrammar::can_complete_one_of(const SchemaNode& sn, uint64_t next_seen) {
+  if (!sn.required_one_of || sn.required_any_of.empty()) return true;
+  const uint64_t must_have = next_seen | sn.required_mask;
+  const size_t matched = count_req_any_matched(sn, must_have);
+  if (matched > 1) return false;
+  if (matched == 1) return true;
+  // matched == 0: ensure at least one oneOf branch remains completable without triggering >= 2 branches.
+  for (uint64_t rm : sn.required_any_of) {
+    if (count_req_any_matched(sn, must_have | rm) == 1) return true;
+  }
+  return false;
+}
+
+uint64_t JsonSchemaGrammar::valid_next_key_mask(const SchemaNode& sn, uint64_t seen_mask) {
+  const uint64_t all_p = (sn.props.size() >= 64) ? ~0ull : ((1ull << sn.props.size()) - 1ull);
+  const uint64_t avail = all_p & ~seen_mask;
+  if (avail == 0 || !sn.required_one_of || sn.required_any_of.empty()) return avail;
+  uint64_t valid = 0;
+  for (size_t p = 0; p < sn.props.size(); ++p) {
+    const uint64_t bit = 1ull << p;
+    if ((avail & bit) && can_complete_one_of(sn, seen_mask | bit)) {
+      valid |= bit;
+    }
+  }
+  return valid;
+}
+
+bool JsonSchemaGrammar::has_any_valid_next_key(const SchemaNode& sn, uint64_t seen_mask) {
+  if (sn.additional_props) return true;
+  return valid_next_key_mask(sn, seen_mask) != 0;
+}
+
 bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
   if (st.dead) return false;
   auto fail = [&]() -> bool {
@@ -1091,32 +1138,6 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
     if (st.ws_run >= kMaxWsRun) return fail();
     ++st.ws_run;
     return true;
-  };
-  auto count_req_any_matched = [](const SchemaNode& sn, uint64_t seen_mask) -> size_t {
-    size_t matched = 0;
-    for (uint64_t rm : sn.required_any_of) {
-      if ((seen_mask & rm) == rm) ++matched;
-    }
-    return matched;
-  };
-  auto obj_required_satisfied = [&](const SchemaNode& sn, uint64_t seen_mask) -> bool {
-    if ((seen_mask & sn.required_mask) != sn.required_mask) return false;
-    if (sn.required_any_of.empty()) return true;
-    const size_t matched = count_req_any_matched(sn, seen_mask);
-    return sn.required_one_of ? (matched == 1) : (matched >= 1);
-  };
-  auto has_any_valid_next_key = [&](const SchemaNode& sn, uint64_t seen_mask) -> bool {
-    if (sn.additional_props) return true;
-    const uint64_t all_p = (sn.props.size() >= 64) ? ~0ull : ((1ull << sn.props.size()) - 1ull);
-    const uint64_t avail = all_p & ~seen_mask;
-    if (avail == 0) return false;
-    if (!sn.required_one_of || sn.required_any_of.empty()) return true;
-    for (size_t p = 0; p < sn.props.size(); ++p) {
-      if ((avail & (1ull << p)) && count_req_any_matched(sn, seen_mask | (1ull << p)) <= 1) {
-        return true;
-      }
-    }
-    return false;
   };
   auto feed_key_semantic_byte = [](const SchemaNode& sn, JsonGrammarFrame& f, uint8_t sb) -> bool {
     if (f.key_pos >= kMaxObjKeyBytes) return false;
@@ -1271,7 +1292,11 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
           const uint64_t all_p = (sn.props.size() >= 64) ? ~0ull : ((1ull << sn.props.size()) - 1ull);
           const uint64_t avail = all_p & ~f.seen_mask;
           if (!has_any_valid_next_key(sn, f.seen_mask)) return fail();
-          f.cand_mask = avail;
+          // When additionalProperties is false, prune oneOf-violating keys upfront so forbidden key
+          // prefixes are rejected immediately (preventing mid-key deadlocks that force EOS).
+          // When additionalProperties is true, keep all unseen declared keys in cand_mask so a
+          // violating declared key still hits the closing-quote check rather than falling through.
+          f.cand_mask = sn.additional_props ? avail : valid_next_key_mask(sn, f.seen_mask);
           f.key_pos = 0;
           f.aux = 0;
           f.sub = 0xFF;
@@ -1304,7 +1329,7 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
           const uint64_t all_p = (sn.props.size() >= 64) ? ~0ull : ((1ull << sn.props.size()) - 1ull);
           const uint64_t avail = all_p & ~f.seen_mask;
           if (!has_any_valid_next_key(sn, f.seen_mask)) return fail();
-          f.cand_mask = avail;
+          f.cand_mask = sn.additional_props ? avail : valid_next_key_mask(sn, f.seen_mask);
           f.key_pos = 0;
           f.aux = 0;
           f.sub = 0xFF;
@@ -1327,8 +1352,7 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
         if (b == '"') {
           for (size_t p = 0; p < sn.props.size(); ++p) {
             if ((f.cand_mask & (1ull << p)) && sn.props[p].name.size() == f.key_pos) {
-              if (sn.required_one_of && !sn.required_any_of.empty() &&
-                  count_req_any_matched(sn, f.seen_mask | (1ull << p)) > 1) {
+              if (!can_complete_one_of(sn, f.seen_mask | (1ull << p))) {
                 return fail();
               }
               f.sub = static_cast<uint8_t>(p);
@@ -2020,16 +2044,8 @@ std::vector<int32_t> JsonSchemaGrammar::forced_tokens(const JsonGrammarState& st
       } else if (f.phase == kNullBody && f.sub < 4) {
         literal = std::string("null").substr(f.sub);
       } else if ((f.phase == kObjFirstKeyOrEnd || f.phase == kObjNextKey) && !sn.additional_props) {
-        const uint64_t all_p = (sn.props.size() >= 64) ? ~0ull : ((1ull << sn.props.size()) - 1ull);
-        const uint64_t avail = all_p & ~f.seen_mask;
-        bool req_ok = (f.seen_mask & sn.required_mask) == sn.required_mask;
-        if (req_ok && !sn.required_any_of.empty()) {
-          size_t mcnt = 0;
-          for (uint64_t rm : sn.required_any_of) {
-            if ((f.seen_mask & rm) == rm) ++mcnt;
-          }
-          req_ok = sn.required_one_of ? (mcnt == 1) : (mcnt >= 1);
-        }
+        const uint64_t avail = valid_next_key_mask(sn, f.seen_mask);
+        const bool req_ok = obj_required_satisfied(sn, f.seen_mask);
         const bool must_add_key = (f.phase == kObjNextKey) || !req_ok;
         if (must_add_key && avail != 0 && (avail & (avail - 1)) == 0) {
           int p = 0;

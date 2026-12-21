@@ -120,6 +120,7 @@ void test_gemma4_31b_anatomy_and_planner() {
       o.drafter_vram_bytes = dflash_vtq4_bytes;
       o.mmproj_vram_bytes = vb.mandatory_vram_bytes;
       o.mmproj_optional_vram_bytes = vb.optional_vram_bytes;
+      o.mmproj_offload_activation_bytes = vb.offload_activation_bytes;
       return axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), o);
     };
 
@@ -132,9 +133,52 @@ void test_gemma4_31b_anatomy_and_planner() {
     AXD_EXPECT(p_hyb.host_pinned_dma_bytes == 0 && p_hyb.host_avx2_ram_bytes == 0,
                "V100 16GB All-VTQ_T4 + 1.15 GiB mmproj (--vision-mode hybrid) preserves 0% text FFN offload");
 
+    const auto p_stream = run_v100_vis(axd::vision::VisionOffloadMode::Stream);
+    AXD_EXPECT(p_stream.host_pinned_dma_bytes == 0 && p_stream.host_avx2_ram_bytes == 0,
+               "V100 16GB All-VTQ_T4 + 1.15 GiB mmproj (--vision-mode stream) preserves 0% text FFN offload");
+
     const auto p_l0 = run_v100_vis(axd::vision::VisionOffloadMode::Auto, 0);
     AXD_EXPECT(p_l0.host_pinned_dma_bytes == 0 && p_l0.host_avx2_ram_bytes == 0,
                "V100 16GB All-VTQ_T4 + --vision-vram-layers 0 preserves 0% text FFN offload");
+
+    // Codex R2 P1-2 Regression: When text FFN ALREADY requires offloading (V100 16GB All-VTQ_T5 + 32K + --drafter none
+    // + 1.15 GiB VTQ_T5 mmproj under stream/auto), planner MUST reserve >= 546 MiB (actually ~680 MiB) free above text
+    // engine inside usable_vram_budget so 1792x1792 4096-token image encodes NEVER OOM (even with --vram-margin-mb 0)!
+    const auto muse_vtq5 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
+    const auto v100_hw = axd::plan::make_preset_card("v100-16g");
+    for (auto vmode : {axd::vision::VisionOffloadMode::Stream, axd::vision::VisionOffloadMode::Auto}) {
+      const auto vb5 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, vmode);
+      axd::plan::PlanOptions o5;
+      o5.max_context = 32768;
+      o5.spec_window_m = 1;
+      o5.drafter_vram_bytes = 0;
+      o5.mmproj_vram_bytes = vb5.mandatory_vram_bytes;
+      o5.mmproj_optional_vram_bytes = vb5.optional_vram_bytes;
+      o5.mmproj_offload_activation_bytes = vb5.offload_activation_bytes;
+      const auto p5 = axd::plan::build_split_plan(muse_vtq5, v100_hw, o5);
+      const uint64_t text_vram5 = p5.total_vram_used_bytes - p5.mmproj_vram_bytes;
+      const uint64_t usable_headroom5 =
+          (p5.usable_vram_budget > text_vram5) ? (p5.usable_vram_budget - text_vram5) : 0ull;
+      const uint64_t phys_headroom5 =
+          (v100_hw.vram_free_bytes > text_vram5) ? (v100_hw.vram_free_bytes - text_vram5) : 0ull;
+      AXD_EXPECT(p5.host_pinned_dma_bytes + p5.host_avx2_ram_bytes > 0,
+                 "V100 16GB All-VTQ_T5 + 32K engages text FFN offloading");
+      AXD_EXPECT(p5.mmproj_vram_bytes >= (640ull << 20) && usable_headroom5 >= (640ull << 20) &&
+                     phys_headroom5 >= (640ull << 20),
+                 "Offloading V100 All-VTQ_T5 + stream/auto vision reserves >= 640 MiB (> 546 MiB) for 1792x1792 activations");
+      o5.vram_margin_mb_override = 0;
+      const auto p5_m0 = axd::plan::build_split_plan(muse_vtq5, v100_hw, o5);
+      const uint64_t text_vram5_m0 = p5_m0.total_vram_used_bytes - p5_m0.mmproj_vram_bytes;
+      const uint64_t phys_headroom5_m0 =
+          (v100_hw.vram_free_bytes > text_vram5_m0) ? (v100_hw.vram_free_bytes - text_vram5_m0) : 0ull;
+      AXD_EXPECT(phys_headroom5_m0 >= (640ull << 20),
+                 "Offloading V100 All-VTQ_T5 + vision preserves >= 640 MiB even under --vram-margin-mb 0");
+    }
 
     const auto vb_0 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 0);
     const auto vb_25 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 25);
@@ -159,6 +203,7 @@ void test_gemma4_31b_anatomy_and_planner() {
     o35.drafter_vram_bytes = 1380ull * 1024 * 1024;
     o35.mmproj_vram_bytes = vb_auto.mandatory_vram_bytes;
     o35.mmproj_optional_vram_bytes = vb_auto.optional_vram_bytes;
+    o35.mmproj_offload_activation_bytes = vb_auto.offload_activation_bytes;
     const auto p_35 = axd::plan::build_split_plan(muse_vtq35, axd::plan::make_preset_card("v100-16g"), o35);
     AXD_EXPECT(p_35.host_pinned_dma_bytes == 0 && p_35.host_avx2_ram_bytes == 0 &&
                    p_35.mmproj_vram_bytes >= mmproj_vtq5_bytes + (512ull << 20),
@@ -503,6 +548,76 @@ void test_json_schema_grammar() {
     AXD_EXPECT(g_one.validate_complete_json(R"({"id": 1, "email": "a@b.c"})"), "Parent object + oneOf accepts exactly one");
     AXD_EXPECT(!g_one.validate_complete_json(R"({"id": 1, "email": "a@b.c", "phone": "555"})"),
                "Parent object + oneOf rejects both branches satisfied simultaneously");
+    AXD_EXPECT(g_one.validate_complete_json(R"({"id": 1, "email": "a@b.c", "phone2": "555"})"),
+               "Parent object + oneOf with additionalProperties:true still allows non-conflicting extra key");
+
+    // Codex R2 P1-1 Regression: Mid-key oneOf pruning under additionalProperties:false MUST reject
+    // violating key `"phone"` on its very first byte `'p'` (never entering `"phone` and deadlocking!).
+    const char* contact_oneof_strict = R"JSON({
+      "type": "object",
+      "properties": {
+        "id": {"type": "integer"},
+        "email": {"type": "string"},
+        "phone": {"type": "string"}
+      },
+      "required": ["id"],
+      "oneOf": [
+        {"required": ["email"]},
+        {"required": ["phone"]}
+      ],
+      "additionalProperties": false
+    })JSON";
+    axd::tok::VocabConfig ovc;
+    ovc.model = "gpt2";
+    ovc.tokens = {"<eos>", "{", "}", "\"", ":", ",", "id", "\"id\":", "email", "phone", "p", "1", "a@example.com"};
+    ovc.scores.assign(ovc.tokens.size(), -1.0f);
+    ovc.types.assign(ovc.tokens.size(), 1);
+    ovc.types[0] = 3;
+    ovc.bos_id = -1;
+    ovc.eos_id = 0;
+    ovc.add_bos = false;
+    axd::tok::Tokenizer otok(ovc);
+    auto otrie = axd::spec::VocabByteTrie::build(otok);
+    axd::spec::JsonSchemaGrammar g_one_strict(contact_oneof_strict, otrie, {0});
+
+    auto st_mid = g_one_strict.start_state();
+    AXD_EXPECT(g_one_strict.step_bytes(st_mid, R"({"email":"a@example.com",)"),
+               "Prefix through comma after email accepted");
+    const auto jf_id = g_one_strict.forced_tokens(st_mid, 4);
+    AXD_EXPECT(!jf_id.empty() && jf_id[0] == 7,
+               "forced_tokens prunes oneOf-violating 'phone' and jumps unique remaining key '\"id\":'");
+    AXD_EXPECT(g_one_strict.step_byte(st_mid, '"'), "Opening quote for next key accepted");
+    auto st_bad_p = st_mid;
+    AXD_EXPECT(!g_one_strict.step_byte(st_bad_p, 'p') && st_bad_p.dead,
+               "Strict oneOf rejects first byte 'p' of violating key 'phone' immediately (no mid-key deadlock)");
+    AXD_EXPECT(!g_one_strict.is_token_allowed(st_mid, 9) && !g_one_strict.is_token_allowed(st_mid, 10) &&
+                   g_one_strict.is_token_allowed(st_mid, 6),
+               "Token mask blocks 'phone' and 'p' while allowing 'id'");
+    AXD_EXPECT(g_one_strict.step_bytes(st_mid, "id\":1}") && g_one_strict.can_end(st_mid),
+               "Strict oneOf completes cleanly with remaining required key 'id'");
+
+    // Multi-key overlapping oneOf branches (`{a,b}` vs `{b,c}`): after `{"a":1,"`, `'c'` MUST be pruned upfront!
+    const char* multi_oneof = R"JSON({
+      "type": "object",
+      "properties": {
+        "a": {"type": "integer"},
+        "b": {"type": "integer"},
+        "c": {"type": "integer"}
+      },
+      "oneOf": [
+        {"required": ["a", "b"]},
+        {"required": ["b", "c"]}
+      ],
+      "additionalProperties": false
+    })JSON";
+    axd::spec::JsonSchemaGrammar g_multi_one(multi_oneof, trie, {2});
+    auto st_mo = g_multi_one.start_state();
+    AXD_EXPECT(g_multi_one.step_bytes(st_mo, R"({"a":1,")"), "Multi-key oneOf prefix accepted");
+    auto st_mo_c = st_mo;
+    AXD_EXPECT(!g_multi_one.step_byte(st_mo_c, 'c') && st_mo_c.dead,
+               "Overlapping multi-key oneOf prunes uncompletable key 'c' after 'a'");
+    AXD_EXPECT(g_multi_one.step_bytes(st_mo, "b\":2}") && g_multi_one.can_end(st_mo),
+               "Overlapping multi-key oneOf completes cleanly with 'b'");
 
     // Unsupported divergent sibling + anyOf MUST fail at compile time instead of silently dropping constraints.
     bool unsupported_threw = false;
@@ -1039,13 +1154,42 @@ void test_openai_server_protocol_and_chat() {
     axd::server::ToolCallPolicy bad_pol;
     AXD_EXPECT(!axd::server::parse_tool_choice_policy(&tc_undecl, tools, bad_pol, pol_err),
                "Undeclared tool_choice function is rejected with error");
+
+    // Codex R2 P1-3 Regression: Unsupported model/response_format combinations with required/specific
+    // tool_choice MUST fail validation (HTTP 400) before inference rather than returning HTTP 500!
+    std::string rt_err;
+    AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
+                   axd::model::Family::Qwen, req_pol, /*has_response_format=*/false, rt_err),
+               "Qwen + tool_choice='required' rejected pre-inference (HTTP 400)");
+    AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
+                   axd::model::Family::Gemma4, forced_pol, /*has_response_format=*/false, rt_err),
+               "Gemma4 + specific function tool_choice rejected pre-inference (HTTP 400)");
+    AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
+                   axd::model::Family::MuseGlimmer, req_pol, /*has_response_format=*/true, rt_err),
+               "Muse + tool_choice='required' + response_format rejected pre-inference (HTTP 400)");
+    AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
+                   axd::model::Family::MuseGlimmer, forced_pol, /*has_response_format=*/true, rt_err),
+               "Muse + specific function tool_choice + response_format rejected pre-inference (HTTP 400)");
+    AXD_EXPECT(axd::server::validate_tool_choice_runtime_support(
+                   axd::model::Family::MuseGlimmer, req_pol, /*has_response_format=*/false, rt_err) &&
+                   axd::server::validate_tool_choice_runtime_support(
+                       axd::model::Family::MuseGlimmer, forced_pol, /*has_response_format=*/false, rt_err),
+               "Muse + required/specific tool_choice without response_format accepted");
+    axd::server::ToolCallPolicy auto_pol;
+    AXD_EXPECT(axd::server::parse_tool_choice_policy(nullptr, tools, auto_pol, pol_err) &&
+                   axd::server::validate_tool_choice_runtime_support(
+                       axd::model::Family::Qwen, auto_pol, /*has_response_format=*/true, rt_err) &&
+                   axd::server::validate_tool_choice_runtime_support(
+                       axd::model::Family::Gemma4, none_pol, /*has_response_format=*/true, rt_err),
+               "Non-Muse models with tool_choice='auto'/'none' remain accepted");
   }
 
-  // 6) P1 #6 Regression: Nullable string ATEM parameters (type array & anyOf) must NOT coerce to number/bool!
+  // 6) P1 #6 & Codex R2 P1-4 Regression: Nullable string parameters preserve strings, while
+  //    non-string composite unions (`anyOf: [integer, array]`) parse matching JSON values!
   {
     std::vector<axd::server::ToolDef> null_tools = {
         {"lookup_addr", "Lookup address",
-         R"({"type":"object","properties":{"zip":{"type":["string","null"]},"code":{"anyOf":[{"type":"string"},{"type":"null"}]},"count":{"type":["integer","null"]},"mixed":{"anyOf":[{"type":"string"},{"type":"integer"}]}}})"},
+         R"({"type":"object","properties":{"zip":{"type":["string","null"]},"code":{"anyOf":[{"type":"string"},{"type":"null"}]},"count":{"type":["integer","null"]},"mixed":{"anyOf":[{"type":"string"},{"type":"integer"}]},"ids":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}}]},"opt_ids":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}},{"type":"null"}]},"bounded":{"type":"integer","anyOf":[{"minimum":0},{"maximum":-10}]}}})"},
     };
     uint64_t nseq = 0;
     const auto calls = axd::server::parse_atem_function_calls(
@@ -1054,9 +1198,12 @@ void test_openai_server_protocol_and_chat() {
         "<atem:parameter name=\"code\">true</atem:parameter>"
         "<atem:parameter name=\"count\">42</atem:parameter>"
         "<atem:parameter name=\"mixed\">007</atem:parameter>"
+        "<atem:parameter name=\"ids\">[12,34]</atem:parameter>"
+        "<atem:parameter name=\"opt_ids\">42</atem:parameter>"
+        "<atem:parameter name=\"bounded\">7</atem:parameter>"
         "</atem:invoke>",
         "lookup_addr", nseq, &null_tools);
-    AXD_EXPECT(calls.size() == 1, "Nullable schema ATEM call parsed");
+    AXD_EXPECT(calls.size() == 1, "Nullable & composite union schema ATEM call parsed");
     const auto args = axd::server::JsonValue::parse(calls[0].arguments);
     AXD_EXPECT(args.find("zip")->is_string() && args.find("zip")->as_string() == "12345",
                "type:['string','null'] preserves '12345' as JSON string");
@@ -1065,17 +1212,30 @@ void test_openai_server_protocol_and_chat() {
     AXD_EXPECT(args.find("count")->is_number() && args.find("count")->is_int && args.find("count")->as_int64() == 42,
                "type:['integer','null'] coerces '42' to JSON integer");
     AXD_EXPECT(args.find("mixed")->is_string() && args.find("mixed")->as_string() == "007",
-               "Ambiguous declared union preserves raw string instead of coercing");
+               "Union allowing string (`string | integer`) preserves raw string '007'");
+    AXD_EXPECT(args.find("ids")->is_array() && args.find("ids")->arr.size() == 2 &&
+                   args.find("ids")->arr[0].as_int64() == 12 && args.find("ids")->arr[1].as_int64() == 34,
+               "Non-string composite union anyOf:[integer, array] coerces '[12,34]' to JSON array [12,34]");
+    AXD_EXPECT(args.find("opt_ids")->is_number() && args.find("opt_ids")->is_int &&
+                   args.find("opt_ids")->as_int64() == 42,
+               "Nullable non-string composite union anyOf:[integer, array, null] coerces '42' to JSON integer");
+    AXD_EXPECT(args.find("bounded")->is_number() && args.find("bounded")->is_int &&
+                   args.find("bounded")->as_int64() == 7,
+               "Explicit type:'integer' + untyped anyOf range refinement coerces '7' to JSON integer");
 
     const auto null_calls = axd::server::parse_atem_function_calls(
         "<atem:invoke name=\"lookup_addr\">"
         "<atem:parameter name=\"zip\">null</atem:parameter>"
         "<atem:parameter name=\"count\">null</atem:parameter>"
+        "<atem:parameter name=\"opt_ids\">null</atem:parameter>"
+        "<atem:parameter name=\"ids\">3.14</atem:parameter>"
         "</atem:invoke>",
         "lookup_addr", nseq, &null_tools);
     const auto nargs = axd::server::JsonValue::parse(null_calls[0].arguments);
-    AXD_EXPECT(nargs.find("zip")->is_null() && nargs.find("count")->is_null(),
+    AXD_EXPECT(nargs.find("zip")->is_null() && nargs.find("count")->is_null() && nargs.find("opt_ids")->is_null(),
                "Nullable ATEM parameters emit JSON null for literal 'null'");
+    AXD_EXPECT(nargs.find("ids")->is_string() && nargs.find("ids")->as_string() == "3.14",
+               "Non-string union anyOf:[integer, array] does NOT coerce mismatched float '3.14' into number");
   }
 
   // 7) P1 #7 Regression: `/v1/completions` prompt array validation (reject >1 or empty)

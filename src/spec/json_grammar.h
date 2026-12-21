@@ -146,6 +146,11 @@ class JsonSchemaGrammar {
 
   void push_node(JsonGrammarState& st, int idx) const;
   bool can_node_start_with_byte(int idx, uint8_t b, int depth = 0) const;
+  static size_t count_req_any_matched(const SchemaNode& sn, uint64_t seen_mask);
+  static bool obj_required_satisfied(const SchemaNode& sn, uint64_t seen_mask);
+  static bool can_complete_one_of(const SchemaNode& sn, uint64_t next_seen);
+  static uint64_t valid_next_key_mask(const SchemaNode& sn, uint64_t seen_mask);
+  static bool has_any_valid_next_key(const SchemaNode& sn, uint64_t seen_mask);
   const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   static std::string serialize_state(const JsonGrammarState& st);
 

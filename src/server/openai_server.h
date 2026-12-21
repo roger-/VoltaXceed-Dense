@@ -115,6 +115,11 @@ bool parse_tool_choice_policy(const JsonValue* tool_choice_val,
                               ToolCallPolicy& out,
                               std::string& err_out);
 
+bool validate_tool_choice_runtime_support(model::Family family,
+                                          const ToolCallPolicy& policy,
+                                          bool has_response_format,
+                                          std::string& err_out);
+
 struct ChatMessage {
   std::string role;
   std::string content;

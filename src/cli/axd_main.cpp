@@ -227,6 +227,7 @@ int cmd_plan(int argc, char** argv) {
     const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
     popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
     popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
+    popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
   }
 
   axd::model::DenseModelSpec mspec;
@@ -1145,6 +1146,7 @@ int cmd_run(int argc, char** argv) {
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
   popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
+  popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
   popts.vram_margin_mb_override = vram_margin_mb;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
@@ -1616,6 +1618,7 @@ int cmd_serve(int argc, char** argv) {
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
   popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
+  popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
   popts.vram_margin_mb_override = vram_margin_mb;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);

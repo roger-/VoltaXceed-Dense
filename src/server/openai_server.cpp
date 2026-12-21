@@ -916,10 +916,20 @@ std::string extract_xml_attr(std::string_view tag_attrs, std::string_view attr_n
   return {};
 }
 
+enum ParamTypeBits : uint8_t {
+  kParamTypeNull   = 1u << 0,
+  kParamTypeBool   = 1u << 1,
+  kParamTypeInt    = 1u << 2,
+  kParamTypeNumber = 1u << 3,
+  kParamTypeString = 1u << 4,
+  kParamTypeArray  = 1u << 5,
+  kParamTypeObject = 1u << 6,
+};
+
 struct ParamSchemaInfo {
   bool schema_declared = false;
-  std::string primary_type;  // unique non-null type, "null", or "" if unresolved/ambiguous
-  bool nullable = false;
+  uint8_t allowed_types = 0;  // bitmask of ParamTypeBits
+  bool has_unresolved = false;
 };
 
 const JsonValue* resolve_json_schema_ptr(const JsonValue& root, std::string_view ref) {
@@ -964,15 +974,14 @@ const JsonValue* resolve_json_schema_ptr(const JsonValue& root, std::string_view
 void collect_param_schema_types(const JsonValue& node,
                                 const JsonValue& root,
                                 int depth,
-                                std::vector<std::string>& non_null_types,
-                                bool& nullable,
+                                uint8_t& allowed_types,
                                 bool& has_unresolved) {
   if (depth > 16 || !node.is_object()) {
     has_unresolved = true;
     return;
   }
   if (const JsonValue* nb = node.find("nullable"); nb && nb->is_bool() && nb->b) {
-    nullable = true;
+    allowed_types |= kParamTypeNull;
   }
   if (const JsonValue* refv = node.find("$ref"); refv && refv->is_string()) {
     const JsonValue* target = resolve_json_schema_ptr(root, refv->str);
@@ -980,57 +989,66 @@ void collect_param_schema_types(const JsonValue& node,
       has_unresolved = true;
       return;
     }
-    collect_param_schema_types(*target, root, depth + 1, non_null_types, nullable, has_unresolved);
+    collect_param_schema_types(*target, root, depth + 1, allowed_types, has_unresolved);
     return;
   }
 
-  auto add_type = [&](const std::string& t) {
-    if (t == "null") {
-      nullable = true;
-      return;
-    }
-    if (std::find(non_null_types.begin(), non_null_types.end(), t) == non_null_types.end()) {
-      non_null_types.push_back(t);
-    }
+  auto add_type = [&](std::string_view t) {
+    if (t == "null") allowed_types |= kParamTypeNull;
+    else if (t == "boolean") allowed_types |= kParamTypeBool;
+    else if (t == "integer") allowed_types |= kParamTypeInt;
+    else if (t == "number") allowed_types |= kParamTypeNumber;
+    else if (t == "string") allowed_types |= kParamTypeString;
+    else if (t == "array") allowed_types |= kParamTypeArray;
+    else if (t == "object") allowed_types |= kParamTypeObject;
+    else has_unresolved = true;
   };
 
   bool recognized_any = false;
+  bool has_explicit_type = false;
   if (const JsonValue* tp = node.find("type")) {
     recognized_any = true;
     if (tp->is_string()) {
       add_type(tp->str);
+      has_explicit_type = true;
     } else if (tp->is_array() && !tp->arr.empty()) {
       for (const auto& elem : tp->arr) {
         if (elem.is_string()) add_type(elem.str);
         else has_unresolved = true;
       }
+      has_explicit_type = true;
     } else {
       has_unresolved = true;
     }
   }
 
-  const JsonValue* ukw = node.find("anyOf");
-  if (!ukw) ukw = node.find("oneOf");
-  if (ukw) {
-    recognized_any = true;
-    if (ukw->is_array() && !ukw->arr.empty()) {
-      for (const auto& sub : ukw->arr) {
-        collect_param_schema_types(sub, root, depth + 1, non_null_types, nullable, has_unresolved);
+  // In JSON Schema, sibling `type` + `anyOf`/`oneOf` is an intersection (`type` already bounds the
+  // allowed JSON kinds); only collect union types from `anyOf`/`oneOf` when `type` is absent so
+  // untyped refinement branches (e.g. `{"minimum": 0}`) do not falsely mark the type unresolved.
+  if (!has_explicit_type) {
+    for (const char* ukey : {"anyOf", "oneOf"}) {
+      if (const JsonValue* ukw = node.find(ukey)) {
+        recognized_any = true;
+        if (ukw->is_array() && !ukw->arr.empty()) {
+          for (const auto& sub : ukw->arr) {
+            collect_param_schema_types(sub, root, depth + 1, allowed_types, has_unresolved);
+          }
+        } else {
+          has_unresolved = true;
+        }
       }
-    } else {
-      has_unresolved = true;
     }
   }
 
   if (!recognized_any) {
     auto add_val_kind = [&](const JsonValue& v) {
       switch (v.kind) {
-        case JsonValue::Kind::Null: nullable = true; break;
-        case JsonValue::Kind::Bool: add_type("boolean"); break;
-        case JsonValue::Kind::Number: add_type(v.is_int ? "integer" : "number"); break;
-        case JsonValue::Kind::String: add_type("string"); break;
-        case JsonValue::Kind::Array: add_type("array"); break;
-        case JsonValue::Kind::Object: add_type("object"); break;
+        case JsonValue::Kind::Null: allowed_types |= kParamTypeNull; break;
+        case JsonValue::Kind::Bool: allowed_types |= kParamTypeBool; break;
+        case JsonValue::Kind::Number: allowed_types |= (v.is_int ? kParamTypeInt : kParamTypeNumber); break;
+        case JsonValue::Kind::String: allowed_types |= kParamTypeString; break;
+        case JsonValue::Kind::Array: allowed_types |= kParamTypeArray; break;
+        case JsonValue::Kind::Object: allowed_types |= kParamTypeObject; break;
       }
     };
     if (const JsonValue* cv = node.find("const")) {
@@ -1039,6 +1057,15 @@ void collect_param_schema_types(const JsonValue& node,
     } else if (const JsonValue* ev = node.find("enum"); ev && ev->is_array() && !ev->arr.empty()) {
       recognized_any = true;
       for (const auto& elem : ev->arr) add_val_kind(elem);
+    } else if (const JsonValue* aov = node.find("allOf"); aov && aov->is_array() && aov->arr.size() == 1) {
+      recognized_any = true;
+      collect_param_schema_types(aov->arr[0], root, depth + 1, allowed_types, has_unresolved);
+    } else if (node.find("properties") || node.find("additionalProperties") || node.find("required")) {
+      recognized_any = true;
+      allowed_types |= kParamTypeObject;
+    } else if (node.find("items") || node.find("prefixItems")) {
+      recognized_any = true;
+      allowed_types |= kParamTypeArray;
     }
   }
 
@@ -1061,21 +1088,7 @@ ParamSchemaInfo lookup_param_schema_info(const std::vector<ToolDef>* tools,
       const JsonValue* pdef = props->find(param_name);
       if (!pdef || !pdef->is_object()) return info;
       info.schema_declared = true;
-      std::vector<std::string> non_null_types;
-      bool has_unresolved = false;
-      collect_param_schema_types(*pdef, schema, 0, non_null_types, info.nullable, has_unresolved);
-      if (non_null_types.size() == 2 &&
-          std::find(non_null_types.begin(), non_null_types.end(), "integer") != non_null_types.end() &&
-          std::find(non_null_types.begin(), non_null_types.end(), "number") != non_null_types.end()) {
-        non_null_types = {"number"};
-      }
-      if (!has_unresolved) {
-        if (non_null_types.size() == 1) {
-          info.primary_type = non_null_types[0];
-        } else if (non_null_types.empty() && info.nullable) {
-          info.primary_type = "null";
-        }
-      }
+      collect_param_schema_types(*pdef, schema, 0, info.allowed_types, info.has_unresolved);
     } catch (...) {
     }
     break;
@@ -1091,59 +1104,46 @@ JsonValue coerce_atem_param_value(std::string_view raw_val, const ParamSchemaInf
     v.str.assign(s);
     return v;
   };
-  if (info.nullable && trimmed == "null") {
+  if ((info.allowed_types & kParamTypeNull) != 0 && trimmed == "null") {
     return JsonValue{};
   }
-  if (info.primary_type == "null") {
-    return (trimmed == "null") ? JsonValue{} : make_str(raw_val);
-  }
-  if (info.primary_type == "string") {
-    return make_str(raw_val);
-  }
-  if (info.primary_type == "boolean") {
-    if (trimmed == "true") {
-      JsonValue v; v.kind = JsonValue::Kind::Bool; v.b = true; return v;
-    }
-    if (trimmed == "false") {
-      JsonValue v; v.kind = JsonValue::Kind::Bool; v.b = false; return v;
-    }
-    return make_str(raw_val);
-  }
-  if (info.primary_type == "integer") {
-    try {
-      JsonValue parsed = JsonValue::parse(trimmed);
-      if (parsed.is_number() && parsed.is_int) return parsed;
-    } catch (...) {
-    }
-    return make_str(raw_val);
-  }
-  if (info.primary_type == "number") {
-    try {
-      JsonValue parsed = JsonValue::parse(trimmed);
-      if (parsed.is_number()) return parsed;
-    } catch (...) {
-    }
-    return make_str(raw_val);
-  }
-  if (info.primary_type == "object") {
-    try {
-      JsonValue parsed = JsonValue::parse(trimmed);
-      if (parsed.is_object()) return parsed;
-    } catch (...) {
-    }
-    return make_str(raw_val);
-  }
-  if (info.primary_type == "array") {
-    try {
-      JsonValue parsed = JsonValue::parse(trimmed);
-      if (parsed.is_array()) return parsed;
-    } catch (...) {
-    }
-    return make_str(raw_val);
-  }
-  // If the parameter is declared in the tool's JSON Schema but its union/type is ambiguous or
-  // unresolved, preserve the raw string rather than speculatively coercing identifiers/zip codes.
   if (info.schema_declared) {
+    // If string is allowed (including ["string","null"] or anyOf:[string, integer]) OR the declared
+    // schema has unresolved/empty type constraints, preserve the raw string so numeric/boolean-looking
+    // strings (ZIP codes "12345", identifiers "007", literal "true") are never silently corrupted.
+    if ((info.allowed_types & kParamTypeString) != 0 || info.has_unresolved || info.allowed_types == 0) {
+      return make_str(raw_val);
+    }
+    // String is explicitly disallowed by the schema (e.g. integer, boolean, or anyOf:[integer, array]):
+    // parse as JSON and accept any value matching an allowed_types bit.
+    if ((info.allowed_types & kParamTypeBool) != 0) {
+      if (trimmed == "true") {
+        JsonValue v;
+        v.kind = JsonValue::Kind::Bool;
+        v.b = true;
+        return v;
+      }
+      if (trimmed == "false") {
+        JsonValue v;
+        v.kind = JsonValue::Kind::Bool;
+        v.b = false;
+        return v;
+      }
+    }
+    if (!trimmed.empty()) {
+      try {
+        JsonValue parsed = JsonValue::parse(trimmed);
+        if (parsed.is_null() && (info.allowed_types & kParamTypeNull) != 0) return parsed;
+        if (parsed.is_bool() && (info.allowed_types & kParamTypeBool) != 0) return parsed;
+        if (parsed.is_number()) {
+          if ((info.allowed_types & kParamTypeNumber) != 0) return parsed;
+          if ((info.allowed_types & kParamTypeInt) != 0 && parsed.is_int) return parsed;
+        }
+        if (parsed.is_array() && (info.allowed_types & kParamTypeArray) != 0) return parsed;
+        if (parsed.is_object() && (info.allowed_types & kParamTypeObject) != 0) return parsed;
+      } catch (...) {
+      }
+    }
     return make_str(raw_val);
   }
   // Untyped / schema-free smart coercion:
@@ -1411,6 +1411,23 @@ bool parse_tool_choice_policy(const JsonValue* tool_choice_val,
 
   err_out = "'tool_choice' must be a string ('none'|'auto'|'required') or function object";
   return false;
+}
+
+bool validate_tool_choice_runtime_support(model::Family family,
+                                          const ToolCallPolicy& policy,
+                                          bool has_response_format,
+                                          std::string& err_out) {
+  err_out.clear();
+  if (!policy.requires_tool_call()) return true;
+  if (family != model::Family::MuseGlimmer) {
+    err_out = "tool_choice 'required' or specific function is only supported for Muse-Glimmer models";
+    return false;
+  }
+  if (has_response_format) {
+    err_out = "combining response_format with required or specific-function tool_choice is not supported";
+    return false;
+  }
+  return true;
 }
 
 std::vector<ToolCall> parse_atem_function_calls(std::string_view body,
@@ -3592,6 +3609,14 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   }
 
   const bool has_json_schema = !schema_json.empty();
+  {
+    std::string tc_runtime_err;
+    if (!validate_tool_choice_runtime_support(
+            target_.spec().family, tool_policy, has_json_schema, tc_runtime_err)) {
+      send_json_error(csock, 400, "Bad Request", tc_runtime_err, cors_origin);
+      return;
+    }
+  }
   if (is_muse && !explicit_thinking && !has_json_schema) {
     enable_thinking = should_use_muse_thinking_auto(messages, /*has_json_schema=*/false);
   }

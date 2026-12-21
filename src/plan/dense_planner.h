@@ -43,6 +43,7 @@ struct PlanOptions {
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   uint64_t mmproj_vram_bytes = 0;                      // Mandatory pre-FFN Vision Encoder VRAM reserve
   uint64_t mmproj_optional_vram_bytes = 0;             // Optional Vision Encoder VRAM claimed from spare VRAM AFTER text FFN
+  uint64_t mmproj_offload_activation_bytes = 0;        // Extra transient vision activation headroom reserved before FFN when text already offloads
   uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Physical GDDR6 guard above WDDM eviction watermark!
   int64_t vram_margin_mb_override = -1;                // >= 0 overrides default WDDM/TCC safety margin (MiB)
   bool enable_pcie_dma_overlap = true;
@@ -108,9 +109,10 @@ struct SplitPlan {
 };
 
 struct VisionVramBudget {
-  uint64_t mandatory_vram_bytes = 0;  // Reserved BEFORE text FFN placement
-  uint64_t optional_vram_bytes = 0;   // Claimed AFTER text FFN placement (auto/hybrid spare VRAM)
-  uint64_t post_engine_reserve = 0;   // Passed to EngineConfig::reserved_vram_after_engine
+  uint64_t mandatory_vram_bytes = 0;        // Reserved BEFORE text FFN placement
+  uint64_t optional_vram_bytes = 0;         // Claimed AFTER text FFN placement (auto/hybrid spare VRAM)
+  uint64_t offload_activation_bytes = 0;    // Added BEFORE text FFN placement whenever text FFN already offloads
+  uint64_t post_engine_reserve = 0;         // Passed to EngineConfig::reserved_vram_after_engine
 };
 
 VisionVramBudget estimate_vision_vram_budget(uint64_t mmproj_file_bytes,

@@ -112,6 +112,7 @@ VisionVramBudget estimate_vision_vram_budget(uint64_t mmproj_file_bytes,
     if (n_pin == 0) {
       out.mandatory_vram_bytes = stream_mandatory;
       out.optional_vram_bytes = 0;
+      out.offload_activation_bytes = kVisionActPeakBytes;
       out.post_engine_reserve = stream_mandatory + kVisionActPeakBytes;
       return out;
     }
@@ -120,19 +121,22 @@ VisionVramBudget estimate_vision_vram_budget(uint64_t mmproj_file_bytes,
     const uint64_t pp_w = (n_pin < n_layers) ? pingpong_2 : 0ull;
     out.mandatory_vram_bytes = fixed_w + pinned_w + pp_w + kVisionScratchBytes + kVisionActMinBytes;
     out.optional_vram_bytes = 0;
-    out.post_engine_reserve = out.mandatory_vram_bytes + (kVisionActPeakBytes - kVisionActMinBytes);
+    out.offload_activation_bytes = kVisionActPeakBytes - kVisionActMinBytes;
+    out.post_engine_reserve = out.mandatory_vram_bytes + out.offload_activation_bytes;
     return out;
   }
 
   if (mode == vision::VisionOffloadMode::Vram) {
     out.mandatory_vram_bytes = full_need;
     out.optional_vram_bytes = 0;
+    out.offload_activation_bytes = 0;
     out.post_engine_reserve = full_need;
     return out;
   }
   if (mode == vision::VisionOffloadMode::Stream) {
     out.mandatory_vram_bytes = stream_mandatory;
     out.optional_vram_bytes = 0;
+    out.offload_activation_bytes = kVisionActPeakBytes;
     out.post_engine_reserve = stream_mandatory + kVisionActPeakBytes;
     return out;
   }
@@ -140,8 +144,11 @@ VisionVramBudget estimate_vision_vram_budget(uint64_t mmproj_file_bytes,
   // Auto or Hybrid: reserve only the minimal mandatory streaming baseline ahead of text FFN
   // placement (preserving 0% text FFN eviction on tight 16GB GPUs), and claim optional vision
   // layer VRAM strictly from spare budget remaining AFTER text + DFlash + KV are placed.
+  // When text FFN already requires CPU/DMA offloading, `offload_activation_bytes` is reserved
+  // ahead of FFN placement so 1792x1792 4096-token image activations never OOM.
   out.mandatory_vram_bytes = stream_mandatory;
   out.optional_vram_bytes = (full_need > stream_mandatory) ? (full_need - stream_mandatory) : 0ull;
+  out.offload_activation_bytes = kVisionActPeakBytes;
   out.post_engine_reserve = full_need;
   return out;
 }
@@ -372,6 +379,19 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes + p.mmproj_vram_bytes +
                                    m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
+
+  // When text FFN already requires CPU/DMA offloading (`!fits_all_vram`), reserve the transient vision
+  // activation peak (`opts.mmproj_offload_activation_bytes`) ahead of text FFN placement inside
+  // `usable_vram_budget` so greedy FFN allocation never starves streaming/hybrid 1792x1792 vision encodes
+  // (independent of `--vram-margin-mb` or WDDM compositor margin). When text fits 100% in VRAM
+  // (`fits_all_vram == true`), preserve 0% text FFN offload and claim optional vision VRAM afterward.
+  uint64_t mmproj_opt_rem = opts.mmproj_optional_vram_bytes;
+  if (!fits_all_vram && opts.mmproj_offload_activation_bytes > 0) {
+    p.mmproj_vram_bytes += opts.mmproj_offload_activation_bytes;
+    mmproj_opt_rem = (mmproj_opt_rem > opts.mmproj_offload_activation_bytes)
+                         ? (mmproj_opt_rem - opts.mmproj_offload_activation_bytes)
+                         : 0ull;
+  }
 
   // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
   p.dma_pingpong_vram_bytes = (!fits_all_vram) ? std::min<uint64_t>(360ull * 1024 * 1024, max_l_ffn * 3 + 16ull * 1024 * 1024) : 0ull;
@@ -612,8 +632,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   // Claim optional Vision Encoder VRAM (auto/hybrid mode) purely from spare VRAM remaining AFTER text FFN placement.
-  if (opts.mmproj_optional_vram_bytes > 0 && rem_vram > 0) {
-    const uint64_t extra_mm = std::min(rem_vram, opts.mmproj_optional_vram_bytes);
+  if (mmproj_opt_rem > 0 && rem_vram > 0) {
+    const uint64_t extra_mm = std::min(rem_vram, mmproj_opt_rem);
     p.mmproj_vram_bytes += extra_mm;
     rem_vram -= extra_mm;
   }
