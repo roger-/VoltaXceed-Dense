@@ -40,7 +40,9 @@ struct PlanOptions {
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
+  uint64_t mmproj_vram_bytes = 0;                      // Optional Vision Encoder mmproj weights + activation peak
   uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Physical GDDR6 guard above WDDM eviction watermark!
+  int64_t vram_margin_mb_override = -1;                // >= 0 overrides default WDDM/TCC safety margin (MiB)
   bool enable_pcie_dma_overlap = true;
   bool enable_cpu_avx2_overlap = true;
   // Runtime GeGLU Gate-Driven Sparsity on CPU-spilled FFN neurons (`0.0` = 100% dense lossless; e.g. `0.60` = skip 60% near-zero GeGLU channels -> keep top 40% active!):
@@ -71,6 +73,7 @@ struct SplitPlan {
   uint64_t workspace_vram_bytes = 0;
   uint64_t dma_pingpong_vram_bytes = 0;
   uint64_t drafter_vram_bytes = 0;
+  uint64_t mmproj_vram_bytes = 0;
 
   uint64_t pinned_attn_vram_bytes = 0;
   uint64_t pinned_head_vram_bytes = 0;

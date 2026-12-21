@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <queue>
 #include <unordered_map>
 
@@ -97,23 +98,121 @@ const Gpt2ByteTables& gpt2_tables() {
   return t;
 }
 
-size_t utf8_valid_prefix(std::string_view s) {
-  size_t n = s.size();
-  if (n == 0) return 0;
-  size_t i = n;
-  while (i > 0 && (n - i) < 4 && (static_cast<uint8_t>(s[i - 1]) & 0xC0u) == 0x80u) {
-    --i;
+// Consumes valid UTF-8 prefixes from `pending`, replacing any ill-formed bytes (stray continuations,
+// overlong encodings, UTF-16 surrogates, out-of-range lead bytes, and truncated trailing sequences on flush)
+// with UTF-8 U+FFFD (`\xEF\xBF\xBD`) per Unicode Table 3-7 maximal-subpart rules.
+std::string consume_utf8_streaming(std::string& pending, bool flush_incomplete) {
+  std::string out;
+  const size_t n = pending.size();
+  if (n == 0) return out;
+  out.reserve(n);
+
+  size_t i = 0;
+  while (i < n) {
+    const uint8_t b0 = static_cast<uint8_t>(pending[i]);
+    if (b0 < 0x80u) {
+      out.push_back(static_cast<char>(b0));
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1 >= n) {
+        if (!flush_incomplete) break;
+        out += "\xEF\xBF\xBD";
+        i = n;
+        break;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+      if (b1 >= 0x80u && b1 <= 0xBFu) {
+        out.append(pending.data() + i, 2);
+        i += 2;
+      } else {
+        out += "\xEF\xBF\xBD";
+        ++i;
+      }
+      continue;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      const uint8_t b1_min = (b0 == 0xE0u) ? 0xA0u : 0x80u;
+      const uint8_t b1_max = (b0 == 0xEDu) ? 0x9Fu : 0xBFu;
+      if (i + 1 >= n) {
+        if (!flush_incomplete) break;
+        out += "\xEF\xBF\xBD";
+        i = n;
+        break;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+      if (b1 < b1_min || b1 > b1_max) {
+        out += "\xEF\xBF\xBD";
+        ++i;
+        continue;
+      }
+      if (i + 2 >= n) {
+        if (!flush_incomplete) break;
+        out += "\xEF\xBF\xBD";
+        i = n;
+        break;
+      }
+      const uint8_t b2 = static_cast<uint8_t>(pending[i + 2]);
+      if (b2 < 0x80u || b2 > 0xBFu) {
+        out += "\xEF\xBF\xBD";
+        i += 2;
+        continue;
+      }
+      out.append(pending.data() + i, 3);
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      const uint8_t b1_min = (b0 == 0xF0u) ? 0x90u : 0x80u;
+      const uint8_t b1_max = (b0 == 0xF4u) ? 0x8Fu : 0xBFu;
+      if (i + 1 >= n) {
+        if (!flush_incomplete) break;
+        out += "\xEF\xBF\xBD";
+        i = n;
+        break;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+      if (b1 < b1_min || b1 > b1_max) {
+        out += "\xEF\xBF\xBD";
+        ++i;
+        continue;
+      }
+      if (i + 2 >= n) {
+        if (!flush_incomplete) break;
+        out += "\xEF\xBF\xBD";
+        i = n;
+        break;
+      }
+      const uint8_t b2 = static_cast<uint8_t>(pending[i + 2]);
+      if (b2 < 0x80u || b2 > 0xBFu) {
+        out += "\xEF\xBF\xBD";
+        i += 2;
+        continue;
+      }
+      if (i + 3 >= n) {
+        if (!flush_incomplete) break;
+        out += "\xEF\xBF\xBD";
+        i = n;
+        break;
+      }
+      const uint8_t b3 = static_cast<uint8_t>(pending[i + 3]);
+      if (b3 < 0x80u || b3 > 0xBFu) {
+        out += "\xEF\xBF\xBD";
+        i += 3;
+        continue;
+      }
+      out.append(pending.data() + i, 4);
+      i += 4;
+      continue;
+    }
+    // Stray continuation (0x80..0xBF), overlong lead (0xC0..0xC1), or invalid lead (0xF5..0xFF).
+    out += "\xEF\xBF\xBD";
+    ++i;
   }
-  if (i == 0) return n;
-  const uint8_t lead = static_cast<uint8_t>(s[i - 1]);
-  size_t need = 1;
-  if (lead < 0x80u) need = 1;
-  else if ((lead & 0xE0u) == 0xC0u) need = 2;
-  else if ((lead & 0xF0u) == 0xE0u) need = 3;
-  else if ((lead & 0xF8u) == 0xF0u) need = 4;
-  else return n;
-  const size_t have = n - (i - 1);
-  return (have < need) ? (i - 1) : n;
+
+  pending.erase(0, i);
+  return out;
 }
 
 int parse_hex_byte_token(std::string_view tok) {
@@ -175,15 +274,19 @@ struct Tokenizer::Impl {
   bool is_gpt2 = false;
   bool is_o200k = false;  // Llama-4 / Muse-Glimmer 200K+ Byte-BPE (`\p{N}{1,3}` + `\s+(?!\S)` pre-tokenizer)
   std::unordered_map<std::string, int32_t> tok2id;
+  std::unordered_map<std::string, int32_t> special2id;
   std::unordered_map<std::string, int32_t> merge_rank;
   std::array<int32_t, 256> byte_tok_id;
   std::vector<std::string> decoded_bytes;
   std::vector<std::pair<std::string, int32_t>> specials;  // sorted longest-first
+  std::array<std::vector<size_t>, 256> specials_by_first_byte;
+  std::array<uint8_t, 256> special_first_byte_mask{};
 
   explicit Impl(VocabConfig c) : cfg(std::move(c)) {
     is_gpt2 = (cfg.model == "gpt2");
     is_o200k = is_gpt2 && (cfg.tokens.size() >= 195000);
     byte_tok_id.fill(-1);
+    special_first_byte_mask.fill(0);
     if (cfg.types.size() < cfg.tokens.size()) {
       cfg.types.resize(cfg.tokens.size(), kTokNormal);
     }
@@ -207,7 +310,12 @@ struct Tokenizer::Impl {
       }
 
       if (tp == kTokControl || tp == kTokUserDefined) {
-        if (!t.empty()) specials.emplace_back(t, id);
+        if (!t.empty()) {
+          if (!special2id.count(t)) special2id[t] = id;
+          if (!t.starts_with("<unused") && !t.starts_with("<|reserved_special_token_")) {
+            specials.emplace_back(t, id);
+          }
+        }
         decoded_bytes[i] = t;
         continue;
       }
@@ -255,6 +363,11 @@ struct Tokenizer::Impl {
 
     std::sort(specials.begin(), specials.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    for (size_t idx = 0; idx < specials.size(); ++idx) {
+      const uint8_t b0 = static_cast<uint8_t>(specials[idx].first[0]);
+      specials_by_first_byte[b0].push_back(idx);
+      special_first_byte_mask[b0] = 1;
+    }
   }
 
   void encode_spm_segment(std::string_view seg, bool prepend_space, std::vector<int32_t>& out) const {
@@ -358,35 +471,99 @@ struct Tokenizer::Impl {
   void encode_gpt2_piece(std::string_view piece, std::vector<int32_t>& out) const {
     if (piece.empty()) return;
     const auto& gt = gpt2_tables();
-    std::vector<std::string> word;
-    word.reserve(piece.size());
-    for (char ch : piece) {
-      word.push_back(gt.b2u[static_cast<uint8_t>(ch)]);
-    }
-    while (word.size() > 1) {
-      int best_idx = -1;
-      int32_t best_rank = INT32_MAX;
-      for (int i = 0; i + 1 < static_cast<int>(word.size()); ++i) {
-        std::string key = word[i];
-        key.push_back(' ');
-        key.append(word[i + 1]);
-        auto it = merge_rank.find(key);
-        if (it != merge_rank.end() && it->second < best_rank) {
-          best_rank = it->second;
-          best_idx = i;
-        }
+
+    if (piece.size() == 1) {
+      const uint8_t b = static_cast<uint8_t>(piece[0]);
+      auto it = tok2id.find(gt.b2u[b]);
+      if (it != tok2id.end()) {
+        out.push_back(it->second);
+      } else if (byte_tok_id[b] >= 0) {
+        out.push_back(byte_tok_id[b]);
       }
-      if (best_idx < 0) break;
-      word[best_idx].append(word[best_idx + 1]);
-      word.erase(word.begin() + best_idx + 1);
+      return;
     }
-    for (const auto& w : word) {
-      auto it = tok2id.find(w);
+
+    // O(L log L) doubly-linked-list + min-heap BPE merge (avoids O(L^2) stalls on huge contiguous runs).
+    struct Sym {
+      size_t pos;
+      size_t len;
+      size_t raw_pos;
+      size_t raw_len;
+      int prev;
+      int next;
+    };
+    std::string mapped;
+    mapped.reserve(piece.size() * 2);
+    std::vector<Sym> syms;
+    syms.reserve(piece.size());
+    for (size_t i = 0; i < piece.size(); ++i) {
+      const std::string& u = gt.b2u[static_cast<uint8_t>(piece[i])];
+      const size_t start = mapped.size();
+      mapped.append(u);
+      const int idx = static_cast<int>(syms.size());
+      syms.push_back(Sym{start, u.size(), i, 1, idx - 1, idx + 1});
+    }
+    syms.back().next = -1;
+
+    struct MergeCand {
+      int32_t rank;
+      int left;
+      int right;
+      size_t combined_len;
+      bool operator>(const MergeCand& o) const {
+        if (rank != o.rank) return rank > o.rank;
+        return left > o.left;  // leftmost tie-breaker matches left-to-right scan
+      }
+    };
+    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq;
+    std::string key;
+    key.reserve(64);
+
+    auto try_push = [&](int l, int r) {
+      if (l < 0 || r < 0) return;
+      if (syms[l].len == 0 || syms[r].len == 0) return;
+      key.clear();
+      key.append(mapped.data() + syms[l].pos, syms[l].len);
+      key.push_back(' ');
+      key.append(mapped.data() + syms[r].pos, syms[r].len);
+      auto it = merge_rank.find(key);
+      if (it != merge_rank.end()) {
+        pq.push(MergeCand{it->second, l, r, syms[l].len + syms[r].len});
+      }
+    };
+
+    for (int i = 0; i + 1 < static_cast<int>(syms.size()); ++i) {
+      try_push(i, i + 1);
+    }
+
+    while (!pq.empty()) {
+      const MergeCand top = pq.top();
+      pq.pop();
+      if (syms[top.left].len == 0 || syms[top.right].len == 0) continue;
+      if (syms[top.left].next != top.right) continue;
+      if (syms[top.left].len + syms[top.right].len != top.combined_len) continue;
+
+      syms[top.left].len += syms[top.right].len;
+      syms[top.left].raw_len += syms[top.right].raw_len;
+      syms[top.right].len = 0;
+      const int nxt = syms[top.right].next;
+      syms[top.left].next = nxt;
+      if (nxt >= 0) syms[nxt].prev = top.left;
+
+      try_push(syms[top.left].prev, top.left);
+      try_push(top.left, syms[top.left].next);
+    }
+
+    std::string sym_str;
+    for (int cur = 0; cur >= 0; cur = syms[cur].next) {
+      if (syms[cur].len == 0) continue;
+      sym_str.assign(mapped.data() + syms[cur].pos, syms[cur].len);
+      auto it = tok2id.find(sym_str);
       if (it != tok2id.end()) {
         out.push_back(it->second);
       } else {
-        for (char ch : w) {
-          const uint8_t b = static_cast<uint8_t>(ch);
+        for (size_t k = 0; k < syms[cur].raw_len; ++k) {
+          const uint8_t b = static_cast<uint8_t>(piece[syms[cur].raw_pos + k]);
           if (byte_tok_id[b] >= 0) out.push_back(byte_tok_id[b]);
         }
       }
@@ -603,16 +780,21 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos_overr
     size_t best_len = 0;
     int32_t best_id = -1;
     if (parse_special && !impl_->specials.empty()) {
-      for (const auto& [sp, sid] : impl_->specials) {
-        if (sp.starts_with("<unused") || sp.starts_with("<|reserved_special_token_")) continue;
-        const size_t found = text.find(sp, pos);
-        if (found != std::string_view::npos) {
-          if (found < best_pos || (found == best_pos && sp.size() > best_len)) {
-            best_pos = found;
+      for (size_t i = pos; i < text.size(); ++i) {
+        const uint8_t b0 = static_cast<uint8_t>(text[i]);
+        if (!impl_->special_first_byte_mask[b0]) continue;
+        const std::string_view tail = text.substr(i);
+        // Each first-byte bucket preserves longest-first order, so the first match at `i` is optimal.
+        for (size_t sidx : impl_->specials_by_first_byte[b0]) {
+          const auto& [sp, sid] = impl_->specials[sidx];
+          if (tail.starts_with(sp)) {
+            best_pos = i;
             best_len = sp.size();
             best_id = sid;
+            break;
           }
         }
+        if (best_pos != std::string_view::npos) break;
       }
     }
 
@@ -664,22 +846,21 @@ bool Tokenizer::is_special(int32_t id) const {
   const int32_t tp = impl_->cfg.types[id];
   return tp == kTokControl || tp == kTokUserDefined;
 }
+int32_t Tokenizer::find_special_token_id(std::string_view text) const {
+  if (text.empty()) return -1;
+  auto it = impl_->special2id.find(std::string(text));
+  return (it != impl_->special2id.end()) ? it->second : -1;
+}
 const VocabConfig& Tokenizer::config() const { return impl_->cfg; }
 
 std::string StreamDecoder::push(int32_t id, bool skip_special) {
   if (skip_special && tok_.is_special(id)) return {};
   pending_.append(tok_.token_to_bytes(id));
-  const size_t ready = utf8_valid_prefix(pending_);
-  if (ready == 0) return {};
-  std::string chunk = pending_.substr(0, ready);
-  pending_.erase(0, ready);
-  return chunk;
+  return consume_utf8_streaming(pending_, /*flush_incomplete=*/false);
 }
 
 std::string StreamDecoder::flush() {
-  std::string rem = std::move(pending_);
-  pending_.clear();
-  return rem;
+  return consume_utf8_streaming(pending_, /*flush_incomplete=*/true);
 }
 
 }  // namespace axd::tok

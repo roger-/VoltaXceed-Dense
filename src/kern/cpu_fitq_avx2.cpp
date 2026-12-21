@@ -439,9 +439,10 @@ inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
 // Features:
 //   1. `kBTile = 16` (`2 KB` weight tile + `8 KB` activation tile = `10 KB < 32 KB` L1D cache!) so `w_s8_row` NEVER
 //      thrashes out of L1D cache across `r0 = 0, 4, 8, 12` even when `ncols = 15,872` at `M = 16`!
-//   2. For `TYPE != kFITQ_T5` (`kBiasInt <= 30`, `u8 = w_s8 + kBiasInt in [0..59]`), uses direct unsigned-by-signed
-//      `vpmaddubsw` + paired `vpaddw` (`4 * 59 * 127 = 29,972 <= 32,767`!), eliminating 100% of `vpsignb` & `vpabsb`
-//      and 50% of `vpmaddwd` on Zen+ 128-bit AVX2 pipes with strict `M = 1` vs `M = 16` `0.0` bit-invariance!
+//   2. For `Tr::kBiasInt <= 30` (`FITQ_T3P5`, `FITQ_T4`, where `u8 = w_s8 + kBiasInt in [0..59]`), uses direct
+//      unsigned-by-signed `vpmaddubsw` + paired `vpaddw` (`4 * 59 * 127 = 29,972 <= 32,767`!), eliminating 100% of
+//      `vpsignb` & `vpabsb` and 50% of `vpmaddwd` on Zen+ 128-bit AVX2 pipes with strict `M = 1` vs `M = 16` `0.0`
+//      bit-invariance (whereas `FITQ_T2`/`T2P5`/`T3`/`T5` have `kBiasInt >= 114` and use the overflow-safe `abs`/`sign` path).
 template <int TYPE>
 inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* w_d_row, int nb,
                                            const int8_t* x_q8, int ncols,
@@ -452,7 +453,7 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
   constexpr int kBTile = 16;
   const __m256i ones16 = _mm256_set1_epi16(1);
   const __m256i v_bias8 = _mm256_set1_epi8(static_cast<char>(Tr::kBiasInt));
-  const bool use_fast_u8 = (TYPE != vx::quant::fitq::kFITQ_T5) && (x_qsum != nullptr);
+  const bool use_fast_u8 = (Tr::kBiasInt <= 30) && (x_qsum != nullptr);
 
   float sum_f[16] = {};
   float c_f[16] = {};
@@ -1019,7 +1020,8 @@ void fitq_sparse_geglu_range_avx2(const uint8_t* up_base, const uint8_t* down_T_
                                   bool exact_fp32,
                                   const int8_t* x_q8, const float* x_d8,
                                   const float* x_rot, const float* x_sum,
-                                  int M, float* y_rot_thread) {
+                                  int M, float* y_rot_thread,
+                                  bool accumulate_y = false) {
   const int nb = n_embd / 128;
   using Tr = vx::quant::fitq::Traits<TYPE>;
   // Tile by `m0 += 4` (`<= 84 KB` `y_sub` working set < `512 KB` private L2 cache per Zen+ physical core, matching
@@ -1027,7 +1029,9 @@ void fitq_sparse_geglu_range_avx2(const uint8_t* up_base, const uint8_t* down_T_
   for (int m0 = 0; m0 < M; m0 += 4) {
     const int mn = std::min(4, M - m0);
     float* y_sub = y_rot_thread + static_cast<size_t>(m0) * n_embd;
-    std::memset(y_sub, 0, static_cast<size_t>(mn) * n_embd * sizeof(float));
+    if (!accumulate_y) {
+      std::memset(y_sub, 0, static_cast<size_t>(mn) * n_embd * sizeof(float));
+    }
 
     const size_t bias_elems = static_cast<size_t>(mn) * nb;
     alignas(32) float bias_stack[512];
@@ -1343,6 +1347,14 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
     }
   }
   num_threads_ = std::max(1, num_threads);
+  // Guarantee 1 <= num_stripes() <= num_threads_ so every NUMA stripe receives >= 1 worker thread
+  // (prevents silently skipping stripes on multi-socket / NPS4 servers when caller requests fewer threads than NUMA nodes).
+  if (static_cast<int>(stripe_nodes_.size()) > num_threads_) {
+    stripe_nodes_.resize(static_cast<size_t>(num_threads_));
+    stripe_cpus.resize(static_cast<size_t>(num_threads_));
+    total_matched_cores = 0;
+    for (const auto& v : stripe_cpus) total_matched_cores += static_cast<int>(v.size());
+  }
 
   // Assign each worker thread to a NUMA stripe proportionally & round-robin across stripes so small `num_threads` stays balanced.
   std::vector<vx::platform::LogicalCpu> pin_targets(static_cast<size_t>(num_threads_));
@@ -1526,203 +1538,205 @@ void CpuFfnPool::compute_sync(model::ActKind act, const CpuFfnSlice& slice,
 }
 
 void CpuFfnPool::run_phase1_worker(int tid) {
-  const uint8_t* gate_ptr = nullptr;
-  const uint8_t* up_ptr = nullptr;
-  const int8_t* gate_s8 = nullptr;
-  const float* gate_d = nullptr;
-  const int8_t* up_s8 = nullptr;
-  const float* up_d = nullptr;
-  int local_r0 = 0, local_r1 = 0, global_off = 0;
+  auto run_p1_range = [&](const uint8_t* gate_ptr, const uint8_t* up_ptr,
+                          const int8_t* gate_s8, const float* gate_d,
+                          const int8_t* up_s8, const float* up_d,
+                          int local_r0, int local_r1, int global_off) {
+    if (local_r0 >= local_r1) return;
 
-  if (job_slice_.num_stripes > 0 && job_slice_.stripes) {
-    const int s = thread_stripe_[static_cast<size_t>(tid)] % job_slice_.num_stripes;
+#if defined(__AVX2__) || defined(_MSC_VER)
+    if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type))) {
+      const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
+      const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
+      const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
+      const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
+      const float* thr_ptr = job_gate_thr_per_m_.empty() ? nullptr : job_gate_thr_per_m_.data();
+      switch (job_slice_.type) {
+        case vx::quant::fitq::kFITQ_T2:
+          fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+          return;
+        case vx::quant::fitq::kFITQ_T2P5:
+          fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+          return;
+        case vx::quant::fitq::kFITQ_T3:
+          fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+          return;
+        case vx::quant::fitq::kFITQ_T3P5:
+          fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+          return;
+        case vx::quant::fitq::kFITQ_T4:
+          fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T4>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+          return;
+        case vx::quant::fitq::kFITQ_T5:
+          fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+          return;
+        default: break;
+      }
+    }
+#endif
+    std::vector<float> wg(static_cast<size_t>(job_slice_.n_embd));
+    std::vector<float> wu(static_cast<size_t>(job_slice_.n_embd));
+    for (int i = local_r0; i < local_r1; ++i) {
+      if (!job_slice_.gate_act_in && gate_ptr) {
+        vx::quant::dequant_row(job_slice_.type, gate_ptr + static_cast<size_t>(i) * job_slice_.rb_gu, job_slice_.n_embd, wg.data());
+      }
+      vx::quant::dequant_row(job_slice_.type, up_ptr + static_cast<size_t>(i) * job_slice_.rb_gu, job_slice_.n_embd, wu.data());
+      const int g_idx = global_off + i;
+      for (int r = 0; r < job_M_; ++r) {
+        const float* xr = job_x_ + static_cast<size_t>(r) * job_ldx_;
+        double dg = 0.0, du = 0.0;
+        for (int k = 0; k < job_slice_.n_embd; ++k) {
+          if (!job_slice_.gate_act_in) dg += static_cast<double>(wg[k]) * xr[k];
+          du += static_cast<double>(wu[k]) * xr[k];
+        }
+        if (job_slice_.gate_act_in) {
+          h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] =
+              job_slice_.gate_act_in[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] * static_cast<float>(du);
+        } else {
+          h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] =
+              apply_glu_gate(job_act_, static_cast<float>(dg), static_cast<float>(du));
+        }
+      }
+    }
+  };
+
+  if (job_slice_.num_stripes <= 0 || !job_slice_.stripes) {
+    const int local_r0 = (job_slice_.n_cpu * tid) / num_threads_;
+    const int local_r1 = (job_slice_.n_cpu * (tid + 1)) / num_threads_;
+    run_p1_range(job_slice_.gate, job_slice_.up, nullptr, nullptr, nullptr, nullptr, local_r0, local_r1, 0);
+  } else if (job_slice_.num_stripes == static_cast<int>(stripe_nodes_.size())) {
+    const int s = thread_stripe_[static_cast<size_t>(tid)];
     const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
     const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
     const auto& st = job_slice_.stripes[s];
     const int len = st.p1_r1 - st.p1_r0;
-    local_r0 = (len * rank) / cnt;
-    local_r1 = (len * (rank + 1)) / cnt;
-    global_off = st.p1_r0;
-    gate_ptr = st.gate;
-    up_ptr = st.up;
-    gate_s8 = st.gate_s8;
-    gate_d = st.gate_d;
-    up_s8 = st.up_s8;
-    up_d = st.up_d;
+    run_p1_range(st.gate, st.up, st.gate_s8, st.gate_d, st.up_s8, st.up_d,
+                 (len * rank) / cnt, (len * (rank + 1)) / cnt, st.p1_r0);
   } else {
-    local_r0 = (job_slice_.n_cpu * tid) / num_threads_;
-    local_r1 = (job_slice_.n_cpu * (tid + 1)) / num_threads_;
-    global_off = 0;
-    gate_ptr = job_slice_.gate;
-    up_ptr = job_slice_.up;
-  }
-
-  if (local_r0 >= local_r1) return;
-
-#if defined(__AVX2__) || defined(_MSC_VER)
-  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type))) {
-    const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
-    const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
-    const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
-    const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
-    const float* thr_ptr = job_gate_thr_per_m_.empty() ? nullptr : job_gate_thr_per_m_.data();
-    switch (job_slice_.type) {
-      case vx::quant::fitq::kFITQ_T2:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
-        return;
-      case vx::quant::fitq::kFITQ_T2P5:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
-        return;
-      case vx::quant::fitq::kFITQ_T3:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
-        return;
-      case vx::quant::fitq::kFITQ_T3P5:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
-        return;
-      case vx::quant::fitq::kFITQ_T4:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T4>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
-        return;
-      case vx::quant::fitq::kFITQ_T5:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
-        return;
-      default: break;
-    }
-  }
-#endif
-  std::vector<float> wg(static_cast<size_t>(job_slice_.n_embd));
-  std::vector<float> wu(static_cast<size_t>(job_slice_.n_embd));
-  for (int i = local_r0; i < local_r1; ++i) {
-    if (!job_slice_.gate_act_in && gate_ptr) {
-      vx::quant::dequant_row(job_slice_.type, gate_ptr + static_cast<size_t>(i) * job_slice_.rb_gu, job_slice_.n_embd, wg.data());
-    }
-    vx::quant::dequant_row(job_slice_.type, up_ptr + static_cast<size_t>(i) * job_slice_.rb_gu, job_slice_.n_embd, wu.data());
-    const int g_idx = global_off + i;
-    for (int r = 0; r < job_M_; ++r) {
-      const float* xr = job_x_ + static_cast<size_t>(r) * job_ldx_;
-      double dg = 0.0, du = 0.0;
-      for (int k = 0; k < job_slice_.n_embd; ++k) {
-        if (!job_slice_.gate_act_in) dg += static_cast<double>(wg[k]) * xr[k];
-        du += static_cast<double>(wu[k]) * xr[k];
-      }
-      if (job_slice_.gate_act_in) {
-        h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] =
-            job_slice_.gate_act_in[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] * static_cast<float>(du);
-      } else {
-        h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] =
-            apply_glu_gate(job_act_, static_cast<float>(dg), static_cast<float>(du));
-      }
+    for (int s = 0; s < job_slice_.num_stripes; ++s) {
+      const auto& st = job_slice_.stripes[s];
+      const int len = st.p1_r1 - st.p1_r0;
+      run_p1_range(st.gate, st.up, st.gate_s8, st.gate_d, st.up_s8, st.up_d,
+                   (len * tid) / num_threads_, (len * (tid + 1)) / num_threads_, st.p1_r0);
     }
   }
 }
 
 void CpuFfnPool::run_phase2_worker(int tid) {
-  const uint8_t* down_ptr = nullptr;
-  const int8_t* down_s8 = nullptr;
-  const float* down_d = nullptr;
-  int local_r0 = 0, local_r1 = 0, y_off = 0;
+  auto run_p2_range = [&](const uint8_t* down_ptr, const int8_t* down_s8, const float* down_d,
+                          int local_r0, int local_r1, int y_off) {
+    if (local_r0 >= local_r1) return;
 
-  if (job_slice_.num_stripes > 0 && job_slice_.stripes) {
-    const int s = thread_stripe_[static_cast<size_t>(tid)] % job_slice_.num_stripes;
+#if defined(__AVX2__) || defined(_MSC_VER)
+    if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type))) {
+      if (!exact_fp32_ && down_s8) {
+        switch (job_slice_.type) {
+          case vx::quant::fitq::kFITQ_T2:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T2P5: unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2P5>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T3:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T3P5: unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3P5>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T4:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T4>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T5:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T5>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          default: break;
+        }
+      } else if (exact_fp32_) {
+        switch (job_slice_.type) {
+          case vx::quant::fitq::kFITQ_T2:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T2>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T2P5: fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T2P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T3:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T3>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T3P5: fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T3P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T4:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T4>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T5:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          default: break;
+        }
+      } else {
+        switch (job_slice_.type) {
+          case vx::quant::fitq::kFITQ_T2:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T2P5: fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T3:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T3P5: fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T4:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T4>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          case vx::quant::fitq::kFITQ_T5:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
+          default: break;
+        }
+      }
+    }
+#endif
+    generic_linear_range_scalar(job_slice_.type, down_ptr, job_slice_.rb_down,
+                                local_r0, local_r1, y_off, job_slice_.n_cpu, h_mid_.data(), job_slice_.n_cpu,
+                                job_M_, job_y_, job_ldy_, false);
+  };
+
+  if (job_slice_.num_stripes <= 0 || !job_slice_.stripes) {
+    const int local_r0 = (job_slice_.n_embd * tid) / num_threads_;
+    const int local_r1 = (job_slice_.n_embd * (tid + 1)) / num_threads_;
+    run_p2_range(job_slice_.down, nullptr, nullptr, local_r0, local_r1, 0);
+  } else if (job_slice_.num_stripes == static_cast<int>(stripe_nodes_.size())) {
+    const int s = thread_stripe_[static_cast<size_t>(tid)];
     const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
     const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
     const auto& st = job_slice_.stripes[s];
     const int len = st.p2_r1 - st.p2_r0;
-    local_r0 = (len * rank) / cnt;
-    local_r1 = (len * (rank + 1)) / cnt;
-    y_off = st.p2_r0;
-    down_ptr = st.down;
-    down_s8 = st.down_s8;
-    down_d = st.down_d;
+    run_p2_range(st.down, st.down_s8, st.down_d,
+                 (len * rank) / cnt, (len * (rank + 1)) / cnt, st.p2_r0);
   } else {
-    local_r0 = (job_slice_.n_embd * tid) / num_threads_;
-    local_r1 = (job_slice_.n_embd * (tid + 1)) / num_threads_;
-    y_off = 0;
-    down_ptr = job_slice_.down;
-  }
-
-  if (local_r0 >= local_r1) return;
-
-#if defined(__AVX2__) || defined(_MSC_VER)
-  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type))) {
-    if (!exact_fp32_ && down_s8) {
-      switch (job_slice_.type) {
-        case vx::quant::fitq::kFITQ_T2:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T2P5: unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2P5>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T3:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T3P5: unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3P5>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T4:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T4>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T5:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T5>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        default: break;
-      }
-    } else if (exact_fp32_) {
-      switch (job_slice_.type) {
-        case vx::quant::fitq::kFITQ_T2:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T2>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T2P5: fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T2P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T3:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T3>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T3P5: fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T3P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T4:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T4>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T5:   fitq_linear_range_fp32_avx2<vx::quant::fitq::kFITQ_T5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_rot_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        default: break;
-      }
-    } else {
-      switch (job_slice_.type) {
-        case vx::quant::fitq::kFITQ_T2:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T2P5: fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T3:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T3P5: fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T3P5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T4:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T4>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        case vx::quant::fitq::kFITQ_T5:   fitq_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T5>(down_ptr, job_slice_.rb_down, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), job_M_, job_y_, job_ldy_, false); return;
-        default: break;
-      }
+    for (int s = 0; s < job_slice_.num_stripes; ++s) {
+      const auto& st = job_slice_.stripes[s];
+      const int len = st.p2_r1 - st.p2_r0;
+      run_p2_range(st.down, st.down_s8, st.down_d,
+                   (len * tid) / num_threads_, (len * (tid + 1)) / num_threads_, st.p2_r0);
     }
   }
-#endif
-  generic_linear_range_scalar(job_slice_.type, down_ptr, job_slice_.rb_down,
-                              local_r0, local_r1, y_off, job_slice_.n_cpu, h_mid_.data(), job_slice_.n_cpu,
-                              job_M_, job_y_, job_ldy_, false);
 }
 
 void CpuFfnPool::run_sparse_geglu_worker(int tid) {
 #if defined(__AVX2__) || defined(_MSC_VER)
-  const int s = thread_stripe_[static_cast<size_t>(tid)] % job_slice_.num_stripes;
-  const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
-  const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
-  const auto& st = job_slice_.stripes[s];
-  const int len = st.p1_r1 - st.p1_r0;
-  const int local_r0 = (len * rank) / cnt;
-  const int local_r1 = (len * (rank + 1)) / cnt;
   float* y_rot_t = sparse_y_rot_.data() + static_cast<size_t>(tid) * job_M_ * job_slice_.n_embd;
-
-  if (local_r0 >= local_r1) {
-    std::memset(y_rot_t, 0, static_cast<size_t>(job_M_) * job_slice_.n_embd * sizeof(float));
-    return;
-  }
+  std::memset(y_rot_t, 0, static_cast<size_t>(job_M_) * job_slice_.n_embd * sizeof(float));
 
   const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
   const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
   const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
-
   const float* thr_ptr = job_gate_thr_per_m_.empty() ? nullptr : job_gate_thr_per_m_.data();
-  switch (job_slice_.type) {
-    case vx::quant::fitq::kFITQ_T2:
-      fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T2>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t);
-      return;
-    case vx::quant::fitq::kFITQ_T2P5:
-      fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T2P5>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t);
-      return;
-    case vx::quant::fitq::kFITQ_T3:
-      fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T3>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t);
-      return;
-    case vx::quant::fitq::kFITQ_T3P5:
-      fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T3P5>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t);
-      return;
-    case vx::quant::fitq::kFITQ_T4:
-      fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T4>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t);
-      return;
-    case vx::quant::fitq::kFITQ_T5:
-      fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T5>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t);
-      return;
-    default: break;
+
+  auto run_sparse_stripe = [&](const CpuNumaStripe& st, int local_r0, int local_r1) {
+    if (local_r0 >= local_r1) return;
+    switch (job_slice_.type) {
+      case vx::quant::fitq::kFITQ_T2:
+        fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T2>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t, /*accumulate_y=*/true);
+        return;
+      case vx::quant::fitq::kFITQ_T2P5:
+        fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T2P5>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t, /*accumulate_y=*/true);
+        return;
+      case vx::quant::fitq::kFITQ_T3:
+        fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T3>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t, /*accumulate_y=*/true);
+        return;
+      case vx::quant::fitq::kFITQ_T3P5:
+        fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T3P5>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t, /*accumulate_y=*/true);
+        return;
+      case vx::quant::fitq::kFITQ_T4:
+        fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T4>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t, /*accumulate_y=*/true);
+        return;
+      case vx::quant::fitq::kFITQ_T5:
+        fitq_sparse_geglu_range_avx2<vx::quant::fitq::kFITQ_T5>(st.up, st.down_transposed, st.up_s8, st.up_d, st.down_T_s8, st.down_T_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, st.p1_r0, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), job_M_, y_rot_t, /*accumulate_y=*/true);
+        return;
+      default: break;
+    }
+  };
+
+  if (job_slice_.num_stripes == static_cast<int>(stripe_nodes_.size())) {
+    const int s = thread_stripe_[static_cast<size_t>(tid)];
+    const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
+    const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
+    const auto& st = job_slice_.stripes[s];
+    const int len = st.p1_r1 - st.p1_r0;
+    run_sparse_stripe(st, (len * rank) / cnt, (len * (rank + 1)) / cnt);
+  } else {
+    for (int s = 0; s < job_slice_.num_stripes; ++s) {
+      const auto& st = job_slice_.stripes[s];
+      const int len = st.p1_r1 - st.p1_r0;
+      run_sparse_stripe(st, (len * tid) / num_threads_, (len * (tid + 1)) / num_threads_);
+    }
   }
 #else
   (void)tid;

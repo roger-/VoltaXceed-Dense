@@ -8,10 +8,12 @@
 //      and multi-branch Rank-2/Rank-3 trilinear-walked tree packing.
 //   2. Companion VRAM-Resident AR Draft Model (`HybridDenseEngine* companion_drafter`).
 //   3. Zero-VRAM Online Suffix / N-Gram Tree Drafter (`SuffixTreeDrafter`).
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <random>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "engine/hybrid_engine.h"
@@ -20,6 +22,52 @@
 #include "tokenizer/tokenizer.h"
 
 namespace axd::spec {
+
+struct SamplingParams {
+  float temperature = 0.0f;
+  float top_p = 1.0f;               // Nucleus threshold in (0, 1]; 1.0 = disabled
+  int top_k = 0;                    // Top-K truncation; <= 0 = disabled
+  float min_p = 0.0f;               // Min-P relative threshold in [0, 1); 0.0 = disabled
+  float repetition_penalty = 1.0f;  // Multiplicative penalty (> 1.0 penalizes seen tokens)
+  float presence_penalty = 0.0f;    // Additive penalty for tokens appearing >= 1 time in generated output
+  float frequency_penalty = 0.0f;   // Additive penalty proportional to generated occurrence count
+  std::vector<std::pair<int32_t, float>> logit_bias;  // Per-token additive logit bias
+
+  bool has_penalties_or_bias() const {
+    return repetition_penalty != 1.0f || presence_penalty != 0.0f ||
+           frequency_penalty != 0.0f || !logit_bias.empty();
+  }
+  bool has_prob_filters() const {
+    return (top_k > 0) || (top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f && min_p < 1.0f);
+  }
+};
+
+// Live EWMA hardware bucket latency estimator for `HybridDenseEngine::evaluate_tree`.
+struct TargetBucketEwma {
+  static constexpr int kNB = 4;
+  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16};
+  std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0};
+  std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0};
+  std::array<uint32_t, kNB> count = {0, 0, 0, 0};
+
+  static int bucket_idx(int rows);
+  double estimate_ms(int rows) const;
+  void observe(int rows, double ms);
+};
+
+TargetBucketEwma get_target_bucket_ewma(const void* key);
+void save_target_bucket_ewma(const void* key, const TargetBucketEwma& ewma);
+
+void apply_sampling_penalties_and_bias(float* logits,
+                                       int V,
+                                       const SamplingParams& sp,
+                                       std::span<const int32_t> history_tokens,
+                                       std::span<const int32_t> generated_tokens);
+
+void build_sampling_probs(const float* logits,
+                          int V,
+                          const SamplingParams& sp,
+                          std::vector<float>& probs_out);
 
 struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
@@ -36,6 +84,16 @@ struct SpecConfig {
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
+  // Standard OpenAI / HF sampling parameters:
+  float top_p = 1.0f;
+  int top_k = 0;
+  float min_p = 0.0f;
+  float repetition_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  std::vector<std::pair<int32_t, float>> logit_bias;
+  // Tokens that mark reasoning/channel boundaries (resets ProseState so reasoning doesn't bleed into answer).
+  std::vector<int32_t> prose_reset_token_ids;
 };
 
 struct SpecResult {
@@ -99,7 +157,8 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   const std::function<bool(int32_t)>& is_stop_tok,
                                   std::mt19937_64& rng,
                                   std::vector<int32_t>& accepted_nodes,
-                                  int32_t& bonus_tok);
+                                  int32_t& bonus_tok,
+                                  const SamplingParams* sampling = nullptr);
 
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,

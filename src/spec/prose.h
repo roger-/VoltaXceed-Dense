@@ -28,6 +28,7 @@ struct ProseState {
   std::vector<int16_t> ring;  // [N][4]
 
   explicit ProseState(std::shared_ptr<const ProseTable> t = nullptr);
+  void reset();
   void push(int32_t token);
   bool prose() const;
 };

@@ -146,6 +146,16 @@ ProseState::ProseState(std::shared_ptr<const ProseTable> t) : tab(std::move(t)) 
   if (tab) ring.assign(static_cast<size_t>(4 * tab->n), 0);
 }
 
+void ProseState::reset() {
+  run = 0;
+  in_fence = 0;
+  brace_depth = 0;
+  n_ans = 0;
+  head = 0;
+  for (int k = 0; k < 4; ++k) sum[k] = 0;
+  std::fill(ring.begin(), ring.end(), int16_t{0});
+}
+
 void ProseState::push(int32_t x) {
   if (!tab) return;
   if (x < 0 || static_cast<size_t>(x) * 4 >= tab->v.size()) x = -1;

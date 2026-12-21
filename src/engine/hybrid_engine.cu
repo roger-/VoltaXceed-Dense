@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
@@ -123,7 +124,6 @@ struct alignas(16) DecodeStepMeta {
   int32_t prefix_before;
   int32_t pad[3];
   int32_t positions[kMaxSpecWindow];
-  int32_t slots_swa[kMaxSpecWindow];
   int32_t slots_glob[kMaxSpecWindow];
   uint32_t tree_mask[kMaxSpecWindow];
 };
@@ -159,7 +159,7 @@ struct LayerKvCommitDesc {
 };
 
 struct TreeCommitPlan32 {
-  int32_t src_swa[kMaxSpecWindow];
+  int32_t src_swa_node[kMaxSpecWindow];
   int32_t src_glob[kMaxSpecWindow];
   int seq_base = 0;
 };
@@ -182,7 +182,7 @@ static __global__ void __launch_bounds__(256) k_commit_kv_all_layers(
     int8_t* kc = static_cast<int8_t*>(d.d_k);
     int8_t* vc = static_cast<int8_t*>(d.d_v);
     for (int step = 0; step < K; ++step) {
-      const int src_slot = d.is_sliding ? plan.src_swa[step] : plan.src_glob[step];
+      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
       const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
       if (src_slot == dst_slot) continue;
       if (idx < d.kv_dim) {
@@ -200,7 +200,7 @@ static __global__ void __launch_bounds__(256) k_commit_kv_all_layers(
     __half* kc = static_cast<__half*>(d.d_k);
     __half* vc = static_cast<__half*>(d.d_v);
     for (int step = 0; step < K; ++step) {
-      const int src_slot = d.is_sliding ? plan.src_swa[step] : plan.src_glob[step];
+      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
       const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
       if (src_slot == dst_slot) continue;
       if (idx < d.kv_dim) {
@@ -263,6 +263,7 @@ struct HybridDenseEngine::Impl {
     // KV Cache (VRAM): FP16 (`__half*`) or INT8 (`int8_t*` + `__half*` per-head scale)
     int swa_ring_cap = 0;
     int kv_cap_tokens = 0;
+    int32_t* d_tree_slots_swa = nullptr;  // Fixed `[swa_ring_cap + 0 .. swa_ring_cap + kMaxSpecWindow - 1]` for this layer
     void* d_k_cache = nullptr;
     void* d_v_cache = nullptr;
     __half* d_k_scale = nullptr;
@@ -334,16 +335,21 @@ struct HybridDenseEngine::Impl {
 
   std::vector<LayerRuntime> layers;
   LayerKvCommitDesc* d_kv_commit_descs = nullptr;
+  int32_t* d_all_tree_slots_swa = nullptr;
   bool any_non_sp_gpu_slice = false;
 
   // Streams & Events for 3-Way Hardware Overlap
   cudaStream_t compute_stream = nullptr;
   cudaStream_t dma_stream = nullptr;
   cudaEvent_t ev_x_ready = nullptr;
+  cudaEvent_t ev_embd_raw_copied = nullptr;
+  bool embd_raw_copy_pending = false;
   cudaEvent_t ev_dma_ready[2] = {nullptr, nullptr};
   cudaEvent_t ev_dma_consumed[2] = {nullptr, nullptr};
   cudaEvent_t ev_pf_cpu_ready[2] = {nullptr, nullptr};
   cudaEvent_t ev_pf_cpu_consumed[2] = {nullptr, nullptr};
+  bool dma_slot_busy[2] = {false, false};
+  bool pf_cpu_slot_busy[2] = {false, false};
 
   // Ping-pong VRAM & Host Prefill staging buffers (2 slots)
   size_t max_dma_slab_bytes = 0;
@@ -386,7 +392,6 @@ struct HybridDenseEngine::Impl {
   float* h_top20_val_pin = nullptr;
   int32_t* h_top20_idx_pin = nullptr;
   int32_t* d_positions = nullptr;
-  int32_t* d_slots_swa = nullptr;
   int32_t* d_slots_glob = nullptr;
   uint32_t* d_tree_mask = nullptr;
 
@@ -420,7 +425,6 @@ struct HybridDenseEngine::Impl {
   std::vector<DecodeGraphEntry> decode_graphs;
 
   int last_tree_m = 0;
-  std::vector<int32_t> last_slots_swa;
   std::vector<int32_t> last_slots_glob;
 
   // Optional Multi-Layer Hidden-State Tap Capture (for DFlash Block-Diffusion Drafter)
@@ -459,6 +463,7 @@ struct HybridDenseEngine::Impl {
     AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
     AXD_CU_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
     AXD_CU_CK(cudaEventCreateWithFlags(&ev_x_ready, cudaEventDisableTiming));
+    AXD_CU_CK(cudaEventCreateWithFlags(&ev_embd_raw_copied, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
       AXD_CU_CK(cudaEventCreateWithFlags(&ev_dma_ready[i], cudaEventDisableTiming));
       AXD_CU_CK(cudaEventCreateWithFlags(&ev_dma_consumed[i], cudaEventDisableTiming));
@@ -510,16 +515,71 @@ struct HybridDenseEngine::Impl {
       const uint64_t raw_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
                                      : 0ull;
-      const uint64_t spare_vram = (raw_spare > cfg.reserved_vram_after_engine)
-                                      ? (raw_spare - cfg.reserved_vram_after_engine)
-                                      : 0ull;
-      if (spare_vram > (1700ull * 1024 * 1024)) {
-        // Full-VRAM with >= 1.7 GiB spare HBM2 (e.g. V100 vx-prefill): 4096-token prefill chunks unpack 30B weights ONCE per 4K!
-        max_batch = 4096;
-      } else if (spare_vram > (1200ull * 1024 * 1024)) {
-        max_batch = 2048;
-      } else if (spare_vram > (900ull * 1024 * 1024)) {
-        max_batch = 1024;
+      // plan.total_vram_used_bytes already includes plan.mmproj_vram_bytes; deduct any additional post-init reserve.
+      const uint64_t extra_post_reserve =
+          (cfg.reserved_vram_after_engine > plan.mmproj_vram_bytes)
+              ? (cfg.reserved_vram_after_engine - plan.mmproj_vram_bytes)
+              : 0ull;
+      const uint64_t spare_vram = (raw_spare > extra_post_reserve) ? (raw_spare - extra_post_reserve) : 0ull;
+
+      // Compute exact incremental VRAM cost per extra batch token above kPrefillChunkSize (512):
+      // expanded SWA rings + prefill activation scratch + lazy d_tap_bf16 (when drafter active) + WMMA unpack scratch.
+      int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
+      bool pre_any_gate = false;
+      uint64_t swa_bytes_per_tok = 0;
+      for (const auto& ls : spec.layers) {
+        pre_max_q = std::max(pre_max_q, ls.q_dim());
+        pre_max_kv = std::max(pre_max_kv, ls.kv_dim());
+        pre_max_ff = std::max(pre_max_ff, ls.n_ff);
+        if (ls.has_attn_gate) pre_any_gate = true;
+        if (ls.is_sliding) {
+          if (kv_int8) {
+            swa_bytes_per_tok += 2ull * static_cast<uint64_t>(ls.kv_dim()) * sizeof(int8_t) +
+                                 2ull * static_cast<uint64_t>(ls.n_head_kv) * sizeof(__half);
+          } else {
+            swa_bytes_per_tok += 2ull * static_cast<uint64_t>(ls.kv_dim()) * sizeof(__half);
+          }
+        }
+      }
+      const bool wmma_preview = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
+                                (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
+      const int pre_max_k = std::max({spec.n_embd, pre_max_q, pre_max_ff});
+      const int pre_max_nb128 = (pre_max_k + 127) / 128;
+      uint64_t act_bytes_per_tok =
+          4ull * static_cast<uint64_t>(spec.n_embd) * sizeof(float) +
+          2ull * static_cast<uint64_t>(pre_max_q) * sizeof(float) +
+          2ull * static_cast<uint64_t>(pre_max_kv) * sizeof(float) +
+          (pre_any_gate ? (static_cast<uint64_t>(pre_max_q) * sizeof(float)) : 0ull) +
+          2ull * static_cast<uint64_t>(pre_max_ff) * sizeof(float) +
+          2ull * sizeof(int32_t);
+      if (!(wmma_preview && !cfg.exact_fp32_fitq)) {
+        act_bytes_per_tok += static_cast<uint64_t>(pre_max_nb128) * sizeof(kern::gpu::FitqAct128);
+      }
+      if (cfg.exact_fp32_fitq) {
+        act_bytes_per_tok += static_cast<uint64_t>(pre_max_nb128) * (128ull + 1ull) * sizeof(float);
+      }
+      if (wmma_preview) {
+        act_bytes_per_tok += static_cast<uint64_t>(pre_max_nb128) * 128ull * sizeof(__half);
+      }
+      if (is_vtq_type(rw.token_embd.type) && (spec.n_embd % 128 == 0)) {
+        act_bytes_per_tok += rw.token_embd.row_bytes();
+      }
+      // Lazy d_tap_bf16 scales linearly with max_batch when a drafter is configured (budget up to 8 tap layers).
+      const uint64_t tap_bytes_per_tok =
+          (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
+      const uint64_t extra_wmma_unpack =
+          wmma_preview ? (static_cast<uint64_t>(pre_max_ff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
+      constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
+
+      for (int cand : {4096, 2048, 1024}) {
+        const uint64_t extra_toks = static_cast<uint64_t>(cand - kPrefillChunkSize);
+        const uint64_t incremental_need =
+            extra_toks * (swa_bytes_per_tok + act_bytes_per_tok + tap_bytes_per_tok) +
+            extra_wmma_unpack + kPromoteSafetyCushion;
+        if (spare_vram >= incremental_need) {
+          max_batch = cand;
+          break;
+        }
       }
     }
 
@@ -992,8 +1052,28 @@ struct HybridDenseEngine::Impl {
       AXD_CU_CK(cudaMemcpy(d_kv_commit_descs, h_kvd.data(),
                            h_kvd.size() * sizeof(LayerKvCommitDesc), cudaMemcpyHostToDevice));
     }
+    {
+      // Per-layer SWA speculative tree scratch slots `[swa_ring_cap + 0 .. swa_ring_cap + kMaxSpecWindow - 1]`.
+      // Ensures heterogeneous sliding-window sizes across layers never alias history or write OOB.
+      std::vector<int32_t> h_tree_swa(static_cast<size_t>(spec.n_layer) * kMaxSpecWindow, 0);
+      for (int l = 0; l < spec.n_layer; ++l) {
+        if (spec.layers[l].is_sliding) {
+          for (int m = 0; m < kMaxSpecWindow; ++m) {
+            h_tree_swa[static_cast<size_t>(l) * kMaxSpecWindow + static_cast<size_t>(m)] =
+                layers[l].swa_ring_cap + m;
+          }
+        }
+      }
+      AXD_CU_CK(cudaMalloc(&d_all_tree_slots_swa, h_tree_swa.size() * sizeof(int32_t)));
+      AXD_CU_CK(cudaMemcpy(d_all_tree_slots_swa, h_tree_swa.data(),
+                           h_tree_swa.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+      for (int l = 0; l < spec.n_layer; ++l) {
+        if (spec.layers[l].is_sliding) {
+          layers[l].d_tree_slots_swa = d_all_tree_slots_swa + static_cast<size_t>(l) * kMaxSpecWindow;
+        }
+      }
+    }
     AXD_CU_CK(cudaMalloc(&d_positions, mb * sizeof(int32_t)));
-    AXD_CU_CK(cudaMalloc(&d_slots_swa, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_slots_glob, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_tree_mask, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
 
@@ -1012,9 +1092,16 @@ struct HybridDenseEngine::Impl {
       if (max_n_ff > 0) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+          // Deduct post-init Drafter + VisionEncoder VRAM reserves BEFORE sizing optional d_w_full_f16 unpack cache.
+          const uint64_t post_init_reserve =
+              plan.drafter_vram_bytes + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine);
+          const uint64_t avail_after_reserve =
+              (static_cast<uint64_t>(free_b) > post_init_reserve)
+                  ? (static_cast<uint64_t>(free_b) - post_init_reserve)
+                  : 0ull;
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
           const size_t cap_b = (max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20);
-          if (free_b > cap_b + (96ull << 20)) {
+          if (avail_after_reserve > static_cast<uint64_t>(cap_b) + (96ull << 20)) {
             if (cudaMalloc(&d_w_full_f16, cap_b) == cudaSuccess) {
               w_full_f16_bytes = cap_b;
             } else {
@@ -1058,6 +1145,7 @@ struct HybridDenseEngine::Impl {
 
   ~Impl() {
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
+    if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
     if (dec_prof_enabled && dec_prof_steps > 0) {
       const char* names[15] = {
           "Embed", "AttnNorm+Rot", "QKV+Gate_Lin", "QKVPrep+KVWr",
@@ -1120,14 +1208,15 @@ struct HybridDenseEngine::Impl {
       if (ev_pf_cpu_consumed[i]) (void)cudaEventDestroy(ev_pf_cpu_consumed[i]);
     }
     if (ev_x_ready) (void)cudaEventDestroy(ev_x_ready);
+    if (ev_embd_raw_copied) (void)cudaEventDestroy(ev_embd_raw_copied);
     cf(d_x); cf(d_x_norm); cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_gate);
     cf(d_proj_tmp); cf(d_gate_buf);
     cf(d_gate_router_act); cf(d_ffn_accum); cf(d_logits); cf(d_argmax);
     cf(d_argmax_pval); cf(d_argmax_pidx);
     cf(d_top20_s1_val); cf(d_top20_s1_idx); cf(d_top20_val); cf(d_top20_idx);
     chf(h_top20_val_pin); chf(h_top20_idx_pin);
-    cf(d_kv_commit_descs);
-    cf(d_positions); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
+    cf(d_kv_commit_descs); cf(d_all_tree_slots_swa);
+    cf(d_positions); cf(d_slots_glob); cf(d_tree_mask);
     cf(d_xq); cf(d_x_rot); cf(d_x_sum); cf(d_x_rot_f16); cf(d_w_full_f16);
     cf(d_tap_bf16);
     cf(d_embd_raw_stage);
@@ -1153,6 +1242,10 @@ struct HybridDenseEngine::Impl {
   void stage_embeddings_h2d_only(const int32_t* tokens, int M, bool& out_gpu_vtq_deq) {
     out_gpu_vtq_deq = can_gpu_dequant_vtq_embd();
     if (out_gpu_vtq_deq) {
+      if (embd_raw_copy_pending) {
+        AXD_CU_CK(cudaEventSynchronize(ev_embd_raw_copied));
+        embd_raw_copy_pending = false;
+      }
       for (int m = 0; m < M; ++m) {
         const int32_t tid = tokens[m];
         if (tid < 0 || tid >= spec.n_vocab) vx::fail("HybridDenseEngine: token_id {} out of range [0, {})", tid, spec.n_vocab);
@@ -1163,9 +1256,16 @@ struct HybridDenseEngine::Impl {
       AXD_CU_CK(cudaMemcpyAsync(d_embd_raw_stage, h_embd_raw_pin,
                                 static_cast<size_t>(M) * embd_rb,
                                 cudaMemcpyHostToDevice, compute_stream));
+      AXD_CU_CK(cudaEventRecord(ev_embd_raw_copied, compute_stream));
+      embd_raw_copy_pending = true;
       return;
     }
-    float* dst_base = (M <= kMaxSpecWindow && h_embd_stage_pin) ? h_embd_stage_pin : h_embd_stage.data();
+    const bool use_pinned_stage = (M <= kMaxSpecWindow && h_embd_stage_pin != nullptr);
+    if (use_pinned_stage && embd_raw_copy_pending) {
+      AXD_CU_CK(cudaEventSynchronize(ev_embd_raw_copied));
+      embd_raw_copy_pending = false;
+    }
+    float* dst_base = use_pinned_stage ? h_embd_stage_pin : h_embd_stage.data();
     for (int m = 0; m < M; ++m) {
       const int32_t tid = tokens[m];
       if (tid < 0 || tid >= spec.n_vocab) vx::fail("HybridDenseEngine: token_id {} out of range [0, {})", tid, spec.n_vocab);
@@ -1178,6 +1278,10 @@ struct HybridDenseEngine::Impl {
     AXD_CU_CK(cudaMemcpyAsync(d_x, dst_base,
                               static_cast<size_t>(M) * spec.n_embd * sizeof(float),
                               cudaMemcpyHostToDevice, compute_stream));
+    if (use_pinned_stage) {
+      AXD_CU_CK(cudaEventRecord(ev_embd_raw_copied, compute_stream));
+      embd_raw_copy_pending = true;
+    }
   }
 
   void run_embedding_gpu_ops(int M, bool gpu_vtq_deq) {
@@ -1341,10 +1445,24 @@ struct HybridDenseEngine::Impl {
     }
   }
 
+  void check_kv_capacity(int needed_end_seq, const char* caller) const {
+    if (needed_end_seq < 0) {
+      vx::fail("HybridDenseEngine::{}: invalid target seq_len {}", caller, needed_end_seq);
+    }
+    for (int l = 0; l < spec.n_layer; ++l) {
+      const auto& ls = spec.layers[l];
+      const auto& rt = layers[l];
+      if (!ls.is_sliding && needed_end_seq > rt.kv_cap_tokens) {
+        vx::fail("HybridDenseEngine::{}: context overflow on layer {} (need {} > kv_cap_tokens={}, max_context={}; increase --ctx)",
+                 caller, l, needed_end_seq, rt.kv_cap_tokens, cfg.max_context);
+      }
+    }
+  }
+
   // Core 3-Way + GeGLU-Sparse Overlapped Forward Window (`M` tokens), with automatic Full-VRAM CUDA Graph capture!
   void forward_body(const int32_t* tokens, int M, int prefix_before,
                     const int32_t* h_positions,
-                    const int32_t* h_slots_swa,
+                    bool use_tree_swa_slots,
                     const int32_t* h_slots_glob,
                     const uint32_t* h_tree_mask,
                     bool is_prefill_chunk,
@@ -1362,7 +1480,6 @@ struct HybridDenseEngine::Impl {
                                   (h_step_meta_pin != nullptr && d_step_meta != nullptr);
 
     const int32_t* eff_d_positions = d_positions;
-    const int32_t* eff_d_slots_swa = h_slots_swa ? d_slots_swa : nullptr;
     const int32_t* eff_d_slots_glob = h_slots_glob ? d_slots_glob : nullptr;
     const uint32_t* eff_d_tree_mask = h_tree_mask ? d_tree_mask : nullptr;
     const int32_t* eff_d_prefix_ptr = nullptr;
@@ -1370,23 +1487,17 @@ struct HybridDenseEngine::Impl {
     if (full_vram_decode) {
       h_step_meta_pin->prefix_before = prefix_before;
       std::memcpy(h_step_meta_pin->positions, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
-      if (h_slots_swa) std::memcpy(h_step_meta_pin->slots_swa, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t));
       if (h_slots_glob) std::memcpy(h_step_meta_pin->slots_glob, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t));
       if (h_tree_mask) std::memcpy(h_step_meta_pin->tree_mask, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t));
       AXD_CU_CK(cudaMemcpyAsync(d_step_meta, h_step_meta_pin, sizeof(DecodeStepMeta),
                                 cudaMemcpyHostToDevice, compute_stream));
       eff_d_positions = d_step_meta->positions;
-      eff_d_slots_swa = h_slots_swa ? d_step_meta->slots_swa : nullptr;
       eff_d_slots_glob = h_slots_glob ? d_step_meta->slots_glob : nullptr;
       eff_d_tree_mask = h_tree_mask ? d_step_meta->tree_mask : nullptr;
       eff_d_prefix_ptr = &d_step_meta->prefix_before;
     } else {
       AXD_CU_CK(cudaMemcpyAsync(d_positions, h_positions, static_cast<size_t>(M) * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, compute_stream));
-      if (h_slots_swa) {
-        AXD_CU_CK(cudaMemcpyAsync(d_slots_swa, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t),
-                                  cudaMemcpyHostToDevice, compute_stream));
-      }
       if (h_slots_glob) {
         AXD_CU_CK(cudaMemcpyAsync(d_slots_glob, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, compute_stream));
@@ -1432,13 +1543,13 @@ struct HybridDenseEngine::Impl {
         const auto& rt = layers[l];
         const int pp = l & 1;
         if (rt.n_dma > 0) {
-          if (l >= 2) AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_dma_consumed[pp], 0));
+          if (dma_slot_busy[pp]) AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_dma_consumed[pp], 0));
           AXD_CU_CK(cudaMemcpyAsync(d_dma_pingpong[pp], rt.h_dma_slab, rt.dma_total_bytes,
                                     cudaMemcpyHostToDevice, dma_stream));
           AXD_CU_CK(cudaEventRecord(ev_dma_ready[pp], dma_stream));
         }
         if (is_prefill_chunk && rt.n_cpu > 0 && rt.h_pf_fitq_slab) {
-          if (l >= 2) {
+          if (pf_cpu_slot_busy[pp]) {
             if (rt.h_pf_registered) {
               AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_pf_cpu_consumed[pp], 0));
             } else {
@@ -1557,7 +1668,8 @@ struct HybridDenseEngine::Impl {
         const float* v_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : (ls.k_eq_v ? nullptr : d_v_raw);
         const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows : 0;
 
-        const int32_t* d_layer_slots = ls.is_sliding ? eff_d_slots_swa : eff_d_slots_glob;
+        const int32_t* d_layer_slots =
+            ls.is_sliding ? (use_tree_swa_slots ? rt.d_tree_slots_swa : nullptr) : eff_d_slots_glob;
         const int ring_or_cap = ls.is_sliding ? rt.swa_ring_cap : rt.kv_cap_tokens;
         const int prep_items = M * (ls.n_head + ls.n_head_kv);
         const int prep_grid = std::min(1024, (prep_items + 7) / 8);
@@ -1773,6 +1885,7 @@ struct HybridDenseEngine::Impl {
           run_gpu_ffn_slice(rt.ffn_type, base + rt.dma_gate_off, base + rt.dma_up_off, base + rt.dma_down_off,
                             rt.rb_gu, rt.rb_down_dma, rt.n_dma, M, gpu_accum_initialized, false);
           AXD_CU_CK(cudaEventRecord(ev_dma_consumed[pp], compute_stream));
+          dma_slot_busy[pp] = true;
           gpu_accum_initialized = true;
         }
 
@@ -1784,6 +1897,7 @@ struct HybridDenseEngine::Impl {
                             rt.rb_gu, rt.rb_down_cpu, rt.n_cpu, M, gpu_accum_initialized,
                             rt.cpu_gate_in_vram ? rt.router_is_sp : false);
           AXD_CU_CK(cudaEventRecord(ev_pf_cpu_consumed[pp], compute_stream));
+          pf_cpu_slot_busy[pp] = true;
           gpu_accum_initialized = true;
         }
 
@@ -1959,7 +2073,7 @@ struct HybridDenseEngine::Impl {
     if (full_vram_decode && !cuda_graph_disabled) {
       DecodeGraphKey key{};
       key.M = M;
-      key.has_slots_swa = h_slots_swa ? 1 : 0;
+      key.has_slots_swa = use_tree_swa_slots ? 1 : 0;
       key.has_slots_glob = h_slots_glob ? 1 : 0;
       key.has_tree_mask = h_tree_mask ? 1 : 0;
       key.last_token_logits_only = last_token_logits_only ? 1 : 0;
@@ -2067,10 +2181,16 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 
   int32_t next_tok = 0;
   const size_t total = prompt_tokens.size();
+  if (total > static_cast<size_t>(std::numeric_limits<int>::max() - impl_->seq_len)) {
+    vx::fail("HybridDenseEngine::prefill: prompt length {} overflows int32 sequence position", total);
+  }
+  impl_->check_kv_capacity(impl_->seq_len + static_cast<int>(total), "prefill");
+
   const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
   std::vector<MultimodalEmbedSpan> chunk_spans;
   for (size_t off = 0; off < total; off += pf_chunk_cap) {
     const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
+    impl_->check_kv_capacity(impl_->seq_len + chunk, "prefill");
     const bool is_last = (off + chunk == total);
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = impl_->seq_len + i;
@@ -2094,7 +2214,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 
     const int chunk_start_pos = impl_->seq_len;
     impl_->forward_body(prompt_tokens.data() + off, chunk, impl_->seq_len,
-                        pos.data(), nullptr, nullptr, nullptr,
+                        pos.data(), /*use_tree_swa_slots=*/false, nullptr, nullptr,
                         /*is_prefill_chunk=*/(chunk > 16),
                         /*last_token_logits_only=*/true,
                         /*need_host_logits=*/(is_last && last_logits_out != nullptr),
@@ -2105,6 +2225,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
     impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
     if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr) {
       AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+      impl_->embd_raw_copy_pending = false;
       const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
       for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
         const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
@@ -2123,6 +2244,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
     }
   }
   AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+  impl_->embd_raw_copy_pending = false;
 
   const auto t1 = std::chrono::steady_clock::now();
   const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2148,9 +2270,10 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 }
 
 int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out) {
+  impl_->check_kv_capacity(impl_->seq_len + 1, "decode_one");
   const auto t0 = std::chrono::steady_clock::now();
   const int32_t pos = impl_->seq_len;
-  impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, nullptr, nullptr, nullptr,
+  impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, /*use_tree_swa_slots=*/false, nullptr, nullptr,
                       /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                       /*need_host_logits=*/(logits_out != nullptr));
   AXD_CU_CK(cudaMemcpyAsync(impl_->h_argmax_pin, impl_->d_argmax, sizeof(int32_t),
@@ -2161,6 +2284,7 @@ int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out) {
                               cudaMemcpyDeviceToHost, impl_->compute_stream));
   }
   AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+  impl_->embd_raw_copy_pending = false;
   const int32_t next_tok = impl_->h_argmax_pin[0];
   impl_->seq_len += 1;
   impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
@@ -2183,21 +2307,21 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
   if (static_cast<int>(tree.parent.size()) != M) {
     vx::fail("HybridDenseEngine::evaluate_tree: parent.size() != tokens.size()");
   }
+  impl_->check_kv_capacity(impl_->seq_len + M, "evaluate_tree");
+  for (int l = 0; l < impl_->spec.n_layer; ++l) {
+    const auto& ls = impl_->spec.layers[l];
+    const auto& rt = impl_->layers[l];
+    if (ls.is_sliding && (rt.swa_ring_cap + M > rt.kv_cap_tokens)) {
+      vx::fail("HybridDenseEngine::evaluate_tree: SWA scratch overflow on layer {} (swa_ring_cap={} + M={} > kv_cap_tokens={})",
+               l, rt.swa_ring_cap, M, rt.kv_cap_tokens);
+    }
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<int32_t> depth(static_cast<size_t>(M), 0);
   std::vector<int32_t> pos(static_cast<size_t>(M), 0);
   std::vector<uint32_t> mask(static_cast<size_t>(M), 0u);
-  impl_->last_slots_swa.resize(static_cast<size_t>(M));
   impl_->last_slots_glob.resize(static_cast<size_t>(M));
-
-  int swa_ring = std::max(1024, kPrefillChunkSize);
-  for (size_t l = 0; l < impl_->spec.layers.size(); ++l) {
-    if (impl_->spec.layers[l].is_sliding && impl_->layers[l].swa_ring_cap > 0) {
-      swa_ring = impl_->layers[l].swa_ring_cap;
-      break;
-    }
-  }
 
   for (int m = 0; m < M; ++m) {
     if (m == 0) {
@@ -2210,14 +2334,13 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
       mask[static_cast<size_t>(m)] = mask[static_cast<size_t>(p)] | (1u << m);
     }
     pos[static_cast<size_t>(m)] = impl_->seq_len + depth[static_cast<size_t>(m)];
-    impl_->last_slots_swa[static_cast<size_t>(m)] = swa_ring + m;
     impl_->last_slots_glob[static_cast<size_t>(m)] = impl_->seq_len + m;
   }
   impl_->last_tree_m = M;
 
   const bool want_top20 = (top20_out != nullptr);
   impl_->forward_body(tree.tokens.data(), M, impl_->seq_len,
-                      pos.data(), impl_->last_slots_swa.data(), impl_->last_slots_glob.data(),
+                      pos.data(), /*use_tree_swa_slots=*/true, impl_->last_slots_glob.data(),
                       mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                       /*need_host_logits=*/(logits_out != nullptr),
                       want_top20);
@@ -2240,6 +2363,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
                               cudaMemcpyDeviceToHost, impl_->compute_stream));
   }
   AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+  impl_->embd_raw_copy_pending = false;
   if (argmax_per_node) {
     std::memcpy(argmax_per_node, impl_->h_argmax_pin, static_cast<size_t>(M) * sizeof(int32_t));
   }
@@ -2261,13 +2385,16 @@ void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes
   if (accepted_nodes.empty()) return;
   const int K = static_cast<int>(accepted_nodes.size());
   if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
+  impl_->check_kv_capacity(impl_->seq_len + K, "commit_tree_path");
   TreeCommitPlan32 cplan{};
   cplan.seq_base = impl_->seq_len;
   for (int step = 0; step < K; ++step) {
     const int node = accepted_nodes[static_cast<size_t>(step)];
     if (node < 0 || node >= impl_->last_tree_m) vx::fail("commit_tree_path: node {} out of range", node);
-    cplan.src_swa[step] = impl_->last_slots_swa[static_cast<size_t>(node)];
-    cplan.src_glob[step] = impl_->last_slots_glob[static_cast<size_t>(node)];
+    const int src_glob = impl_->last_slots_glob[static_cast<size_t>(node)];
+    impl_->check_kv_capacity(src_glob + 1, "commit_tree_path");
+    cplan.src_swa_node[step] = node;
+    cplan.src_glob[step] = src_glob;
   }
   const int max_kv_blocks = (impl_->max_kv_dim + 255) / 256;
   const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),

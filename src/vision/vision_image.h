@@ -46,16 +46,24 @@ struct VisionGridGeometry {
   std::vector<int32_t> pixel_shuffle_index;
 };
 
-// Decode RFC 4648 base64 string (ignores ASCII whitespace).
+inline constexpr size_t kMaxImagePayloadBytes = 64ull * 1024ull * 1024ull;  // 64 MiB
+inline constexpr int kMaxImageDim = 16384;
+inline constexpr uint64_t kMaxImagePixels = 67108864ULL;  // 64 megapixels
+
+// Decode RFC 4648 base64 string (ignores ASCII whitespace, enforces kMaxImagePayloadBytes).
 std::vector<uint8_t> base64_decode(std::string_view b64);
 
 // Decode PNG / JPEG / BMP / GIF / TGA / PNM bytes into packed RGB uint8.
+// Validates dimensions via header probe before allocating pixel buffers to prevent decompression bombs.
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes);
 
-// Load an image from:
-//   - "data:image/...;base64,<payload>" data URI
-//   - "file:///path/to/img.png" or local filesystem path
-RgbImage load_image_from_source(std::string_view src);
+// Load raw encoded image bytes from:
+//   - "data:image/...;base64,<payload>" data URI (always allowed)
+//   - "file:///path/to/img.png" or local filesystem path (only when `allow_local_files == true`)
+std::vector<uint8_t> load_image_bytes_from_source(std::string_view src, bool allow_local_files = true);
+
+// Load and decode an image from data URI or (if `allow_local_files == true`) local file path.
+RgbImage load_image_from_source(std::string_view src, bool allow_local_files = true);
 
 // Exact port of `MuseGlimmerImageProcessor.smart_resize`.
 // Returns (resized_height, resized_width) divisible by `factor = patch_size * merge_size`.

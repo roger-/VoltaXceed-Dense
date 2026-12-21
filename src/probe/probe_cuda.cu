@@ -88,6 +88,7 @@ struct Nvml {
   bool load() {
 #if defined(_WIN32)
     lib = LoadLibraryA("nvml.dll");
+    if (!lib) lib = LoadLibraryA("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll");
 #else
     lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -550,11 +551,41 @@ void probe_gpus(Result& r, const Options& o) {
         }
       }
     }
+    if (nvml_h && nvml.driver_model) {
+      int cur = -1, pend = -1;
+      if (nvml.driver_model(nvml_h, &cur, &pend) == 0)
+        g.driver_model = cur == 0 ? "WDDM" : cur == 1 ? "TCC" : cur == 2 ? "MCDM" : "?";
+    }
+#if defined(_WIN32)
+    if (g.driver_model.empty()) {
+      g.driver_model = p.tccDriver ? "TCC" : "WDDM";
+    }
+#endif
     const bool dev_selected =
         o.devices.empty() || std::find(o.devices.begin(), o.devices.end(), d) != o.devices.end();
     bool have_free = false;
     bool dev_set = false;
     bool kernel_checked = false;
+    bool nvml_mem_failed = false;
+    bool have_nvml_wddm_free = false;
+#if defined(_WIN32)
+    // On Windows WDDM, query NVML physical free VRAM matched by PCI Bus ID BEFORE cudaSetDevice()
+    // so we capture raw physical free GDDR6 prior to CUDA primary context inflation and immune to
+    // WDDM per-process virtual quota over-reporting.
+    if (g.driver_model == "WDDM" && nvml_h && nvml.memory_info) {
+      NvmlMemory mem{};
+      if (nvml.memory_info(nvml_h, &mem) == 0) {
+        g.vram_free = mem.free;
+        if (mem.total > 0 && static_cast<uint64_t>(mem.total) > g.vram_total) {
+          g.vram_total = static_cast<uint64_t>(mem.total);
+        }
+        have_free = true;
+        have_nvml_wddm_free = true;
+      } else {
+        nvml_mem_failed = true;
+      }
+    }
+#endif
     if (o.measure_links && dev_selected && g.error.empty()) {
       const cudaError_t se = cudaSetDevice(d);
       if (se == cudaSuccess) {
@@ -563,19 +594,21 @@ void probe_gpus(Result& r, const Options& o) {
         size_t fr = 0, tot = 0;
         const cudaError_t me = cudaMemGetInfo(&fr, &tot);
         if (me == cudaSuccess) {
-          g.vram_free = fr;
+          if (!have_nvml_wddm_free) {
+            g.vram_free = fr;
+          }
           if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
             g.vram_total = static_cast<uint64_t>(tot);
           }
           have_free = true;
         } else {
           (void)cudaGetLastError();
-          g.vram_free = 0;
+          if (!have_nvml_wddm_free) g.vram_free = 0;
           g.error = std::string("cudaMemGetInfo failed: ") + cudaGetErrorString(me);
         }
       } else {
         (void)cudaGetLastError();
-        g.vram_free = 0;
+        if (!have_nvml_wddm_free) g.vram_free = 0;
         g.error = std::string("cannot create a context: ") + cudaGetErrorString(se);
       }
     }
@@ -599,9 +632,8 @@ void probe_gpus(Result& r, const Options& o) {
                    arch_mismatch_message(g.cc_major, g.cc_minor);
       }
     }
-    bool nvml_mem_failed = false;
     if (nvml_h) {
-      if (!dev_set && nvml.memory_info) {
+      if (!have_free && !dev_set && !nvml_mem_failed && nvml.memory_info) {
         NvmlMemory mem{};
         if (nvml.memory_info(nvml_h, &mem) == 0) {
           g.vram_free = mem.free;
@@ -635,15 +667,7 @@ void probe_gpus(Result& r, const Options& o) {
       if (nvml.max_clock && nvml.max_clock(nvml_h, 1, &v) == 0 && v > 0) g.sm_clock_max_mhz = static_cast<int>(v);
       if (nvml.max_clock && nvml.max_clock(nvml_h, 2, &v) == 0 && v > 0) g.mem_clock_max_mhz = static_cast<int>(v);
       if (nvml.clock_info && nvml.clock_info(nvml_h, 1, &v) == 0 && v > 0) g.sm_clock_cur_mhz = static_cast<int>(v);
-      int cur = -1, pend = -1;
-      if (nvml.driver_model && nvml.driver_model(nvml_h, &cur, &pend) == 0)
-        g.driver_model = cur == 0 ? "WDDM" : cur == 1 ? "TCC" : cur == 2 ? "MCDM" : "?";
     }
-#if defined(_WIN32)
-    if (g.driver_model.empty()) {
-      g.driver_model = p.tccDriver ? "TCC" : "WDDM";
-    }
-#endif
     if (!have_free && !o.measure_links && (!have_nvml || !nvml_h || nvml_mem_failed) && dev_selected && g.error.empty()) {
       // Fallback ONLY when NVML itself or per-device NVML memory telemetry is unavailable (e.g. WSL2 / Jetson iGPU /
       // unlocked CMP 170HX patched drivers) AND d is in the requested device set: never create CUDA contexts on

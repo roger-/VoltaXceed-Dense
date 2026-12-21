@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(VoltaXceedDense VERSION 0.1.1 LANGUAGES CXX)
+project(VoltaXceedDense VERSION 0.1.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,7 +38,7 @@ else()
   endif()
 endif()
 
-set(_VXD_BUILD_ID "0.1.1-sm70")
+set(_VXD_BUILD_ID "0.1.2-sm70")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_VXD_BUILD_ID}\""
@@ -68,7 +68,10 @@ if(VXD_CUDA)
   set(CMAKE_CUDA_ARCHITECTURES "${VXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   if(MSVC)
-    add_link_options(/NODEFAULTLIB:LIBCMT)
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+      set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    add_link_options(/NODEFAULTLIB:LIBCMT "$<$<CONFIG:Debug>:/NODEFAULTLIB:LIBCMTD>")
   endif()
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 20)
@@ -95,7 +98,7 @@ add_library(vxdhost STATIC
 )
 target_include_directories(vxdhost PUBLIC src third_party)
 if(WIN32)
-  target_link_libraries(vxdhost PUBLIC synchronization ws2_32)
+  target_link_libraries(vxdhost PUBLIC synchronization ws2_32 shell32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(vxdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

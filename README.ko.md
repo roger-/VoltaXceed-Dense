@@ -4,7 +4,7 @@
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong>
 </p>
 
-[![Release](https://img.shields.io/badge/release-v0.1.1-2563EB.svg)](https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.1)
+[![Release](https://img.shields.io/badge/release-v0.1.2-2563EB.svg)](https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.2)
 [![Arch](https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg)](#빠른-시작)
 [![HF VTQ](https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg)](#허깅페이스-vtq-모델-다운로드)
 [![Vision](https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg)](#멀티모달-비전-auto-tier-vramram)
@@ -67,6 +67,12 @@ hf download karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw --local-dir ./vtq_5.1b
 
 **`1× Tesla V100-SXM2-16GB`** (`sm_70`, 순정 `300 W` TDP, `32K` 컨텍스트, `100%` 풀-VRAM) 환경에서 매 회차 시작 전 **`≤58°C` 냉각 대기**(`--cooldown-temp 58 --cooldown-sec 3`), 워밍업 제외 Best-of-3 기준으로 측정했습니다.
 
+**`v0.1.2` 주요 실사용 안정화 및 기능 확장 내역**:
+- **공식 Muse-Glimmer 1.5 멀티-세그먼트 추론 파서 & OpenAI ATEM 툴콜 정식 지원**: `vxd serve`와 `vxd run` 양쪽에 `MuseStreamParser`(`to=self`/`to=user`/`to=commentary`/`to=<tool>`)를 적용해 `assistant to=user` 및 사고 과정 유출을 원천 차단하고, ATEM `<atem:function_calls>` 기반 OpenAI `tools`/`tool_choice`/`role: "tool"`(스트리밍·비스트리밍 `tool_calls`, `finish_reason: "tool_calls"`)을 완전 지원합니다.
+- **HTTP 서버 보안·표준 프로토콜 전면 보강**: `/chat/completions` 포함 전 경로 `--api-key` 인증 강제, HTTP 이미지 `data:` URI 전용 제한(`--allow-local-images` 옵트인) + `stbi_info_from_memory` PNG 폭탄 차단 + 로컬호스트 전용 CORS, 30초 소켓 타임아웃·최대 64동시접속·워커 스레드 안전 조인, `poll()` 루프 + IPv6/`localhost` `getaddrinfo()`, `Expect: 100-continue`, 엄격한 `Content-Length`/chunked TE 검증, `HEAD /health`·`GET /v1/models/{id}`·`POST /v1/completions`·`include_usage`, `vxd serve` 기본값 100% 무손실 전환(`0.0 / 0.0`), 전체 OpenAI 샘플링(`top_p`/`top_k`/`min_p`/페널티/`logit_bias`), 웹 플레이그라운드 업그레이드(API 키, Stop 버튼, `auto` 추론 강도).
+- **토크나이저·JSON 스키마 문법·SpecInfer 개선**: `O(L log L)` BPE, RFC 3629 UTF-8 `U+FFFD` 스트리밍 디코더 및 `json_escape()`, JSON 서로게이트 페어 디코딩, `JsonSchemaGrammar` 256B+ 키·UTF-8/이스케이프·`enum`/`const`/nullable/`$ref`/`anyOf`·재귀/캐시 상한, `T > 0` 문법 SpecInfer 수정, 공유 타깃 버킷 EWMA 영속화.
+- **멀티-NUMA CPU 오프로드·WDDM/NVML 플래너·엔진 안전성**: 멀티소켓/NPS4 서버에서 `num_threads < numa_nodes` 시 스트라이프가 누락되던 `CpuFfnPool` 결함 수정(실기 V100 `vxd kcheck` **22/22 PASS**, `0 failure(s)`), `FITQ_T2/T2P5/T3` AVX2 `kBiasInt <= 30` 가드 수정, WDDM `-1024 MiB` 중복 차감 제거 + NVML PCI Bus ID 매칭 + `--vram-margin-mb` + `mmproj` VRAM 예약, 컨텍스트 길이 OOB 경계 검사, 영속 DMA/프리필 슬롯 상태 및 `ev_embd_raw_copied` 동기화, Windows UTF-8 CLI 인자, 불리언 `sliding_window_pattern`, 엄격한 CLI 숫자 파싱.
+
 **`v0.1.1` 주요 최적화 내역**:
 - **전용 `k_flash_tree_attention_d128`**: SMEM `4.7 KiB` (기존 `18.5 KiB`), `o_acc[4]`, Volta SFU `__expf`, 분기 없는 SWA 링래핑 → **디코드/트리 FlashAttention `1.53~1.65×` 가속**.
 - **104회 융합 `PostNorm + Residual + NextRMSNorm + FWHT-128/2×64`** (`launch_postnorm_res_and_fitq_act`): 52개 레이어 전체 + FinalNorm의 커널 런치와 HBM2 왕복 제거 (`PostNorm+Res` `0.94 ms → 0.015 ms/step`).
@@ -122,12 +128,12 @@ hf download karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw --local-dir ./vtq_5.1b
 
 ## 빠른 시작
 
-### 1. 프리빌드 릴리즈 다운로드 (`v0.1.1` Linux `x86_64` Volta `sm_70`) 또는 소스 빌드
+### 1. 프리빌드 릴리즈 다운로드 (`v0.1.2` Linux `x86_64` Volta `sm_70`) 또는 소스 빌드
 
 ```bash
 # 방법 A: Linux x86_64 Volta sm_70 프리빌드 바이너리 (CUDA 12.x)
-curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.1/voltaxceed-dense-v0.1.1-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.1-linux-x86_64-sm70.tar.gz
+curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.2/voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
 
 # 방법 B: 소스에서 직접 빌드 (CUDA 12.8 / 12.9, -Werror 경고 0)
 cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WERROR=ON

@@ -1,10 +1,14 @@
 #include "spec/json_grammar.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
 #include "core/error.h"
+#include "core/json.h"
 
 namespace axd::spec {
 
@@ -19,6 +23,8 @@ enum Phase : uint8_t {
   kObjOpen,
   kObjFirstKeyOrEnd,
   kObjInKey,
+  kObjKeyEsc,
+  kObjKeyHex,
   kObjColon,
   kObjVal,
   kObjAfterVal,
@@ -52,9 +58,17 @@ enum Phase : uint8_t {
   kNullBody,
 
   kAnyStart,
+
+  kEnumStart,
+  kEnumBody,
+
+  kUnionStart,
 };
 
 constexpr uint8_t kMaxWsRun = 8;
+constexpr uint16_t kMaxObjKeyBytes = 256;
+constexpr int kMaxSchemaParseDepth = 64;
+constexpr size_t kMaxMaskCacheEntries = 4096;
 
 inline bool is_json_ws(uint8_t b) {
   return b == ' ' || b == '\n' || b == '\r' || b == '\t';
@@ -64,12 +78,31 @@ inline bool is_hex_digit(uint8_t b) {
   return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
 }
 
+void append_utf8_codepoint(std::string& out, uint32_t cp) {
+  if (cp < 0x80u) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800u) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp < 0x10000u) {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
 // Minimal recursive JSON DOM used solely for compiling `json_schema` objects at prompt load time.
 struct MiniJson {
   enum class Type : uint8_t { Null, Bool, Number, String, Array, Object };
   Type type = Type::Null;
   bool bval = false;
   double nval = 0.0;
+  std::string nraw;
   std::string sval;
   std::vector<MiniJson> arr;
   std::vector<std::pair<std::string, MiniJson>> obj;
@@ -81,6 +114,37 @@ struct MiniJson {
     }
     return nullptr;
   }
+
+  std::string dump_canonical() const {
+    switch (type) {
+      case Type::Null: return "null";
+      case Type::Bool: return bval ? "true" : "false";
+      case Type::Number: return nraw.empty() ? "0" : nraw;
+      case Type::String: return "\"" + vx::json_escape(sval) + "\"";
+      case Type::Array: {
+        std::string o = "[";
+        for (size_t i = 0; i < arr.size(); ++i) {
+          if (i > 0) o.push_back(',');
+          o += arr[i].dump_canonical();
+        }
+        o.push_back(']');
+        return o;
+      }
+      case Type::Object: {
+        std::string o = "{";
+        for (size_t i = 0; i < obj.size(); ++i) {
+          if (i > 0) o.push_back(',');
+          o.push_back('"');
+          o += vx::json_escape(obj[i].first);
+          o += "\":";
+          o += obj[i].second.dump_canonical();
+        }
+        o.push_back('}');
+        return o;
+      }
+    }
+    return "null";
+  }
 };
 
 class MiniJsonParser {
@@ -89,8 +153,10 @@ class MiniJsonParser {
 
   MiniJson parse() {
     skip_ws();
-    MiniJson v = parse_val();
+    if (pos_ >= s_.size()) vx::fail("json_schema parser: empty schema");
+    MiniJson v = parse_val(0);
     skip_ws();
+    if (pos_ != s_.size()) vx::fail("json_schema parser: trailing characters at byte {}", pos_);
     return v;
   }
 
@@ -105,12 +171,29 @@ class MiniJsonParser {
     return s_[pos_++];
   }
 
+  uint32_t parse_hex4() {
+    if (pos_ + 4 > s_.size()) vx::fail("json_schema parser: truncated \\u escape");
+    uint32_t cp = 0;
+    for (int k = 0; k < 4; ++k) {
+      const char ch = s_[pos_++];
+      cp <<= 4;
+      if (ch >= '0' && ch <= '9') cp |= static_cast<uint32_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') cp |= static_cast<uint32_t>(10 + (ch - 'a'));
+      else if (ch >= 'A' && ch <= 'F') cp |= static_cast<uint32_t>(10 + (ch - 'A'));
+      else vx::fail("json_schema parser: invalid hex digit in \\u escape");
+    }
+    return cp;
+  }
+
   std::string parse_str() {
     if (get() != '"') vx::fail("json_schema parser: expected '\"'");
     std::string out;
     while (pos_ < s_.size()) {
       const char c = get();
       if (c == '"') return out;
+      if (static_cast<uint8_t>(c) < 0x20u) {
+        vx::fail("json_schema parser: unescaped control character in string");
+      }
       if (c == '\\') {
         const char e = get();
         switch (e) {
@@ -123,23 +206,29 @@ class MiniJsonParser {
           case 'r': out.push_back('\r'); break;
           case 't': out.push_back('\t'); break;
           case 'u': {
-            if (pos_ + 4 > s_.size()) vx::fail("json_schema parser: truncated \\u escape");
-            const uint32_t cp = static_cast<uint32_t>(
-                std::stoul(std::string(s_.substr(pos_, 4)), nullptr, 16));
-            pos_ += 4;
-            if (cp < 0x80) {
-              out.push_back(static_cast<char>(cp));
-            } else if (cp < 0x800) {
-              out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-            } else {
-              out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-              out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-              out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            uint32_t cp = parse_hex4();
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+              if (pos_ + 6 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                const size_t saved = pos_;
+                pos_ += 2;
+                const uint32_t lo = parse_hex4();
+                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                  cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                } else {
+                  pos_ = saved;
+                  cp = 0xFFFDu;
+                }
+              } else {
+                cp = 0xFFFDu;
+              }
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+              cp = 0xFFFDu;
             }
+            append_utf8_codepoint(out, cp);
             break;
           }
-          default: out.push_back(e); break;
+          default:
+            vx::fail("json_schema parser: invalid escape '\\{}'", e);
         }
       } else {
         out.push_back(c);
@@ -148,7 +237,10 @@ class MiniJsonParser {
     vx::fail("json_schema parser: unterminated string");
   }
 
-  MiniJson parse_val() {
+  MiniJson parse_val(int depth) {
+    if (depth > kMaxSchemaParseDepth) {
+      vx::fail("json_schema parser: nesting depth exceeds {}", kMaxSchemaParseDepth);
+    }
     skip_ws();
     const char c = peek();
     if (c == '"') {
@@ -171,7 +263,7 @@ class MiniJsonParser {
         std::string k = parse_str();
         skip_ws();
         if (get() != ':') vx::fail("json_schema parser: expected ':'");
-        MiniJson child = parse_val();
+        MiniJson child = parse_val(depth + 1);
         v.obj.emplace_back(std::move(k), std::move(child));
         skip_ws();
         const char sep = get();
@@ -190,7 +282,7 @@ class MiniJsonParser {
         return v;
       }
       while (true) {
-        v.arr.push_back(parse_val());
+        v.arr.push_back(parse_val(depth + 1));
         skip_ws();
         const char sep = get();
         if (sep == ']') break;
@@ -219,13 +311,39 @@ class MiniJsonParser {
     if (c == '-' || (c >= '0' && c <= '9')) {
       const size_t start = pos_;
       if (peek() == '-') ++pos_;
-      while (pos_ < s_.size() && ((s_[pos_] >= '0' && s_[pos_] <= '9') || s_[pos_] == '.' ||
-                                  s_[pos_] == 'e' || s_[pos_] == 'E' || s_[pos_] == '+' || s_[pos_] == '-')) {
+      if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+        vx::fail("json_schema parser: invalid number at byte {}", start);
+      }
+      if (s_[pos_] == '0') {
         ++pos_;
+      } else {
+        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+      }
+      if (pos_ < s_.size() && s_[pos_] == '.') {
+        ++pos_;
+        if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+          vx::fail("json_schema parser: invalid fraction at byte {}", start);
+        }
+        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+      }
+      if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+        ++pos_;
+        if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+        if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+          vx::fail("json_schema parser: invalid exponent at byte {}", start);
+        }
+        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
       }
       MiniJson v;
       v.type = MiniJson::Type::Number;
-      v.nval = std::stod(std::string(s_.substr(start, pos_ - start)));
+      v.nraw = std::string(s_.substr(start, pos_ - start));
+      errno = 0;
+      char* endp = nullptr;
+      const double dv = std::strtod(v.nraw.c_str(), &endp);
+      if (errno == ERANGE || !endp || *endp != '\0' || !std::isfinite(dv)) {
+        vx::fail("json_schema parser: out-of-range or invalid number '{}'", v.nraw);
+      }
+      v.nval = dv;
       return v;
     }
     vx::fail("json_schema parser: unexpected character '{}'", c);
@@ -234,6 +352,45 @@ class MiniJsonParser {
   std::string_view s_;
   size_t pos_ = 0;
 };
+
+const MiniJson* resolve_json_pointer(const MiniJson& root, std::string_view ref) {
+  if (ref == "#") return &root;
+  if (!ref.starts_with("#/")) return nullptr;
+  const MiniJson* cur = &root;
+  size_t p = 2;
+  while (p <= ref.size()) {
+    const size_t slash = ref.find('/', p);
+    const std::string_view raw_seg =
+        (slash == std::string_view::npos) ? ref.substr(p) : ref.substr(p, slash - p);
+    std::string seg;
+    seg.reserve(raw_seg.size());
+    for (size_t i = 0; i < raw_seg.size(); ++i) {
+      if (raw_seg[i] == '~' && i + 1 < raw_seg.size()) {
+        if (raw_seg[i + 1] == '1') { seg.push_back('/'); ++i; continue; }
+        if (raw_seg[i + 1] == '0') { seg.push_back('~'); ++i; continue; }
+      }
+      seg.push_back(raw_seg[i]);
+    }
+    if (cur->type == MiniJson::Type::Object) {
+      cur = cur->find(seg);
+      if (!cur) return nullptr;
+    } else if (cur->type == MiniJson::Type::Array) {
+      if (seg.empty()) return nullptr;
+      size_t idx = 0;
+      for (char ch : seg) {
+        if (ch < '0' || ch > '9') return nullptr;
+        idx = idx * 10 + static_cast<size_t>(ch - '0');
+      }
+      if (idx >= cur->arr.size()) return nullptr;
+      cur = &cur->arr[idx];
+    } else {
+      return nullptr;
+    }
+    if (slash == std::string_view::npos) break;
+    p = slash + 1;
+  }
+  return cur;
+}
 
 }  // namespace
 
@@ -343,25 +500,247 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
 
   MiniJsonParser parser(schema_json);
   const MiniJson root_dom = parser.parse();
+  if (root_dom.type != MiniJson::Type::Object) {
+    vx::fail("JsonSchemaGrammar: root schema must be a JSON object");
+  }
 
-  auto compile_rec = [&](auto& self, const MiniJson& dom) -> int {
+  std::unordered_map<std::string, int> ref_cache;
+
+  auto compile_into = [&](auto& self, const MiniJson& dom, int target_idx, int depth) -> int {
+    if (depth > kMaxSchemaParseDepth) {
+      vx::fail("JsonSchemaGrammar: schema reference/nesting depth exceeds {}", kMaxSchemaParseDepth);
+    }
     if (dom.type != MiniJson::Type::Object) return any_val_idx_;
-    const MiniJson* tnode = dom.find("type");
-    const std::string tstr = (tnode && tnode->type == MiniJson::Type::String) ? tnode->sval : "";
 
-    const int my_idx = static_cast<int>(nodes_.size());
-    nodes_.push_back(SchemaNode{});
+    // 1) Resolve JSON Pointer `$ref` (`#/$defs/...`, `#/definitions/...`, etc.) with recursion memoization.
+    if (const MiniJson* ref_node = dom.find("$ref")) {
+      if (ref_node->type != MiniJson::Type::String) {
+        vx::fail("JsonSchemaGrammar: '$ref' must be a string");
+      }
+      const std::string& ref_str = ref_node->sval;
+      if (auto it = ref_cache.find(ref_str); it != ref_cache.end()) {
+        return it->second;
+      }
+      const MiniJson* target_dom = resolve_json_pointer(root_dom, ref_str);
+      if (!target_dom) {
+        vx::fail("JsonSchemaGrammar: unresolved $ref '{}'", ref_str);
+      }
+      const int slot = (target_idx >= 0) ? target_idx : static_cast<int>(nodes_.size());
+      if (target_idx < 0) nodes_.push_back(SchemaNode{});
+      ref_cache[ref_str] = slot;
+      const int actual = self(self, *target_dom, slot, depth + 1);
+      ref_cache[ref_str] = actual;
+      return actual;
+    }
+
+    auto alloc_slot = [&]() -> int {
+      if (target_idx >= 0) return target_idx;
+      const int idx = static_cast<int>(nodes_.size());
+      nodes_.push_back(SchemaNode{});
+      return idx;
+    };
+
+    // 2) `const` keyword -> 1-element Enum.
+    if (const MiniJson* cv = dom.find("const")) {
+      const int my_idx = alloc_slot();
+      nodes_[static_cast<size_t>(my_idx)].kind = Kind::Enum;
+      nodes_[static_cast<size_t>(my_idx)].enum_literals = {cv->dump_canonical()};
+      return my_idx;
+    }
+
+    // 3) `enum` keyword -> finite literal Enum (up to 64 distinct literals).
+    if (const MiniJson* ev = dom.find("enum")) {
+      if (ev->type != MiniJson::Type::Array || ev->arr.empty()) {
+        vx::fail("JsonSchemaGrammar: 'enum' must be a non-empty array");
+      }
+      std::vector<std::string> lits;
+      lits.reserve(ev->arr.size());
+      for (const auto& elem : ev->arr) {
+        std::string lit = elem.dump_canonical();
+        if (std::find(lits.begin(), lits.end(), lit) == lits.end()) {
+          lits.push_back(std::move(lit));
+        }
+      }
+      if (lits.size() > 64) {
+        vx::fail("JsonSchemaGrammar: 'enum' has {} entries (max 64 supported)", lits.size());
+      }
+      const int my_idx = alloc_slot();
+      nodes_[static_cast<size_t>(my_idx)].kind = Kind::Enum;
+      nodes_[static_cast<size_t>(my_idx)].enum_literals = std::move(lits);
+      return my_idx;
+    }
+
+    // Helper to build a deduplicated Kind::Union node from compiled branch indices.
+    auto build_union_node = [&](const std::vector<int>& raw_branches) -> int {
+      std::vector<int> flat;
+      auto flatten = [&](auto& frec, int bidx) -> void {
+        if (nodes_[static_cast<size_t>(bidx)].kind == Kind::Union) {
+          for (int sub : nodes_[static_cast<size_t>(bidx)].union_branches) frec(frec, sub);
+        } else {
+          flat.push_back(bidx);
+        }
+      };
+      for (int bidx : raw_branches) flatten(flatten, bidx);
+
+      for (int bidx : flat) {
+        if (nodes_[static_cast<size_t>(bidx)].kind == Kind::Any) {
+          if (target_idx >= 0) {
+            nodes_[static_cast<size_t>(target_idx)].kind = Kind::Any;
+            return target_idx;
+          }
+          return any_val_idx_;
+        }
+      }
+
+      // Merge Enum branches together and deduplicate scalar types (Number subsumes Integer).
+      bool has_number = false;
+      for (int bidx : flat) {
+        if (nodes_[static_cast<size_t>(bidx)].kind == Kind::Number) has_number = true;
+      }
+      std::vector<std::string> merged_enums;
+      std::vector<int> final_branches;
+      bool seen_obj = false, seen_arr = false, seen_str = false, seen_num = false,
+           seen_bool = false, seen_null = false;
+
+      for (int bidx : flat) {
+        const auto& bn = nodes_[static_cast<size_t>(bidx)];
+        switch (bn.kind) {
+          case Kind::Enum:
+            for (const auto& lit : bn.enum_literals) {
+              if (std::find(merged_enums.begin(), merged_enums.end(), lit) == merged_enums.end()) {
+                merged_enums.push_back(lit);
+              }
+            }
+            break;
+          case Kind::Object:
+            if (seen_obj) {
+              vx::fail("JsonSchemaGrammar: ambiguous anyOf/oneOf with multiple object schemas is not supported");
+            }
+            seen_obj = true;
+            final_branches.push_back(bidx);
+            break;
+          case Kind::Array:
+            if (seen_arr) {
+              vx::fail("JsonSchemaGrammar: ambiguous anyOf/oneOf with multiple array schemas is not supported");
+            }
+            seen_arr = true;
+            final_branches.push_back(bidx);
+            break;
+          case Kind::String:
+            if (!seen_str) { seen_str = true; final_branches.push_back(bidx); }
+            break;
+          case Kind::Integer:
+            if (!has_number && !seen_num) { seen_num = true; final_branches.push_back(bidx); }
+            break;
+          case Kind::Number:
+            if (!seen_num) { seen_num = true; final_branches.push_back(bidx); }
+            break;
+          case Kind::Boolean:
+            if (!seen_bool) { seen_bool = true; final_branches.push_back(bidx); }
+            break;
+          case Kind::Null:
+            if (!seen_null) { seen_null = true; final_branches.push_back(bidx); }
+            break;
+          default:
+            break;
+        }
+      }
+      if (!merged_enums.empty()) {
+        // Filter out enum literals already subsumed by a broader primitive branch.
+        std::vector<std::string> rem_enums;
+        for (const auto& lit : merged_enums) {
+          if (lit.empty()) continue;
+          const char c0 = lit[0];
+          if ((c0 == '"' && seen_str) || (c0 == 'n' && seen_null) ||
+              ((c0 == 't' || c0 == 'f') && seen_bool) ||
+              ((c0 == '-' || (c0 >= '0' && c0 <= '9')) && seen_num)) {
+            continue;
+          }
+          rem_enums.push_back(lit);
+        }
+        if (!rem_enums.empty()) {
+          if (rem_enums.size() > 64) {
+            vx::fail("JsonSchemaGrammar: merged union enum exceeds 64 entries");
+          }
+          const int eidx = static_cast<int>(nodes_.size());
+          SchemaNode en{};
+          en.kind = Kind::Enum;
+          en.enum_literals = std::move(rem_enums);
+          nodes_.push_back(std::move(en));
+          final_branches.push_back(eidx);
+        }
+      }
+
+      if (final_branches.empty()) {
+        vx::fail("JsonSchemaGrammar: empty union schema");
+      }
+      if (final_branches.size() == 1 && target_idx < 0) {
+        return final_branches[0];
+      }
+      const int my_idx = alloc_slot();
+      if (final_branches.size() == 1) {
+        const SchemaNode copy_node = nodes_[static_cast<size_t>(final_branches[0])];
+        nodes_[static_cast<size_t>(my_idx)] = copy_node;
+        return my_idx;
+      }
+      nodes_[static_cast<size_t>(my_idx)].kind = Kind::Union;
+      nodes_[static_cast<size_t>(my_idx)].union_branches = std::move(final_branches);
+      return my_idx;
+    };
+
+    // 4) `anyOf` / `oneOf` combinators (including Pydantic `Optional[T]` -> `anyOf: [T, {"type":"null"}]`).
+    const MiniJson* union_kw = dom.find("anyOf");
+    if (!union_kw) union_kw = dom.find("oneOf");
+    if (union_kw) {
+      if (union_kw->type != MiniJson::Type::Array || union_kw->arr.empty()) {
+        vx::fail("JsonSchemaGrammar: 'anyOf'/'oneOf' must be a non-empty array");
+      }
+      std::vector<int> branches;
+      branches.reserve(union_kw->arr.size());
+      for (const auto& sub : union_kw->arr) {
+        branches.push_back(self(self, sub, -1, depth + 1));
+      }
+      return build_union_node(branches);
+    }
+
+    // 5) `type` as array (e.g. `{"type": ["string", "null"]}` or `{"type": ["object", "null"], "properties": ...}`).
+    const MiniJson* tnode = dom.find("type");
+    if (tnode && tnode->type == MiniJson::Type::Array) {
+      if (tnode->arr.empty()) vx::fail("JsonSchemaGrammar: 'type' array must be non-empty");
+      std::vector<int> branches;
+      branches.reserve(tnode->arr.size());
+      for (const auto& telem : tnode->arr) {
+        if (telem.type != MiniJson::Type::String) {
+          vx::fail("JsonSchemaGrammar: entries in 'type' array must be strings");
+        }
+        MiniJson synth = dom;
+        for (auto& kv : synth.obj) {
+          if (kv.first == "type") {
+            kv.second = telem;
+            break;
+          }
+        }
+        branches.push_back(self(self, synth, -1, depth + 1));
+      }
+      return build_union_node(branches);
+    }
+
+    const std::string tstr = (tnode && tnode->type == MiniJson::Type::String) ? tnode->sval : "";
+    const int my_idx = alloc_slot();
 
     if (tstr == "array") {
+      nodes_[static_cast<size_t>(my_idx)].kind = Kind::Array;
       int item_idx = any_val_idx_;
       if (const MiniJson* it = dom.find("items")) {
-        item_idx = self(self, *it);
+        item_idx = self(self, *it, -1, depth + 1);
       }
-      nodes_[static_cast<size_t>(my_idx)].kind = Kind::Array;
       nodes_[static_cast<size_t>(my_idx)].items_idx = item_idx;
       return my_idx;
     }
-    if (tstr == "object" || dom.find("properties") != nullptr) {
+    if (tstr == "object" || (tstr.empty() && dom.find("properties") != nullptr)) {
+      // Set kind before recursing into children so self-recursive `$ref` inside `anyOf` sees `Kind::Object`.
+      nodes_[static_cast<size_t>(my_idx)].kind = Kind::Object;
+
       std::vector<std::string> req_names;
       if (const MiniJson* req = dom.find("required"); req && req->type == MiniJson::Type::Array) {
         for (const auto& elem : req->arr) {
@@ -369,28 +748,54 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
         }
       }
       bool add_props = true;
-      if (const MiniJson* ap = dom.find("additionalProperties"); ap && ap->type == MiniJson::Type::Bool) {
-        add_props = ap->bval;
+      int add_props_schema = any_val_idx_;
+      if (const MiniJson* ap = dom.find("additionalProperties")) {
+        if (ap->type == MiniJson::Type::Bool) {
+          add_props = ap->bval;
+        } else if (ap->type == MiniJson::Type::Object) {
+          add_props = true;
+          add_props_schema = self(self, *ap, -1, depth + 1);
+        }
       }
 
       std::vector<Prop> props;
       uint64_t req_mask = 0;
       if (const MiniJson* pr = dom.find("properties"); pr && pr->type == MiniJson::Type::Object) {
+        if (pr->obj.size() > 64) {
+          vx::fail("JsonSchemaGrammar: object schema has {} properties (max 64 supported)", pr->obj.size());
+        }
         for (const auto& kv : pr->obj) {
-          if (props.size() >= 64) break;
           Prop p;
           p.name = kv.first;
-          p.schema_idx = self(self, kv.second);
+          p.schema_idx = self(self, kv.second, -1, depth + 1);
           p.required = std::find(req_names.begin(), req_names.end(), p.name) != req_names.end();
           if (p.required) req_mask |= (1ull << props.size());
           props.push_back(std::move(p));
         }
       }
+      // Ensure required properties not explicitly listed under `properties` are still enforced.
+      for (const auto& rname : req_names) {
+        const bool exists = std::any_of(props.begin(), props.end(),
+                                        [&](const Prop& p) { return p.name == rname; });
+        if (!exists) {
+          if (props.size() >= 64) {
+            vx::fail("JsonSchemaGrammar: object schema required+properties exceeds 64 keys");
+          }
+          Prop p;
+          p.name = rname;
+          p.schema_idx = add_props_schema;
+          p.required = true;
+          req_mask |= (1ull << props.size());
+          props.push_back(std::move(p));
+        }
+      }
+
       auto& dst = nodes_[static_cast<size_t>(my_idx)];
       dst.kind = Kind::Object;
       dst.props = std::move(props);
       dst.required_mask = req_mask;
       dst.additional_props = add_props;
+      dst.additional_props_schema_idx = add_props_schema;
       return my_idx;
     }
     if (tstr == "string") {
@@ -413,11 +818,42 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
       nodes_[static_cast<size_t>(my_idx)].kind = Kind::Null;
       return my_idx;
     }
+    if (!tstr.empty()) {
+      vx::fail("JsonSchemaGrammar: unsupported schema type '{}'", tstr);
+    }
     nodes_[static_cast<size_t>(my_idx)].kind = Kind::Any;
     return my_idx;
   };
 
-  root_idx_ = compile_rec(compile_rec, root_dom);
+  root_idx_ = compile_into(compile_into, root_dom, -1, 0);
+}
+
+bool JsonSchemaGrammar::can_node_start_with_byte(int idx, uint8_t b, int depth) const {
+  if (depth > 16 || idx < 0 || static_cast<size_t>(idx) >= nodes_.size()) return false;
+  const auto& sn = nodes_[static_cast<size_t>(idx)];
+  switch (sn.kind) {
+    case Kind::Array:   return b == '[';
+    case Kind::Object:  return b == '{';
+    case Kind::String:  return b == '"';
+    case Kind::Integer: return b == '-' || (b >= '0' && b <= '9');
+    case Kind::Number:  return b == '-' || (b >= '0' && b <= '9');
+    case Kind::Boolean: return b == 't' || b == 'f';
+    case Kind::Null:    return b == 'n';
+    case Kind::Any:
+      return b == '{' || b == '[' || b == '"' || b == 't' || b == 'f' || b == 'n' ||
+             b == '-' || (b >= '0' && b <= '9');
+    case Kind::Enum:
+      for (const auto& lit : sn.enum_literals) {
+        if (!lit.empty() && static_cast<uint8_t>(lit[0]) == b) return true;
+      }
+      return false;
+    case Kind::Union:
+      for (int sub : sn.union_branches) {
+        if (can_node_start_with_byte(sub, b, depth + 1)) return true;
+      }
+      return false;
+  }
+  return false;
 }
 
 void JsonSchemaGrammar::push_node(JsonGrammarState& st, int idx) const {
@@ -433,6 +869,8 @@ void JsonSchemaGrammar::push_node(JsonGrammarState& st, int idx) const {
     case Kind::Boolean: f.phase = kBoolOpen; break;
     case Kind::Null:    f.phase = kNullOpen; break;
     case Kind::Any:     f.phase = kAnyStart; break;
+    case Kind::Enum:    f.phase = kEnumStart; break;
+    case Kind::Union:   f.phase = kUnionStart; break;
   }
   st.frames.push_back(f);
 }
@@ -531,6 +969,7 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
           f.key_pos = 0;
           f.sub = 0xFF;
           f.phase = kObjInKey;
+          st.utf8_rem = 0;
           return true;
         }
         return fail();
@@ -563,11 +1002,31 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
           f.key_pos = 0;
           f.sub = 0xFF;
           f.phase = kObjInKey;
+          st.utf8_rem = 0;
           return true;
         }
         return fail();
       }
       case kObjInKey: {
+        if (st.utf8_rem > 0) {
+          if (b < st.utf8_min || b > st.utf8_max) return fail();
+          if (f.key_pos >= kMaxObjKeyBytes) return fail();
+          uint64_t next_cand = 0;
+          for (size_t p = 0; p < sn.props.size(); ++p) {
+            if ((f.cand_mask & (1ull << p)) &&
+                f.key_pos < sn.props[p].name.size() &&
+                static_cast<uint8_t>(sn.props[p].name[f.key_pos]) == b) {
+              next_cand |= (1ull << p);
+            }
+          }
+          if (!sn.additional_props && next_cand == 0) return fail();
+          f.cand_mask = next_cand;
+          ++f.key_pos;
+          --st.utf8_rem;
+          st.utf8_min = 0x80;
+          st.utf8_max = 0xBF;
+          return true;
+        }
         if (b == '"') {
           for (size_t p = 0; p < sn.props.size(); ++p) {
             if ((f.cand_mask & (1ull << p)) && sn.props[p].name.size() == f.key_pos) {
@@ -576,14 +1035,42 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
               return true;
             }
           }
-          if (sn.additional_props && f.key_pos > 0 && f.key_pos <= 64) {
+          if (sn.additional_props && f.key_pos <= kMaxObjKeyBytes) {
             f.sub = 0xFF;
             f.phase = kObjColon;
             return true;
           }
           return fail();
         }
-        if (b < 0x20 || b == '\\' || f.key_pos >= 128) return fail();
+        if (b < 0x20 || f.key_pos >= kMaxObjKeyBytes) return fail();
+        if (b == '\\') {
+          if (!sn.additional_props) return fail();
+          f.cand_mask = 0;
+          ++f.key_pos;
+          f.phase = kObjKeyEsc;
+          return true;
+        }
+        // Validate UTF-8 lead byte when outside ASCII.
+        if (b >= 0x80) {
+          if (b >= 0xC2 && b <= 0xDF) {
+            st.utf8_rem = 1; st.utf8_min = 0x80; st.utf8_max = 0xBF;
+          } else if (b == 0xE0) {
+            st.utf8_rem = 2; st.utf8_min = 0xA0; st.utf8_max = 0xBF;
+          } else if ((b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF)) {
+            st.utf8_rem = 2; st.utf8_min = 0x80; st.utf8_max = 0xBF;
+          } else if (b == 0xED) {
+            st.utf8_rem = 2; st.utf8_min = 0x80; st.utf8_max = 0x9F;
+          } else if (b == 0xF0) {
+            st.utf8_rem = 3; st.utf8_min = 0x90; st.utf8_max = 0xBF;
+          } else if (b >= 0xF1 && b <= 0xF3) {
+            st.utf8_rem = 3; st.utf8_min = 0x80; st.utf8_max = 0xBF;
+          } else if (b == 0xF4) {
+            st.utf8_rem = 3; st.utf8_min = 0x80; st.utf8_max = 0x8F;
+          } else {
+            return fail();
+          }
+          if (static_cast<uint16_t>(f.key_pos + st.utf8_rem) >= kMaxObjKeyBytes) return fail();
+        }
         uint64_t next_cand = 0;
         for (size_t p = 0; p < sn.props.size(); ++p) {
           if ((f.cand_mask & (1ull << p)) &&
@@ -595,6 +1082,29 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
         if (!sn.additional_props && next_cand == 0) return fail();
         f.cand_mask = next_cand;
         ++f.key_pos;
+        return true;
+      }
+      case kObjKeyEsc: {
+        if (b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't') {
+          if (f.key_pos < kMaxObjKeyBytes) ++f.key_pos;
+          f.phase = kObjInKey;
+          return true;
+        }
+        if (b == 'u') {
+          if (f.key_pos < kMaxObjKeyBytes) ++f.key_pos;
+          f.phase = kObjKeyHex;
+          f.sub = 0;
+          return true;
+        }
+        return fail();
+      }
+      case kObjKeyHex: {
+        if (!is_hex_digit(b)) return fail();
+        if (f.key_pos < kMaxObjKeyBytes) ++f.key_pos;
+        if (++f.sub >= 4) {
+          f.sub = 0xFF;
+          f.phase = kObjInKey;
+        }
         return true;
       }
       case kObjColon: {
@@ -609,7 +1119,7 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
       case kObjVal: {
         if (is_json_ws(b)) return accept_ws();
         st.ws_run = 0;
-        int child_idx = any_val_idx_;
+        int child_idx = sn.additional_props_schema_idx;
         if (f.sub != 0xFF && f.sub < sn.props.size()) {
           f.seen_mask |= (1ull << f.sub);
           child_idx = sn.props[f.sub].schema_idx;
@@ -825,6 +1335,69 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
         if (b == '{') { f.phase = kObjFirstKeyOrEnd; return true; }
         return fail();
       }
+      case kEnumStart: {
+        if (is_json_ws(b)) return accept_ws();
+        st.ws_run = 0;
+        if (sn.enum_literals.empty()) return fail();
+        const uint64_t all_e = (sn.enum_literals.size() >= 64)
+                                   ? ~0ull
+                                   : ((1ull << sn.enum_literals.size()) - 1ull);
+        f.cand_mask = all_e;
+        f.key_pos = 0;
+        f.phase = kEnumBody;
+        continue;
+      }
+      case kEnumBody: {
+        uint64_t next_cand = 0;
+        for (size_t p = 0; p < sn.enum_literals.size(); ++p) {
+          if ((f.cand_mask & (1ull << p)) &&
+              f.key_pos < sn.enum_literals[p].size() &&
+              static_cast<uint8_t>(sn.enum_literals[p][f.key_pos]) == b) {
+            next_cand |= (1ull << p);
+          }
+        }
+        if (next_cand != 0) {
+          f.cand_mask = next_cand;
+          ++f.key_pos;
+          if ((next_cand & (next_cand - 1)) == 0) {
+            int p = 0;
+            while (((next_cand >> p) & 1ull) == 0) ++p;
+            if (static_cast<size_t>(p) < sn.enum_literals.size() &&
+                f.key_pos == sn.enum_literals[static_cast<size_t>(p)].size()) {
+              st.frames.pop_back();
+            }
+          }
+          return true;
+        }
+        // Check whether any candidate already matched completely at `f.key_pos` (e.g. numeric enum `1` vs `10`).
+        bool matched_complete = false;
+        for (size_t p = 0; p < sn.enum_literals.size(); ++p) {
+          if ((f.cand_mask & (1ull << p)) && f.key_pos == sn.enum_literals[p].size()) {
+            matched_complete = true;
+            break;
+          }
+        }
+        if (matched_complete) {
+          st.frames.pop_back();
+          continue;
+        }
+        return fail();
+      }
+      case kUnionStart: {
+        if (is_json_ws(b)) return accept_ws();
+        st.ws_run = 0;
+        int chosen = -1;
+        for (int bidx : sn.union_branches) {
+          if (can_node_start_with_byte(bidx, b)) {
+            chosen = bidx;
+            break;
+          }
+        }
+        if (chosen < 0) return fail();
+        st.frames.pop_back();
+        push_node(st, chosen);
+        continue;
+      }
       default:
         return fail();
     }
@@ -844,9 +1417,20 @@ bool JsonSchemaGrammar::can_end(const JsonGrammarState& st) const {
   if (st.frames.empty()) return true;
   if (st.frames.size() == 1) {
     const uint8_t ph = st.frames[0].phase;
-    return ph == kIntZeroDone || ph == kIntDigits ||
-           ph == kNumIntZero  || ph == kNumIntDigits ||
-           ph == kNumFracDigits || ph == kNumExpDigits;
+    if (ph == kIntZeroDone || ph == kIntDigits ||
+        ph == kNumIntZero  || ph == kNumIntDigits ||
+        ph == kNumFracDigits || ph == kNumExpDigits) {
+      return true;
+    }
+    if (ph == kEnumBody) {
+      const auto& f = st.frames[0];
+      const auto& sn = nodes_[static_cast<size_t>(f.node_idx)];
+      for (size_t p = 0; p < sn.enum_literals.size(); ++p) {
+        if ((f.cand_mask & (1ull << p)) && f.key_pos == sn.enum_literals[p].size()) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
@@ -880,15 +1464,24 @@ JsonGrammarState JsonSchemaGrammar::advance(const JsonGrammarState& st, int32_t 
 }
 
 std::string JsonSchemaGrammar::serialize_state(const JsonGrammarState& st) {
+  constexpr size_t kFrameBytes = 24;
   std::string key;
-  key.resize(5 + st.frames.size() * sizeof(JsonGrammarFrame));
+  key.resize(5 + st.frames.size() * kFrameBytes);
   key[0] = st.dead ? 1 : 0;
   key[1] = static_cast<char>(st.utf8_rem);
   key[2] = static_cast<char>(st.utf8_min);
   key[3] = static_cast<char>(st.utf8_max);
   key[4] = static_cast<char>(st.ws_run);
-  if (!st.frames.empty()) {
-    std::memcpy(key.data() + 5, st.frames.data(), st.frames.size() * sizeof(JsonGrammarFrame));
+  char* dst = key.data() + 5;
+  for (const auto& f : st.frames) {
+    std::memcpy(dst + 0, &f.node_idx, 2);
+    dst[2] = static_cast<char>(f.phase);
+    dst[3] = static_cast<char>(f.sub);
+    std::memcpy(dst + 4, &f.key_pos, 2);
+    std::memcpy(dst + 6, &f.aux, 2);
+    std::memcpy(dst + 8, &f.seen_mask, 8);
+    std::memcpy(dst + 16, &f.cand_mask, 8);
+    dst += kFrameBytes;
   }
   return key;
 }
@@ -934,6 +1527,9 @@ const std::vector<uint64_t>& JsonSchemaGrammar::allowed_bitset(const JsonGrammar
     }
   }
 
+  if (mask_cache_.size() >= kMaxMaskCacheEntries) {
+    mask_cache_.clear();
+  }
   auto [ins, _] = mask_cache_.emplace(key, std::move(bits));
   return ins->second;
 }
@@ -1055,6 +1651,15 @@ std::vector<int32_t> JsonSchemaGrammar::forced_tokens(const JsonGrammarState& st
         }
       } else if (f.phase == kObjColon) {
         literal = ":";
+      } else if (f.phase == kEnumStart && sn.enum_literals.size() == 1) {
+        literal = sn.enum_literals[0];
+      } else if (f.phase == kEnumBody && f.cand_mask != 0 && (f.cand_mask & (f.cand_mask - 1)) == 0) {
+        int p = 0;
+        while (((f.cand_mask >> p) & 1ull) == 0) ++p;
+        if (static_cast<size_t>(p) < sn.enum_literals.size() &&
+            f.key_pos < sn.enum_literals[static_cast<size_t>(p)].size()) {
+          literal = sn.enum_literals[static_cast<size_t>(p)].substr(f.key_pos);
+        }
       }
     }
 

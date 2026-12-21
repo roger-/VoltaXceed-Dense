@@ -26,6 +26,7 @@ namespace {
   do {                                                                                                   \
     cudaError_t _e = (expr);                                                                             \
     if (_e != cudaSuccess) {                                                                             \
+      (void)cudaGetLastError();                                                                          \
       vx::fail("vision_encoder CUDA error ({}) at {}:{}", cudaGetErrorString(_e), __FILE__, __LINE__);   \
     }                                                                                                    \
   } while (0)
@@ -523,6 +524,15 @@ struct VisionEncoder::Impl {
   float* d_chunk_y_f32 = nullptr;      // [chunk_cap, max(n_ff, text_hidden)]
 
   Impl(const vx::gguf::ModelFiles& mf, const VisionEncoderConfig& config) : cfg(config) {
+    try {
+      init(mf);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void init(const vx::gguf::ModelFiles& mf) {
     if (!is_vision_mmproj_gguf(mf)) {
       vx::fail("VisionEncoder: GGUF is not a supported vision mmproj (expected general.architecture='muse_glimmer_vision')");
     }
@@ -692,13 +702,13 @@ struct VisionEncoder::Impl {
     const size_t min_unpack_b = any_vtq ? (28ull * 1024 * 1024) : 0ull;
     const size_t opt_unpack_b = any_vtq ? (56ull * 1024 * 1024) : 0ull;
 
-    // Dynamic per-image activation + cuBLAS workspace safety reserve (~192 MiB typical, scales down if ultra-tight)
+    // Dynamic per-image activation + cuBLAS workspace safety reserve (512 MiB covers N_merged=4096 peak ~480 MiB).
     const size_t max_k_chunk = static_cast<size_t>(std::max({spec.n_ff, spec.out_hidden_size, spec.text_hidden_size}));
-    chunk_cap = (free_now > (320ull * 1024 * 1024)) ? 1024 : 512;
+    chunk_cap = (free_now > (640ull * 1024 * 1024)) ? 1024 : 512;
     const size_t chunk_scratch_b =
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(__half) +
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float);
-    const size_t activation_reserve_b = (free_now > (384ull * 1024 * 1024)) ? (192ull * 1024 * 1024) : (96ull * 1024 * 1024);
+    const size_t activation_reserve_b = 512ull * 1024 * 1024;
 
     const size_t overhead_min = min_unpack_b + chunk_scratch_b + activation_reserve_b;
     const uint64_t avail_for_layers = (free_now > overhead_min) ? (free_now - overhead_min) : 0ull;
@@ -832,7 +842,7 @@ struct VisionEncoder::Impl {
     placement.vram_free_after = free_after;
   }
 
-  ~Impl() {
+  void cleanup() noexcept {
     (void)cudaSetDevice(cfg.device);
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
     if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
@@ -858,16 +868,23 @@ struct VisionEncoder::Impl {
 
     for (size_t l = 0; l < h_pinned_layer_slab.size(); ++l) {
       if (!h_pinned_layer_slab[l]) continue;
-      if (h_slab_is_pinned[l]) (void)cudaFreeHost(h_pinned_layer_slab[l]);
+      if (l < h_slab_is_pinned.size() && h_slab_is_pinned[l]) (void)cudaFreeHost(h_pinned_layer_slab[l]);
       else std::free(h_pinned_layer_slab[l]);
+      h_pinned_layer_slab[l] = nullptr;
     }
+    h_pinned_layer_slab.clear();
+    h_slab_is_pinned.clear();
     for (int pp = 0; pp < 2; ++pp) {
-      if (h_bounce_slab[pp]) (void)cudaFreeHost(h_bounce_slab[pp]);
-      if (ev_dma_ready[pp]) (void)cudaEventDestroy(ev_dma_ready[pp]);
-      if (ev_dma_consumed[pp]) (void)cudaEventDestroy(ev_dma_consumed[pp]);
+      if (h_bounce_slab[pp]) { (void)cudaFreeHost(h_bounce_slab[pp]); h_bounce_slab[pp] = nullptr; }
+      if (ev_dma_ready[pp]) { (void)cudaEventDestroy(ev_dma_ready[pp]); ev_dma_ready[pp] = nullptr; }
+      if (ev_dma_consumed[pp]) { (void)cudaEventDestroy(ev_dma_consumed[pp]); ev_dma_consumed[pp] = nullptr; }
     }
-    if (compute_stream) (void)cudaStreamDestroy(compute_stream);
-    if (dma_stream) (void)cudaStreamDestroy(dma_stream);
+    if (compute_stream) { (void)cudaStreamDestroy(compute_stream); compute_stream = nullptr; }
+    if (dma_stream) { (void)cudaStreamDestroy(dma_stream); dma_stream = nullptr; }
+  }
+
+  ~Impl() {
+    cleanup();
   }
 
   // Linear projection for a chunk of `m` rows (m <= chunk_cap): Y[m, N_out] = X[m, K] @ W[N_out, K]^T
@@ -935,8 +952,10 @@ struct VisionEncoder::Impl {
     const int D = spec.n_embd;
     const int patch_dim = prep.patch_dim;
 
-    // RAII transient per-image GPU buffers (freed immediately on exit so 0 MiB lingers during text decode!)
+    // RAII transient per-image GPU buffers (freed immediately on exit or error so 0 MiB lingers during text decode!)
     struct ImageBufs {
+      cudaStream_t c_stream = nullptr;
+      cudaStream_t d_stream = nullptr;
       float* d_pixels = nullptr;
       __half* d_pixels_f16 = nullptr;
       float* d_hidden = nullptr;
@@ -957,6 +976,8 @@ struct VisionEncoder::Impl {
       float* d_proj_mid = nullptr;
       float* d_out_embeds = nullptr;
       ~ImageBufs() {
+        if (c_stream) (void)cudaStreamSynchronize(c_stream);
+        if (d_stream) (void)cudaStreamSynchronize(d_stream);
         auto f = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
         f(d_pixels); f(d_pixels_f16); f(d_hidden); f(d_work);
         f(d_q); f(d_k); f(d_v);
@@ -965,6 +986,8 @@ struct VisionEncoder::Impl {
         f(d_merged); f(d_proj_mid); f(d_out_embeds);
       }
     } b;
+    b.c_stream = compute_stream;
+    b.d_stream = dma_stream;
 
     const auto t_enc0 = std::chrono::steady_clock::now();
 
@@ -1029,6 +1052,7 @@ struct VisionEncoder::Impl {
       const dim3 g_perm(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(N));
       k_vision_gather_rows_f32<<<g_perm, 256, 0, compute_stream>>>(b.d_work, b.d_win_idx, b.d_hidden, N, D);
     }
+    VXD_VIS_CK(cudaGetLastError());
 
     // Step 3: 50 Vision Encoder Layers (Full-VRAM or Overlapped Async Ping-Pong Host-RAM Streaming!)
     const int first_ram_layer = placement.vram_layers;
@@ -1138,13 +1162,17 @@ struct VisionEncoder::Impl {
     }
 
     // Free Q/K/V/pixels before allocating merged + projected buffers to keep peak VRAM ultra-low!
+    VXD_VIS_CK(cudaGetLastError());
     VXD_VIS_CK(cudaStreamSynchronize(compute_stream));
-    cudaFree(b.d_pixels);     b.d_pixels = nullptr;
-    cudaFree(b.d_pixels_f16); b.d_pixels_f16 = nullptr;
-    cudaFree(b.d_q);          b.d_q = nullptr;
-    cudaFree(b.d_k);          b.d_k = nullptr;
-    cudaFree(b.d_v);          b.d_v = nullptr;
-    cudaFree(b.d_work);       b.d_work = nullptr;
+    if (first_ram_layer < spec.n_layer) {
+      VXD_VIS_CK(cudaStreamSynchronize(dma_stream));
+    }
+    (void)cudaFree(b.d_pixels);     b.d_pixels = nullptr;
+    (void)cudaFree(b.d_pixels_f16); b.d_pixels_f16 = nullptr;
+    (void)cudaFree(b.d_q);          b.d_q = nullptr;
+    (void)cudaFree(b.d_k);          b.d_k = nullptr;
+    (void)cudaFree(b.d_v);          b.d_v = nullptr;
+    (void)cudaFree(b.d_work);       b.d_work = nullptr;
 
     const int merge_sq = spec.merge_size * spec.merge_size;
     VXD_VIS_CK(cudaMalloc(&b.d_merged, static_cast<size_t>(N_merged) * spec.out_hidden_size * sizeof(float)));
@@ -1184,6 +1212,7 @@ struct VisionEncoder::Impl {
     // perception_emb_norm: RMSNorm without scale (eps = text_rms_norm_eps = 1e-5)
     k_vision_rmsnorm_noscale_f32<<<N_merged, 256, 0, compute_stream>>>(
         b.d_out_embeds, N_merged, spec.text_hidden_size, spec.text_rms_norm_eps);
+    VXD_VIS_CK(cudaGetLastError());
 
     VisionEncodeResult res;
     res.grid_h = prep.grid_h;

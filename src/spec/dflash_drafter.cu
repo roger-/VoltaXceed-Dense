@@ -1476,7 +1476,7 @@ struct DFlashDrafter::Impl {
 
     for (int l = 0; l < spec.n_layer; ++l) {
       auto& lg = layers[static_cast<size_t>(l)];
-      if (start_pos + chunk > (lg.is_sliding ? (max_context + 65536) : lg.kv_cap_tokens)) {
+      if (start_pos < 0 || start_pos + chunk > (lg.is_sliding ? (max_context + 65536) : lg.kv_cap_tokens)) {
         vx::fail("DFlashDrafter: context overflow at pos {} (cap={})", start_pos + chunk, lg.kv_cap_tokens);
       }
       if (lg.wkv.d_ptr != nullptr) {
@@ -1600,7 +1600,22 @@ void DFlashDrafter::propose_block(int32_t root_token,
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
   const auto& s = impl_->spec;
+  if (q_len > engine::kMaxSpecWindow) {
+    vx::fail("DFlashDrafter::propose_block: q_len={} exceeds kMaxSpecWindow={}", q_len, engine::kMaxSpecWindow);
+  }
   const int start = impl_->committed_len;
+  for (int l = 0; l < s.n_layer; ++l) {
+    const auto& lg = impl_->layers[static_cast<size_t>(l)];
+    if (!lg.is_sliding) {
+      if (start < 0 || start + q_len > lg.kv_cap_tokens) {
+        vx::fail("DFlashDrafter::propose_block: context overflow on layer {} (committed_len={} + q_len={} > kv_cap_tokens={})",
+                 l, start, q_len, lg.kv_cap_tokens);
+      }
+    } else if (lg.swa_ring_cap + q_len > lg.kv_cap_tokens) {
+      vx::fail("DFlashDrafter::propose_block: SWA scratch overflow on layer {} (swa_ring_cap={} + q_len={} > kv_cap_tokens={})",
+               l, lg.swa_ring_cap, q_len, lg.kv_cap_tokens);
+    }
+  }
 
   // 1) Stage root token embedding & dynamic step metadata into pinned buffers BEFORE CUDA Graph launch:
   impl_->target.dequant_token_embedding(root_token, impl_->h_root_embd_pin, impl_->eff_embd_scale);

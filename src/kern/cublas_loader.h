@@ -55,20 +55,53 @@ struct DynamicCublas {
 
   static void* open_library() {
 #if defined(_WIN32)
-    auto try_open = [](const char* p) -> void* {
-      return (p && *p) ? reinterpret_cast<void*>(LoadLibraryA(p)) : nullptr;
+    auto try_open_w = [](const std::wstring& p) -> void* {
+      if (p.empty()) return nullptr;
+      const bool has_sep = (p.find(L'\\') != std::wstring::npos) || (p.find(L'/') != std::wstring::npos);
+      HMODULE h = has_sep
+                      ? LoadLibraryExW(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)
+                      : LoadLibraryW(p.c_str());
+      return reinterpret_cast<void*>(h);
     };
-    if (void* h = try_open(std::getenv("VXD_CUBLAS_LIB"))) return h;
-    if (void* h = try_open(std::getenv("VX_CUBLAS_LIB"))) return h;
-    for (const char* name : {"cublas64_12.dll", "cublas64_13.dll"}) {
-      if (void* h = try_open(name)) return h;
+    auto env_w = [](const wchar_t* name) -> std::wstring {
+      const DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+      if (need == 0) return {};
+      std::wstring out(static_cast<size_t>(need), L'\0');
+      const DWORD got = GetEnvironmentVariableW(name, out.data(), need);
+      if (got == 0 || got >= need) return {};
+      out.resize(static_cast<size_t>(got));
+      return out;
+    };
+    if (void* h = try_open_w(env_w(L"VXD_CUBLAS_LIB"))) return h;
+    if (void* h = try_open_w(env_w(L"VX_CUBLAS_LIB"))) return h;
+
+    static constexpr const wchar_t* kDllNames[] = {L"cublas64_12.dll", L"cublas64_13.dll"};
+    // 1. Executable directory (bundled adjacent cuBLAS/cuBLASLt DLLs)
+    {
+      std::wstring exe_path(32768, L'\0');
+      const DWORD n = GetModuleFileNameW(nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size()));
+      if (n > 0 && n < exe_path.size()) {
+        exe_path.resize(static_cast<size_t>(n));
+        const size_t sep = exe_path.find_last_of(L"\\/");
+        if (sep != std::wstring::npos) {
+          const std::wstring exe_dir = exe_path.substr(0, sep);
+          for (const wchar_t* name : kDllNames) {
+            if (void* h = try_open_w(exe_dir + L"\\" + name)) return h;
+          }
+        }
+      }
     }
-    for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
-      const char* base = std::getenv(env_k);
-      if (!base || !*base) continue;
-      for (const char* sub : {"\\bin\\cublas64_12.dll", "\\bin\\x64\\cublas64_12.dll",
-                              "\\bin\\cublas64_13.dll", "\\bin\\x64\\cublas64_13.dll"}) {
-        if (void* h = try_open((std::string(base) + sub).c_str())) return h;
+    // 2. Standard DLL search path (PATH / System32)
+    for (const wchar_t* name : kDllNames) {
+      if (void* h = try_open_w(name)) return h;
+    }
+    // 3. Explicit CUDA Toolkit directories (%CUDA_PATH%, %CUDA_HOME%, %CUDAToolkit_ROOT%)
+    for (const wchar_t* env_k : {L"CUDA_PATH", L"CUDA_HOME", L"CUDAToolkit_ROOT"}) {
+      const std::wstring base = env_w(env_k);
+      if (base.empty()) continue;
+      for (const wchar_t* sub : {L"\\bin\\cublas64_12.dll", L"\\bin\\x64\\cublas64_12.dll",
+                                 L"\\bin\\cublas64_13.dll", L"\\bin\\x64\\cublas64_13.dll"}) {
+        if (void* h = try_open_w(base + sub)) return h;
       }
     }
     return nullptr;
@@ -119,8 +152,6 @@ struct DynamicCublas {
         "/usr/local/cuda-12/lib64",
         "/usr/lib/x86_64-linux-gnu",
         "/usr/lib64",
-        "/home/admin/drama-3/bin",
-        "/home/admin/dflash2_gen2/.venv/lib/python3.12/site-packages/nvidia/cublas/lib",
     };
     for (const char* dir : kFallbackDirs) {
       if (void* h = try_dir(dir)) return h;

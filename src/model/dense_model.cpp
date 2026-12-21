@@ -254,6 +254,20 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   const float default_attn_softcap = static_cast<float>(kv_float_or(mf, s.arch_str, "attn_logit_softcapping", 0.0));
   const float default_qk_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.qk_scale_factor", is_muse ? 3.87 : 1.0));
 
+  // Upstream llama.cpp writes `attention.sliding_window_pattern` as a boolean 0/1 array alongside scalar
+  // `attention.sliding_window > 1`, whereas vxd stores explicit per-layer window sizes (e.g. `[2048, 2048, 0, ...]`).
+  const auto* swa_pat_kv = find_arch_kv(mf, s.arch_str, "attention.sliding_window_pattern");
+  bool swa_pat_is_bool_flags = false;
+  if (swa_pat_kv && swa_pat_kv->type == vx::gguf::ValueType::ARRAY && !swa_pat_kv->ints.empty() && default_swa > 1) {
+    if (swa_pat_kv->elem == vx::gguf::ValueType::BOOL) {
+      swa_pat_is_bool_flags = true;
+    } else {
+      int64_t max_el = 0;
+      for (int64_t x : swa_pat_kv->ints) max_el = std::max(max_el, x);
+      if (max_el <= 1) swa_pat_is_bool_flags = true;
+    }
+  }
+
   for (int l = 0; l < s.n_layer; ++l) {
     LayerTensors& lt = bm.layers[l];
     LayerSpec& ls = s.layers[l];
@@ -309,6 +323,9 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     ls.n_head_kv = k_dim / std::max(1, ls.head_dim);
 
     int swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window_pattern", -1, l));
+    if (swa_pat_is_bool_flags && swa == 1) {
+      swa = default_swa;
+    }
     if (swa < 0 && default_swa > 0) {
       if (s.family == Family::MuseGlimmer) {
         swa = ((l % 4) == 3) ? 0 : default_swa;

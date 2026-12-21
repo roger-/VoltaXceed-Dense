@@ -111,7 +111,8 @@ std::vector<uint8_t> base64_decode(std::string_view b64) {
   }();
 
   std::vector<uint8_t> out;
-  out.reserve((b64.size() * 3) / 4);
+  const size_t est_bytes = (b64.size() / 4u) * 3u + 3u;
+  out.reserve(std::min(est_bytes, kMaxImagePayloadBytes));
   uint32_t acc = 0;
   int bits = 0;
   for (unsigned char ch : b64) {
@@ -123,6 +124,10 @@ std::vector<uint8_t> base64_decode(std::string_view b64) {
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
+      if (out.size() >= kMaxImagePayloadBytes) {
+        vx::fail("vision: decoded image payload exceeds {} MiB limit",
+                 static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
+      }
       out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
     }
   }
@@ -131,15 +136,30 @@ std::vector<uint8_t> base64_decode(std::string_view b64) {
 
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   if (bytes.empty()) vx::fail("vision: empty image buffer");
-  if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-    vx::fail("vision: image buffer too large ({} bytes)", bytes.size());
+  if (bytes.size() > kMaxImagePayloadBytes ||
+      bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    vx::fail("vision: image payload too large ({} bytes, max {} MiB)",
+             bytes.size(), static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
   }
+  // Probe image header dimensions BEFORE decoding to defeat compressed PNG/JPEG decompression bombs.
+  int info_w = 0, info_h = 0, info_ch = 0;
+  if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &info_w, &info_h, &info_ch)) {
+    const char* reason = stbi_failure_reason();
+    vx::fail("vision: unsupported or corrupted image ({})", reason ? reason : "unknown format");
+  }
+  if (info_w <= 0 || info_h <= 0 || info_w > kMaxImageDim || info_h > kMaxImageDim ||
+      static_cast<uint64_t>(info_w) * static_cast<uint64_t>(info_h) > kMaxImagePixels) {
+    vx::fail("vision: image dimensions {}x{} exceed safety limits (max {}x{}, {} pixels)",
+             info_w, info_h, kMaxImageDim, kMaxImageDim, static_cast<unsigned long long>(kMaxImagePixels));
+  }
+
   int w = 0, h = 0, ch = 0;
   unsigned char* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &ch, 3);
-  if (!pixels || w <= 0 || h <= 0) {
+  if (!pixels || w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim ||
+      static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxImagePixels) {
     const char* reason = stbi_failure_reason();
     if (pixels) stbi_image_free(pixels);
-    vx::fail("vision: failed to decode image ({})", reason ? reason : "unknown format");
+    vx::fail("vision: failed to decode image ({})", reason ? reason : "invalid dimensions");
   }
   RgbImage img;
   img.width = w;
@@ -149,7 +169,7 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   return img;
 }
 
-RgbImage load_image_from_source(std::string_view src) {
+std::vector<uint8_t> load_image_bytes_from_source(std::string_view src, bool allow_local_files) {
   while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
     src.remove_prefix(1);
   }
@@ -158,22 +178,45 @@ RgbImage load_image_from_source(std::string_view src) {
   }
   if (src.empty()) vx::fail("vision: empty image source");
 
-  if (src.starts_with("data:")) {
+  auto starts_with_ci = [](std::string_view sv, std::string_view pfx) -> bool {
+    if (sv.size() < pfx.size()) return false;
+    for (size_t i = 0; i < pfx.size(); ++i) {
+      unsigned char a = static_cast<unsigned char>(sv[i]);
+      unsigned char b = static_cast<unsigned char>(pfx[i]);
+      if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+      if (a != b) return false;
+    }
+    return true;
+  };
+
+  if (starts_with_ci(src, "data:")) {
     const size_t comma = src.find(',');
     if (comma == std::string_view::npos) vx::fail("vision: malformed data URI (missing comma)");
     const std::string_view meta = src.substr(0, comma);
-    if (meta.find(";base64") == std::string_view::npos) {
+    if (!starts_with_ci(meta, "data:image/")) {
+      vx::fail("vision: data URI must have image/* MIME type (got '{}')", meta);
+    }
+    std::string meta_low(meta);
+    for (char& ch : meta_low) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (meta_low.find(";base64") == std::string::npos) {
       vx::fail("vision: data URI must be base64-encoded (got '{}')", meta);
     }
-    const auto raw = base64_decode(src.substr(comma + 1));
-    return decode_image_bytes(raw);
+    return base64_decode(src.substr(comma + 1));
   }
-  if (src.starts_with("http://") || src.starts_with("https://")) {
+
+  if (!allow_local_files) {
+    vx::fail("local/remote image URLs disabled; send base64 data URI or pass --allow-local-images");
+  }
+
+  if (starts_with_ci(src, "http://") || starts_with_ci(src, "https://")) {
     vx::fail("vision: remote HTTP(S) image URLs are not fetched directly; pass a data:image/...;base64 URI or local file path");
   }
 
   std::string path_str(src);
-  if (src.starts_with("file://")) {
+  if (starts_with_ci(src, "file://")) {
     path_str = std::string(src.substr(7));
 #if defined(_WIN32)
     if (path_str.size() >= 3 && path_str[0] == '/' && path_str[2] == ':') path_str.erase(0, 1);
@@ -184,11 +227,20 @@ RgbImage load_image_from_source(std::string_view src) {
   if (!f) vx::fail("vision: cannot open image file '{}'", path_str);
   const std::streamsize sz = f.tellg();
   if (sz <= 0) vx::fail("vision: empty image file '{}'", path_str);
+  if (static_cast<uint64_t>(sz) > kMaxImagePayloadBytes) {
+    vx::fail("vision: image file '{}' exceeds {} MiB limit",
+             path_str, static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
+  }
   f.seekg(0, std::ios::beg);
   std::vector<uint8_t> raw(static_cast<size_t>(sz));
   if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) {
     vx::fail("vision: failed to read image file '{}'", path_str);
   }
+  return raw;
+}
+
+RgbImage load_image_from_source(std::string_view src, bool allow_local_files) {
+  const auto raw = load_image_bytes_from_source(src, allow_local_files);
   return decode_image_bytes(raw);
 }
 

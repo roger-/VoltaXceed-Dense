@@ -28,14 +28,17 @@ struct JsonGrammarFrame {
   uint8_t phase = 0;
   uint8_t sub = 0;
   uint16_t key_pos = 0;
+  uint16_t aux = 0;  // explicit field eliminates 2-byte uninitialized struct padding
   uint64_t seen_mask = 0;
   uint64_t cand_mask = 0;
 
   bool operator==(const JsonGrammarFrame& o) const {
     return node_idx == o.node_idx && phase == o.phase && sub == o.sub &&
-           key_pos == o.key_pos && seen_mask == o.seen_mask && cand_mask == o.cand_mask;
+           key_pos == o.key_pos && aux == o.aux && seen_mask == o.seen_mask &&
+           cand_mask == o.cand_mask;
   }
 };
+static_assert(sizeof(JsonGrammarFrame) == 24, "JsonGrammarFrame must have zero padding");
 
 struct JsonGrammarState {
   std::vector<JsonGrammarFrame> frames;
@@ -123,6 +126,8 @@ class JsonSchemaGrammar {
     Boolean,
     Null,
     Any,
+    Enum,
+    Union,
   };
   struct SchemaNode {
     Kind kind = Kind::Any;
@@ -130,9 +135,13 @@ class JsonSchemaGrammar {
     std::vector<Prop> props;
     uint64_t required_mask = 0;
     bool additional_props = true;
+    int additional_props_schema_idx = 0;
+    std::vector<std::string> enum_literals;
+    std::vector<int> union_branches;
   };
 
   void push_node(JsonGrammarState& st, int idx) const;
+  bool can_node_start_with_byte(int idx, uint8_t b, int depth = 0) const;
   const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   static std::string serialize_state(const JsonGrammarState& st);
 

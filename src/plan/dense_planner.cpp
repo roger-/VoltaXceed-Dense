@@ -20,32 +20,67 @@ namespace {
 
 // On Windows WDDM, `cudaMemGetInfo` reports per-process virtual WDDM quota (~11.5 GiB on 12 GiB) even when other
 // desktop processes hold 2+ GiB of physical GDDR6, triggering catastrophic silent WDDM paging over PCIe!
-// Querying `nvml.dll` (`nvmlDeviceGetMemoryInfo`) returns the TRUE physical free GDDR6 across the entire OS!
-uint64_t query_nvml_physical_free_vram(int gpu_idx) {
+// Querying `nvml.dll` (`nvmlDeviceGetMemoryInfo`) matched by PCI Bus ID returns the TRUE physical free GDDR6
+// for the exact selected GPU even under `CUDA_VISIBLE_DEVICES` / PCI reordering.
+uint64_t query_nvml_physical_free_vram(const std::string& pci_bus_id, int gpu_idx) {
 #if defined(_WIN32)
   struct NvmlMemory {
     unsigned long long total;
     unsigned long long free;
     unsigned long long used;
   };
-  HMODULE h = LoadLibraryA("nvml.dll");
-  if (!h) return 0;
   using FnInit = int (*)();
-  using FnGetDev = int (*)(unsigned int, void**);
+  using FnShutdown = int (*)();
+  using FnGetDevByPci = int (*)(const char*, void**);
+  using FnGetDevByIdx = int (*)(unsigned int, void**);
   using FnGetMem = int (*)(void*, NvmlMemory*);
-  auto fn_init = reinterpret_cast<FnInit>(GetProcAddress(h, "nvmlInit_v2"));
-  auto fn_dev = reinterpret_cast<FnGetDev>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
-  auto fn_mem = reinterpret_cast<FnGetMem>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
-  uint64_t phys_free = 0;
-  if (fn_init && fn_dev && fn_mem && fn_init() == 0) {
-    void* dev = nullptr;
-    NvmlMemory mem{};
-    if (fn_dev(static_cast<unsigned int>(std::max(0, gpu_idx)), &dev) == 0 && fn_mem(dev, &mem) == 0) {
-      phys_free = static_cast<uint64_t>(mem.free);
-    }
+
+  HMODULE h = LoadLibraryA("nvml.dll");
+  if (!h) {
+    // Non-DCH Windows driver installations place nvml.dll under NVSMI instead of System32.
+    h = LoadLibraryA("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll");
   }
-  return phys_free;
+  if (!h) return 0;
+
+  struct NvmlGuard {
+    HMODULE mod = nullptr;
+    FnShutdown shutdown_fn = nullptr;
+    bool inited = false;
+    ~NvmlGuard() {
+      if (inited && shutdown_fn) shutdown_fn();
+      if (mod) FreeLibrary(mod);
+    }
+  } guard{h, reinterpret_cast<FnShutdown>(GetProcAddress(h, "nvmlShutdown")), false};
+
+  auto fn_init = reinterpret_cast<FnInit>(GetProcAddress(h, "nvmlInit_v2"));
+  auto fn_by_pci = reinterpret_cast<FnGetDevByPci>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2"));
+  auto fn_by_idx = reinterpret_cast<FnGetDevByIdx>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
+  auto fn_mem = reinterpret_cast<FnGetMem>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
+  if (!fn_init || !fn_mem || fn_init() != 0) return 0;
+  guard.inited = true;
+
+  void* dev = nullptr;
+  int rc = -1;
+  if (!pci_bus_id.empty()) {
+    if (fn_by_pci) {
+      rc = fn_by_pci(pci_bus_id.c_str(), &dev);
+      if (rc != 0 && pci_bus_id.size() >= 16 && pci_bus_id[8] == ':' && pci_bus_id.compare(0, 4, "0000") == 0) {
+        const std::string norm = pci_bus_id.substr(4);
+        rc = fn_by_pci(norm.c_str(), &dev);
+      }
+    }
+  } else if (fn_by_idx) {
+    rc = fn_by_idx(static_cast<unsigned int>(std::max(0, gpu_idx)), &dev);
+  }
+  if (rc != 0 || !dev) return 0;
+
+  NvmlMemory mem{};
+  if (fn_mem(dev, &mem) == 0) {
+    return static_cast<uint64_t>(mem.free);
+  }
+  return 0;
 #else
+  (void)pci_bus_id;
   (void)gpu_idx;
   return 0;
 #endif
@@ -133,13 +168,9 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.is_wddm = (g.driver_model == "WDDM");
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
-    const uint64_t nvml_free = query_nvml_physical_free_vram(gpu_idx);
+    const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index >= 0 ? g.index : gpu_idx);
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
-    }
-    if (env.is_wddm && env.vram_free_bytes > (1152ull * 1024 * 1024)) {
-      // Reserve 1024 MiB for CUDA Context + WDDM DWM compositor headroom so SplitPlan NEVER triggers PCIe VRAM paging!
-      env.vram_free_bytes -= 1024ull * 1024 * 1024;
     }
   }
   for (const auto& lk : pr.links) {
@@ -243,8 +274,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.opts = opts;
   p.layers.resize(m.n_layer);
 
-  // 1. Strict physical GDDR6 WDDM safety margin (prevents Windows WDDM from silently paging weights to PCIe shared RAM!).
-  const uint64_t margin = hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
+  // 1. Strict physical GDDR6 WDDM safety margin (applied ONCE here on raw physical free VRAM; overrideable via --vram-margin-mb).
+  const uint64_t margin = (opts.vram_margin_mb_override >= 0)
+                              ? (static_cast<uint64_t>(opts.vram_margin_mb_override) * 1024ull * 1024ull)
+                              : (hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024));
   const uint64_t cap_total = (hw.vram_total_bytes > margin) ? (hw.vram_total_bytes - margin) : 0;
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
@@ -277,7 +310,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
   const uint64_t base_ws = 264ull * 1024 * 1024;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
-  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
+  p.mmproj_vram_bytes = opts.mmproj_vram_bytes;
+  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes + p.mmproj_vram_bytes +
                                    m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
 
@@ -325,6 +359,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     } else {
       p.layers[l].attn_in_vram = false;
       p.host_avx2_ram_bytes += m.layer_attn_bytes[l];
+    }
+  }
+
+  // Reserve Vision Encoder (--mmproj) weights + activation peak before Static FFN claims remaining VRAM.
+  if (p.mmproj_vram_bytes > 0) {
+    if (!consume_vram(p.mmproj_vram_bytes)) {
+      p.mmproj_vram_bytes = rem_vram;
+      rem_vram = 0;
     }
   }
 
@@ -512,7 +554,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.drafter_vram_bytes +
-                            p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
+                            p.mmproj_vram_bytes + p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
                             p.static_ffn_vram_bytes + p.vram_cpu_gate_router_bytes;
 
   if (total_blocks_all > 0) {
@@ -614,6 +656,9 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                      mib(p.workspace_vram_bytes), mib(p.dma_pingpong_vram_bytes));
   out += std::format("   - VRAM Drafter (M={:2d})    : {:6.1f} MiB\n",
                      p.opts.spec_window_m, mib(p.drafter_vram_bytes));
+  if (p.mmproj_vram_bytes > 0) {
+    out += std::format("   - Vision mmproj Reserve  : {:6.1f} MiB\n", mib(p.mmproj_vram_bytes));
+  }
   out += std::format("   - Pinned Head + Norms    : {:6.2f} GiB\n", gib(p.pinned_head_vram_bytes));
   out += std::format("   - Pinned Attention       : {:6.2f} GiB  ({}/{} layers 100% in VRAM)\n",
                      gib(p.pinned_attn_vram_bytes), p.attn_layers_in_vram, m.n_layer);

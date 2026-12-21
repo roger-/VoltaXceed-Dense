@@ -4,7 +4,7 @@
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a>
 </p>
 
-[![Release](https://img.shields.io/badge/release-v0.1.1-2563EB.svg)](https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.1)
+[![Release](https://img.shields.io/badge/release-v0.1.2-2563EB.svg)](https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.2)
 [![Arch](https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg)](#quick-start)
 [![HF VTQ](https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg)](#pre-quantized-vtq-models-on-huggingface)
 [![Vision](https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg)](#multimodal-vision-auto-tier-vramram)
@@ -67,6 +67,12 @@ By placing `embed_tokens` in Host RAM (`0.00 GiB` VRAM, `O(1)` lookup) and compr
 
 Measured on **`1× Tesla V100-SXM2-16GB`** (`sm_70`, stock `300 W` TDP, `32K` ctx, `100%` Full-VRAM, actively cooled **`≤58°C`** via `--cooldown-temp 58 --cooldown-sec 3` before every rep, Best-of-3 excluding warmup).
 
+**What's New in `v0.1.2` (Real-World Serving, Muse-Glimmer Reasoning/ATEM Tools, Security & Multi-NUMA Reliability)**:
+- **Official Muse-Glimmer 1.5 Multi-Segment Reasoning & OpenAI Tool Calling**: Added `MuseStreamParser` (`to=self`/`to=user`/`to=commentary`/`to=<tool>`) across both `vxd serve` and `vxd run` (eliminating `assistant to=user` and thought leaks), plus full ATEM `<atem:function_calls>` OpenAI tool calling (`tools`, `tool_choice`, `role: "tool"`, streaming & non-streaming `tool_calls`, `finish_reason: "tool_calls"`).
+- **HTTP Server Hardening & Full OpenAI Spec**: Enforced `--api-key` authentication across all routes (including `/chat/completions`), strict `data:`-only HTTP images (`--allow-local-images` opt-in) + `stbi_info_from_memory` PNG-bomb guard + localhost-only CORS, 30 s socket timeouts, max-64 concurrency with joined shutdown, `poll()` accept loop + IPv6/`localhost` `getaddrinfo()`, `Expect: 100-continue`, strict `Content-Length`/chunked TE, `HEAD /health`, `GET /v1/models/{id}`, `POST /v1/completions`, `include_usage` gating, lossless `vxd serve` defaults (`0.0 / 0.0`), full OpenAI sampling (`top_p`, `top_k`, `min_p`, penalties, `logit_bias`), and an upgraded Web Playground (API key, Stop button, `auto` reasoning effort).
+- **Tokenizer, JSON Schema Grammar & SpecInfer**: Added `O(L log L)` BPE, RFC 3629 UTF-8 `U+FFFD` `StreamDecoder` & `json_escape()`, JSON surrogate-pair decoding, `JsonSchemaGrammar` 256B+ keys + UTF-8/escapes + `enum`/`const`/nullable/`$ref`/`anyOf` + recursion/cache caps, `T > 0` grammar SpecInfer fix, and shared target-bucket EWMA persistence.
+- **Multi-NUMA CPU Offload, WDDM/NVML Planner & Engine Safety**: Fixed `CpuFfnPool` stripe clamping when `num_threads < numa_nodes` on multi-socket/NPS4 hosts (bringing live V100 `vxd kcheck` to **22/22 PASS**, `0 failure(s)`), fixed `FITQ_T2/T2P5/T3` AVX2 `kBiasInt <= 30` guard, removed duplicate WDDM `-1024 MiB` deduction + NVML PCI Bus ID matching + `--vram-margin-mb` + `mmproj` reservation, added strict context-length OOB bounds checks, persistent DMA/prefill slot busy tracking, `ev_embd_raw_copied` sync, Windows UTF-8 CLI argv, boolean `sliding_window_pattern`, and strict CLI numeric parsing.
+
 **What's New in `v0.1.1`**:
 - **Specialized `k_flash_tree_attention_d128`**: `4.7 KiB` SMEM (vs `18.5 KiB`), `o_acc[4]`, Volta SFU `__expf`, branchless SWA ring-wrap → **`1.53×–1.65×` faster Decode/Tree FlashAttention**.
 - **104× Fused `PostNorm + Residual + NextRMSNorm + FWHT-128/2×64`** (`launch_postnorm_res_and_fitq_act`): Reduces `PostNorm+Res` from `0.94 ms` → **`0.015 ms/step`** across all 52 layers + FinalNorm.
@@ -122,12 +128,12 @@ Powered by **8-Warp XOR-Swizzled `48 KiB` Volta `m8n8k4` FlashPrefill**, **Packe
 
 ## Quick Start
 
-### 1. Download Prebuilt Release (`v0.1.1` Linux `x86_64` Volta `sm_70`) or Build from Source
+### 1. Download Prebuilt Release (`v0.1.2` Linux `x86_64` Volta `sm_70`) or Build from Source
 
 ```bash
 # Option A: Prebuilt Linux x86_64 Volta sm_70 binaries (CUDA 12.x)
-curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.1/voltaxceed-dense-v0.1.1-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.1-linux-x86_64-sm70.tar.gz
+curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.2/voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
 
 # Option B: Build from source (CUDA 12.8 / 12.9, -Werror clean)
 cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WERROR=ON
