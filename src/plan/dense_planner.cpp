@@ -404,6 +404,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes + p.mmproj_vram_bytes +
                                    eff_bytes_head + m.bytes_norms + eff_bytes_attn_total + eff_bytes_ffn_total;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
+  if (tp > 1 && !fits_all_vram) {
+    vx::fail(
+        "dense_planner: TP={} requires 100% Full-VRAM per GPU (CPU/DMA FFN offload is not implemented in TP=2), "
+        "but {:.2f} GiB/GPU is required vs {:.2f} GiB usable VRAM/GPU "
+        "(use a lower quantization tier, reduce --ctx, disable --drafter, or use GPUs with more VRAM)",
+        tp, all_vram_needed / 1073741824.0, p.usable_vram_budget / 1073741824.0);
+  }
 
   // When text FFN already requires CPU/DMA offloading (`!fits_all_vram`), reserve the transient vision
   // activation peak (`opts.mmproj_offload_activation_bytes`) ahead of text FFN placement inside

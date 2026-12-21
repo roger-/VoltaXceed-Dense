@@ -21,6 +21,7 @@
 #include "vision/vision_encoder.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#include "engine/tp2_executor.h"
 #include "spec/speculative.h"
 #endif
 
@@ -1819,17 +1820,46 @@ void test_dense_multimodel_rope_and_presets() {
   axd::server::ChatMessage um;
   um.role = "user";
   um.content = "Hello";
-  const std::string q_nothink = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, false);
-  const std::string q_think = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, true);
-  AXD_EXPECT(q_nothink.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+  const std::string q2_nothink = axd::server::format_chat_messages(
+      axd::model::Family::Qwen, {um}, false, "", {}, "auto", false, "qwen2");
+  const std::string q3_nothink = axd::server::format_chat_messages(
+      axd::model::Family::Qwen, {um}, false, "", {}, "auto", false, "qwen3");
+  const std::string q3_think = axd::server::format_chat_messages(
+      axd::model::Family::Qwen, {um}, true, "", {}, "auto", false, "qwen3");
+  AXD_EXPECT(q2_nothink.ends_with("<|im_start|>assistant\n") &&
+                 q2_nothink.find("<think>") == std::string::npos,
+             "Qwen2/2.5 template ends at <|im_start|>assistant\\n without Qwen3 <think> prefix");
+  AXD_EXPECT(q3_nothink.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
              "Qwen3 non-thinking template emits empty <think> block");
-  AXD_EXPECT(q_think.ends_with("<|im_start|>assistant\n"),
+  AXD_EXPECT(q3_think.ends_with("<|im_start|>assistant\n"),
              "Qwen3 thinking template ends with <|im_start|>assistant\\n");
+
+  // Token-level verification distinguishing Qwen2 vs Qwen3 prompt encoding
+  {
+    axd::tok::VocabConfig qvc;
+    qvc.model = "gpt2";
+    qvc.tokens = {"<|im_start|>", "<|im_end|>", "<think>", "</think>",
+                  "u", "s", "e", "r", "a", "i", "t", "n", "H", "l", "o", "\n"};
+    qvc.types.assign(qvc.tokens.size(), 1);
+    qvc.types[0] = 3; qvc.types[1] = 3; qvc.types[2] = 3; qvc.types[3] = 3;
+    qvc.bos_id = -1; qvc.eos_id = 1; qvc.add_bos = false;
+    axd::tok::Tokenizer qtok(qvc);
+    const auto q2_ids = axd::server::encode_chat_messages(
+        qtok, axd::model::Family::Qwen, {um}, false, "", {}, "auto", false, "qwen2");
+    const auto q3_ids = axd::server::encode_chat_messages(
+        qtok, axd::model::Family::Qwen, {um}, false, "", {}, "auto", false, "qwen3");
+    bool q2_has_think = false, q3_has_think = false;
+    for (int32_t id : q2_ids) if (id == 2 || id == 3) q2_has_think = true;
+    for (int32_t id : q3_ids) if (id == 2 || id == 3) q3_has_think = true;
+    AXD_EXPECT(!q2_has_think, "Qwen2 encode_chat_messages emits zero <think>/</think> tokens");
+    AXD_EXPECT(q3_has_think, "Qwen3 non-thinking encode_chat_messages emits <think>/</think> tokens");
+  }
+
   const std::string l_fmt = axd::server::format_chat_messages(axd::model::Family::Llama, {um}, false);
   AXD_EXPECT(l_fmt.find("<|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n") != std::string::npos,
              "Llama-3.3 chat template matches official header/eot_id format");
 
-  std::printf(" [PASS] Multi-Model Dense Presets (Gemma4-12B, Llama-3.3-70B), Llama-3 RoPE Scaling & Qwen3/Llama3 Chat Templates\n");
+  std::printf(" [PASS] Multi-Model Dense Presets (Gemma4-12B, Llama-3.3-70B), Llama-3 RoPE Scaling & Qwen2/Qwen3/Llama3 Chat Templates\n");
 }
 
 void test_tp2_nvlink_planner_sharding() {
@@ -1864,6 +1894,68 @@ void test_tp2_nvlink_planner_sharding() {
   const std::string txt = axd::plan::format_split_plan(muse_t5, sp2);
   AXD_EXPECT(txt.find("[TP=2 NVLink P2P]") != std::string::npos,
              "format_split_plan displays TP=2 NVLink P2P banner");
+
+  // TP=2 planner must fail closed when a model exceeds per-GPU Full-VRAM capacity (e.g. Llama-3.3-70B VTQ_T4 on 2x V100-16G)
+  {
+    const auto l70_t4 = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    axd::plan::PlanOptions po_over;
+    po_over.max_context = 4096;
+    po_over.spec_window_m = 1;
+    po_over.kv_fp8_or_q8 = true;
+    po_over.drafter_vram_bytes = 0;
+    po_over.tp_world = 2;
+    po_over.tp_nvlink = true;
+    bool rejected = false;
+    try {
+      (void)axd::plan::build_split_plan(l70_t4, v100, po_over);
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    AXD_EXPECT(rejected, "TP=2 planner fails closed when model cannot fit 100% Full-VRAM per GPU");
+  }
+
+#if defined(AXD_HAVE_CUDA)
+  // DualRankExecutor regression: invalid peer device must not self-deadlock, and peer throw must unblock host_barrier!
+  {
+    bool bad_dev_threw = false;
+    try {
+      axd::engine::DualRankExecutor bad_exec(0, 999);
+    } catch (const std::exception&) {
+      bad_dev_threw = true;
+    }
+    AXD_EXPECT(bad_dev_threw, "DualRankExecutor invalid peer device throws cleanly without mutex deadlock");
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 1) {
+      axd::engine::DualRankExecutor ex(0, 0);
+      bool barrier_aborted = false;
+      try {
+        ex.run_both([&](int r) {
+          if (r == 1) throw std::runtime_error("simulated rank-1 failure");
+          ex.host_barrier(0);
+        });
+      } catch (const std::exception& e) {
+        barrier_aborted = (std::string(e.what()).find("simulated rank-1 failure") != std::string::npos ||
+                           std::string(e.what()).find("aborted") != std::string::npos);
+      }
+      AXD_EXPECT(barrier_aborted, "DualRankExecutor aborts peer host_barrier when rank 1 throws");
+      // Verify executor recovers and remains usable for subsequent lockstep calls after abort!
+      int sum = 0;
+      ex.run_both([&](int r) {
+        ex.host_barrier(r);
+        if (r == 0) sum += 10;
+        ex.host_barrier(r);
+        if (r == 1) sum += 20;
+      });
+      AXD_EXPECT(sum == 30, "DualRankExecutor barrier generation stays aligned after an aborted run_both()");
+    }
+  }
+#endif
+
   std::printf(" [PASS] TP=2 NVLink Planner Sharding (1x=%.1f%% VRAM -> 2x=%.1f%% Full-VRAM, est AR %.1f tok/s, PF %.0f tok/s)\n",
               sp1.ffn_vram_ratio * 100.0, sp2.ffn_vram_ratio * 100.0, sp2.est_ar_tok_s, sp2.est_prefill_tok_s);
 }

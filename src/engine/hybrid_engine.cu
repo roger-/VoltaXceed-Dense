@@ -2163,8 +2163,10 @@ HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
     }
     EngineConfig eff;
     eff.device = (cfg.tp_devices.size() == 1) ? cfg.tp_devices[0] : cfg.device;
+    eff.tp_link_mode = cfg.tp_link_mode;
     eff.tp_force_host_link = cfg.tp_force_host_link;
     eff.keep_full_head_on_rank0 = cfg.keep_full_head_on_rank0;
+    eff.keep_full_head_if_no_p2p = cfg.keep_full_head_if_no_p2p;
     eff.max_context = cfg.max_context;
     eff.cpu_threads = cfg.cpu_threads;
     eff.exact_fp32_fitq = cfg.exact_fp32_fitq;

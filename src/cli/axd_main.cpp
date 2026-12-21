@@ -110,9 +110,22 @@ std::vector<int> parse_device_list(std::string_view s, std::string_view flag_nam
   return out;
 }
 
+axd::engine::TpLinkMode resolve_tp_link_mode(std::string_view cli_tp_link, std::string_view cmd_name) {
+  if (cli_tp_link == "host") return axd::engine::TpLinkMode::Host;
+  if (cli_tp_link == "p2p") return axd::engine::TpLinkMode::P2P;
+  if (cli_tp_link != "auto") {
+    vx::fail("{}: --tp-link must be auto, p2p, or host (got '{}')", cmd_name, cli_tp_link);
+  }
+  if (const char* env_link = std::getenv("VXD_TP_LINK"); env_link && env_link[0] != '\0') {
+    if (std::strcmp(env_link, "host") == 0) return axd::engine::TpLinkMode::Host;
+    if (std::strcmp(env_link, "p2p") == 0) return axd::engine::TpLinkMode::P2P;
+  }
+  return axd::engine::TpLinkMode::Auto;
+}
+
 axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
                                                const std::vector<int>& devices,
-                                               bool force_host_link,
+                                               axd::engine::TpLinkMode link_mode,
                                                bool& out_tp_nvlink) {
   out_tp_nvlink = false;
   if (devices.empty()) return axd::plan::envelope_from_probe(pr, 0);
@@ -124,10 +137,51 @@ axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
     hw.vram_free_bytes = std::min(hw.vram_free_bytes, hwi.vram_free_bytes);
     hw.gddr_bw_gbs = std::min(hw.gddr_bw_gbs, hwi.gddr_bw_gbs);
   }
-  if (!force_host_link) {
+  if (link_mode != axd::engine::TpLinkMode::Host) {
     out_tp_nvlink = vx::probe::all_pairs_nvlink(devices);
   }
   return hw;
+}
+
+struct PreparedCompanionDrafter {
+  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
+  std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
+  bool use_dflash = false;
+  bool dflash_tp2_active = false;
+  uint64_t drafter_vram_reserve = 0;
+};
+
+// Shared TP2/DFlash policy used identically by both `vxd run` and `vxd serve`:
+// aligns VRAM reservation, DFlash sharding, and Rank-0 full-head fallback with effective TP link mode.
+PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_arg,
+                                                   const std::vector<int>& devices,
+                                                   axd::engine::TpLinkMode link_mode,
+                                                   bool tp_nvlink,
+                                                   int max_ctx) {
+  PreparedCompanionDrafter out;
+  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  if (!use_companion) return out;
+
+  const bool force_dflash_tp1 = []() {
+    const char* e = std::getenv("VXD_DFLASH_TP1");
+    return e && e[0] != '\0' && std::atoi(e) != 0;
+  }();
+  out.draft_mf = std::make_unique<vx::gguf::ModelFiles>(
+      vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
+  if (axd::spec::is_dflash_gguf(*out.draft_mf)) {
+    out.use_dflash = true;
+    const bool allow_p2p = (link_mode != axd::engine::TpLinkMode::Host) && tp_nvlink;
+    out.dflash_tp2_active = (devices.size() == 2) && allow_p2p && !force_dflash_tp1 &&
+                            axd::spec::can_shard_dflash_tp2(*out.draft_mf);
+    out.drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(
+        *out.draft_mf, max_ctx, out.dflash_tp2_active ? 2 : 1);
+  } else {
+    const auto d_bound = axd::model::bind_dense_gguf(*out.draft_mf);
+    out.drafter_vram_reserve = d_bound.spec.total_model_bytes() + 128ull * 1024 * 1024;
+    out.draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
+        axd::ref::load_raw_weights_from_gguf(*out.draft_mf, d_bound));
+  }
+  return out;
 }
 
 struct LoadedPrompt {
@@ -155,16 +209,24 @@ LoadedPrompt load_prompt_case(const std::string& path) {
     return lp;
   }
 
-  lp.json_schema = axd::spec::extract_json_schema_field(raw);
   const auto doc = axd::server::JsonValue::parse(raw);
+  const axd::server::JsonValue* selected = &doc;
   const auto* p_val = doc.find("p");
-  if ((!p_val || !p_val->is_string())) {
+  if (!p_val || !p_val->is_string()) {
     if (const auto* items = doc.find("items"); items && items->is_array() && !items->arr.empty()) {
-      p_val = items->arr[0].find("p");
+      selected = &items->arr[0];
+      p_val = selected->find("p");
     }
   }
   if (!p_val || !p_val->is_string()) vx::fail("Prompt JSON '{}' has no string \"p\" field", path);
   lp.text = p_val->str;
+  if (const auto* sch = selected->find("json_schema"); sch && sch->is_object()) {
+    lp.json_schema = sch->dump();
+  } else if (selected != &doc) {
+    if (const auto* top_sch = doc.find("json_schema"); top_sch && top_sch->is_object()) {
+      lp.json_schema = top_sch->dump();
+    }
+  }
   return lp;
 }
 #endif  // AXD_HAVE_CUDA
@@ -1186,13 +1248,13 @@ int cmd_run(int argc, char** argv) {
   }
 
   const int device = devices[0];
-  const bool tp_force_host = (tp_link == "host");
+  const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd run");
 
   vx::probe::Options po;
   po.devices = devices;
   auto pr = vx::probe::load_or_run_cached(po, vx::probe::probe_gpus);
   bool tp_nvlink = false;
-  const auto hw = select_tp_envelope(pr, devices, tp_force_host, tp_nvlink);
+  const auto hw = select_tp_envelope(pr, devices, tp_link_mode, tp_nvlink);
   std::vector<std::string> gpu_pci_ids(devices.size());
   for (size_t di = 0; di < devices.size(); ++di) {
     for (const auto& g : pr.gpus) {
@@ -1215,34 +1277,16 @@ int cmd_run(int argc, char** argv) {
                                              bound.spec.family == axd::model::Family::Llama));
 
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
-  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
-  std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
   std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
-  bool use_dflash = false;
 
-  uint64_t drafter_vram_reserve = 0;
-  bool dflash_tp2_active = false;
-  const bool force_dflash_tp1 = []() {
-    const char* e = std::getenv("VXD_DFLASH_TP1");
-    return e && e[0] != '\0' && std::atoi(e) != 0;
-  }();
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-  if (use_companion) {
-    draft_mf = std::make_unique<vx::gguf::ModelFiles>(
-        vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
-    if (axd::spec::is_dflash_gguf(*draft_mf)) {
-      use_dflash = true;
-      dflash_tp2_active = (devices.size() == 2) && tp_nvlink && !tp_force_host && !force_dflash_tp1 &&
-                          axd::spec::can_shard_dflash_tp2(*draft_mf);
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, dflash_tp2_active ? 2 : 1);
-    } else {
-      const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
-      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 128ull * 1024 * 1024;
-      draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
-          axd::ref::load_raw_weights_from_gguf(*draft_mf, d_bound));
-    }
-  }
+  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_link_mode, tp_nvlink, max_ctx);
+  auto& draft_mf = comp.draft_mf;
+  auto& draft_rw = comp.draft_rw;
+  const bool use_dflash = comp.use_dflash;
+  const bool dflash_tp2_active = comp.dflash_tp2_active;
+  const uint64_t drafter_vram_reserve = comp.drafter_vram_reserve;
+  const bool use_companion = (draft_mf != nullptr);
 
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
 
@@ -1267,8 +1311,10 @@ int cmd_run(int argc, char** argv) {
   ecfg.device = device;
   if (devices.size() > 1) {
     ecfg.tp_devices = devices;
-    ecfg.tp_force_host_link = tp_force_host;
+    ecfg.tp_link_mode = tp_link_mode;
+    ecfg.tp_force_host_link = (tp_link_mode == axd::engine::TpLinkMode::Host);
     ecfg.keep_full_head_on_rank0 = use_dflash && !dflash_tp2_active;
+    ecfg.keep_full_head_if_no_p2p = use_dflash;
   }
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
@@ -1447,7 +1493,8 @@ int cmd_run(int argc, char** argv) {
                    formatted.find("<|im_start|>") == std::string::npos) {
           route_tag = "qwen";
           std::vector<axd::server::ChatMessage> msgs = {{"user", formatted, "", {}}};
-          prompt_ids = axd::server::encode_chat_messages(tok, axd::model::Family::Qwen, msgs, false);
+          prompt_ids = axd::server::encode_chat_messages(
+              tok, axd::model::Family::Qwen, msgs, false, "", {}, "auto", false, bound.spec.arch_str);
         } else if (bound.spec.family == axd::model::Family::Llama &&
                    formatted.find("<|start_header_id|>") == std::string::npos) {
           route_tag = "llama";
@@ -1695,13 +1742,13 @@ int cmd_serve(int argc, char** argv) {
   if (model_path.empty()) vx::fail("vxd serve: --model <file.gguf> is required");
 
   const int device = devices[0];
-  const bool tp_force_host = (tp_link == "host");
+  const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd serve");
 
   vx::probe::Options po;
   po.devices = devices;
   auto pr = vx::probe::load_or_run_cached(po, vx::probe::probe_gpus);
   bool tp_nvlink = false;
-  const auto hw = select_tp_envelope(pr, devices, tp_force_host, tp_nvlink);
+  const auto hw = select_tp_envelope(pr, devices, tp_link_mode, tp_nvlink);
 
   auto mf_holder = std::make_unique<vx::gguf::ModelFiles>(
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path)));
@@ -1715,34 +1762,16 @@ int cmd_serve(int argc, char** argv) {
   srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : spec_m;
 
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
-  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
-  std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
   std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
-  bool use_dflash = false;
 
-  uint64_t drafter_vram_reserve = 0;
-  bool dflash_tp2_active = false;
-  const bool force_dflash_tp1 = []() {
-    const char* e = std::getenv("VXD_DFLASH_TP1");
-    return e && e[0] != '\0' && std::atoi(e) != 0;
-  }();
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-  if (use_companion) {
-    draft_mf = std::make_unique<vx::gguf::ModelFiles>(
-        vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
-    if (axd::spec::is_dflash_gguf(*draft_mf)) {
-      use_dflash = true;
-      dflash_tp2_active = (devices.size() == 2) && tp_nvlink && !tp_force_host && !force_dflash_tp1 &&
-                          axd::spec::can_shard_dflash_tp2(*draft_mf);
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, dflash_tp2_active ? 2 : 1);
-    } else {
-      const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
-      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 128ull * 1024 * 1024;
-      draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
-          axd::ref::load_raw_weights_from_gguf(*draft_mf, d_bound));
-    }
-  }
+  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_link_mode, tp_nvlink, max_ctx);
+  auto& draft_mf = comp.draft_mf;
+  auto& draft_rw = comp.draft_rw;
+  const bool use_dflash = comp.use_dflash;
+  const bool dflash_tp2_active = comp.dflash_tp2_active;
+  const uint64_t drafter_vram_reserve = comp.drafter_vram_reserve;
+  const bool use_companion = (draft_mf != nullptr);
 
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
 
@@ -1767,8 +1796,10 @@ int cmd_serve(int argc, char** argv) {
   ecfg.device = device;
   if (devices.size() > 1) {
     ecfg.tp_devices = devices;
-    ecfg.tp_force_host_link = tp_force_host;
+    ecfg.tp_link_mode = tp_link_mode;
+    ecfg.tp_force_host_link = (tp_link_mode == axd::engine::TpLinkMode::Host);
     ecfg.keep_full_head_on_rank0 = use_dflash && !dflash_tp2_active;
+    ecfg.keep_full_head_if_no_p2p = use_dflash;
   }
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
@@ -1912,7 +1943,7 @@ int main(int argc, char** argv) {
 #if defined(AXD_HAVE_CUDA)
     if (cmd == "kcheck") {
       std::vector<int> devs = {0};
-      bool force_host = false;
+      std::string tp_link = "auto";
       for (int i = 2; i < argc; ++i) {
         std::string_view a = argv[i];
         auto next = [&]() -> std::string_view {
@@ -1922,14 +1953,13 @@ int main(int argc, char** argv) {
         if (a == "--device" || a == "--devices") {
           devs = parse_device_list(next(), a);
         } else if (a == "--tp-link") {
-          const auto lk = next();
-          if (lk == "host") force_host = true;
-          else if (lk != "auto" && lk != "p2p") vx::fail("vxd kcheck: --tp-link must be auto, p2p, or host");
+          tp_link = std::string(next());
         } else {
           vx::fail("vxd kcheck: unknown argument '{}'", a);
         }
       }
-      return axd::cli::run_gpu_kcheck(devs[0], devs.size() >= 2 ? devs[1] : -1, force_host);
+      const auto link_mode = resolve_tp_link_mode(tp_link, "vxd kcheck");
+      return axd::cli::run_gpu_kcheck(devs[0], devs.size() >= 2 ? devs[1] : -1, link_mode);
     }
     if (cmd == "vision-check") return cmd_vision_check(argc, argv);
     if (cmd == "speedbench") return cmd_speedbench(argc, argv);

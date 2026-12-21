@@ -64,7 +64,7 @@ double kl_divergence_logits(const float* p_logits, const float* q_logits, int V)
 
 }  // namespace
 
-int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
+int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mode) {
   int failures = 0;
   if (cudaSetDevice(device) != cudaSuccess) {
     std::fprintf(stderr, "[FAIL] cudaSetDevice(%d) failed\n", device);
@@ -859,8 +859,9 @@ int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
 
   // ---- Suite 6: 2-GPU NVLink / P2P Tensor-Parallel (TP=2) Exact Parity vs 1-GPU ----
   if (tp_peer_device >= 0) {
-    auto run_tp2_parity = [&](const char* label, const ref::RawDenseWeights& rw, bool force_host,
-                              bool exact_fp32, std::vector<float>* out_tree_logits = nullptr) {
+    auto run_tp2_parity = [&](const char* label, const ref::RawDenseWeights& rw, engine::TpLinkMode link_mode,
+                              bool exact_fp32, std::vector<float>* out_tree_logits = nullptr,
+                              bool* out_p2p_active = nullptr) {
       const int V = rw.spec.n_vocab;
       plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
       plan::PlanOptions po1;
@@ -872,7 +873,7 @@ int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
 
       plan::PlanOptions po2 = po1;
       po2.tp_world = 2;
-      po2.tp_nvlink = !force_host;
+      po2.tp_nvlink = (link_mode != engine::TpLinkMode::Host);
       const auto sp2 = plan::build_split_plan(rw.spec, hw1, po2);
 
       engine::EngineConfig c1;
@@ -882,11 +883,13 @@ int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
 
       engine::EngineConfig c2 = c1;
       c2.tp_devices = {device, tp_peer_device};
-      c2.tp_force_host_link = force_host;
+      c2.tp_link_mode = link_mode;
+      c2.tp_force_host_link = (link_mode == engine::TpLinkMode::Host);
       c2.keep_full_head_on_rank0 = true;
 
       engine::HybridDenseEngine eng1(rw, sp1, c1);
       engine::HybridDenseEngine eng2(rw, sp2, c2);
+      if (out_p2p_active) *out_p2p_active = eng2.tp_p2p_active();
 
       const std::array<int32_t, 2> tap_layers = {0, std::max(0, rw.spec.n_layer - 1)};
       eng1.configure_target_taps(tap_layers);
@@ -900,6 +903,21 @@ int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
       const int32_t pf_n2 = eng2.prefill(pf_toks, pf_l2.data());
       const double pf_kl = kl_divergence_logits(pf_l1.data(), pf_l2.data(), V);
       const double pf_cos = cosine_similarity(pf_l1, pf_l2);
+
+      // Verify immediate post-prefill Rank 0 vs Rank 1 DFlash tap bit-exact symmetry across all 140 prefill tokens!
+      int pf_rank_tap_mm = 0;
+      {
+        const size_t pf_tap_elems = pf_toks.size() * static_cast<size_t>(eng1.tap_concat_dim());
+        std::vector<uint16_t> pf_t0(pf_tap_elems), pf_t1(pf_tap_elems);
+        (void)cudaSetDevice(device);
+        (void)cudaMemcpy(pf_t0.data(), eng2.tap_buffer_bf16_rank(0), pf_tap_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        (void)cudaSetDevice(tp_peer_device);
+        (void)cudaMemcpy(pf_t1.data(), eng2.tap_buffer_bf16_rank(1), pf_tap_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        (void)cudaSetDevice(device);
+        for (size_t i = 0; i < pf_tap_elems; ++i) {
+          if (pf_t0[i] != pf_t1[i]) ++pf_rank_tap_mm;
+        }
+      }
 
       // 2) Decode M=1 x 4 steps (exercises eager + CUDA Graph capture + CUDA Graph replay + LL16 NVLink)
       double max_dec_kl = 0.0;
@@ -997,56 +1015,62 @@ int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
                             ((pf_n1 == pf_n2) && (pf_kl < 1e-6) && (max_dec_kl < 1e-6) && (max_tree_kl < 1e-6) &&
                              (dec_am_mm == 0) && (tree_am_mm == 0) && (top20_mm == 0) &&
                              (min_logit_cos > 0.99999) && (tap_cos > 0.999995));
-      const bool ok = ok_exact && (shard_self_mm == 0) && (rank_tap_mm == 0) &&
+      const bool ok = ok_exact && (shard_self_mm == 0) && (pf_rank_tap_mm == 0) && (rank_tap_mm == 0) &&
                       (pf_kl < 1e-4) && (max_dec_kl < 1e-4) && (max_tree_kl < 1e-4) &&
-                      (min_logit_cos > 0.999) && (tap_cos > 0.9999) && (eng2.tp_world() == 2);
+                      (min_logit_cos > 0.999) && (tap_cos > 0.9995) && (eng2.tp_world() == 2);
       if (!ok) ++failures;
-      std::printf(" [%s] TP=2 (%d,%d %s) %-22s | pf_KL=%.1e dec_KL=%.1e tree_KL=%.1e | cos=%.5f self_mm=%d tap_cos=%.6f r0r1_mm=%d\n",
+      std::printf(" [%s] TP=2 (%d,%d %s) %-22s | pf_KL=%.1e dec_KL=%.1e tree_KL=%.1e | cos=%.5f self_mm=%d tap_cos=%.6f pf_r0r1=%d r0r1_mm=%d\n",
                   ok ? "PASS" : "FAIL", device, tp_peer_device,
                   eng2.tp_p2p_active() ? "NVLink/P2P" : "Host-LL8",
-                  label, pf_kl, max_dec_kl, max_tree_kl, min_logit_cos, shard_self_mm, tap_cos, rank_tap_mm);
+                  label, pf_kl, max_dec_kl, max_tree_kl, min_logit_cos, shard_self_mm, tap_cos, pf_rank_tap_mm, rank_tap_mm);
     };
 
     const auto rw_muse_vtq = ref::make_synthetic_muse_glimmer_fitq(
         4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::VTQ_T4), 16, true);
     std::vector<float> tr_exact_p2p, tr_exact_host;
-    run_tp2_parity("Muse-VTQ_T4-Exact", rw_muse_vtq, tp_force_host, /*exact_fp32=*/true, &tr_exact_p2p);
+    bool exact_p2p_active = false;
+    run_tp2_parity("Muse-VTQ_T4-Exact", rw_muse_vtq, tp_link_mode, /*exact_fp32=*/true, &tr_exact_p2p, &exact_p2p_active);
     std::vector<float> tr_p2p, tr_host;
-    run_tp2_parity("Muse-VTQ_T4-TC+Q8KV", rw_muse_vtq, tp_force_host, /*exact_fp32=*/false, &tr_p2p);
-    if (!tp_force_host) {
-      run_tp2_parity("Muse-VTQ_T4-Host-Exact", rw_muse_vtq, /*force_host=*/true, /*exact_fp32=*/true, &tr_exact_host);
-      float exact_max_diff = 0.0f;
-      double exact_kl = 0.0;
-      const int V_m = rw_muse_vtq.spec.n_vocab;
-      for (size_t i = 0; i < tr_exact_p2p.size() && i < tr_exact_host.size(); ++i) {
-        exact_max_diff = std::max(exact_max_diff, std::fabs(tr_exact_p2p[i] - tr_exact_host[i]));
-      }
-      for (int m = 0; m < 16; ++m) {
-        exact_kl = std::max(exact_kl, kl_divergence_logits(tr_exact_p2p.data() + static_cast<size_t>(m) * V_m,
-                                                           tr_exact_host.data() + static_cast<size_t>(m) * V_m, V_m));
-      }
-      const bool exact_link_ok = (tr_exact_p2p.size() == tr_exact_host.size()) && (exact_max_diff < 1e-4f) && (exact_kl < 1e-8);
-      if (!exact_link_ok) ++failures;
-      std::printf(" [%s] TP=2 Exact NVLink-LL16 vs Host-LL8 Comm Parity: max_diff=%.1e max_KL=%.1e\n",
-                  exact_link_ok ? "PASS" : "FAIL", exact_max_diff, exact_kl);
+    bool tc_p2p_active = false;
+    run_tp2_parity("Muse-VTQ_T4-TC+Q8KV", rw_muse_vtq, tp_link_mode, /*exact_fp32=*/false, &tr_p2p, &tc_p2p_active);
+    if (tp_link_mode != engine::TpLinkMode::Host) {
+      if (exact_p2p_active && tc_p2p_active) {
+        run_tp2_parity("Muse-VTQ_T4-Host-Exact", rw_muse_vtq, engine::TpLinkMode::Host, /*exact_fp32=*/true, &tr_exact_host);
+        float exact_max_diff = 0.0f;
+        double exact_kl = 0.0;
+        const int V_m = rw_muse_vtq.spec.n_vocab;
+        for (size_t i = 0; i < tr_exact_p2p.size() && i < tr_exact_host.size(); ++i) {
+          exact_max_diff = std::max(exact_max_diff, std::fabs(tr_exact_p2p[i] - tr_exact_host[i]));
+        }
+        for (int m = 0; m < 16; ++m) {
+          exact_kl = std::max(exact_kl, kl_divergence_logits(tr_exact_p2p.data() + static_cast<size_t>(m) * V_m,
+                                                             tr_exact_host.data() + static_cast<size_t>(m) * V_m, V_m));
+        }
+        const bool exact_link_ok = (tr_exact_p2p.size() == tr_exact_host.size()) && (exact_max_diff < 1e-4f) && (exact_kl < 1e-8);
+        if (!exact_link_ok) ++failures;
+        std::printf(" [%s] TP=2 Exact NVLink-LL16 vs Host-LL8 Comm Parity: max_diff=%.1e max_KL=%.1e\n",
+                    exact_link_ok ? "PASS" : "FAIL", exact_max_diff, exact_kl);
 
-      run_tp2_parity("Muse-VTQ_T4-Host-LL8", rw_muse_vtq, /*force_host=*/true, /*exact_fp32=*/false, &tr_host);
-      double tc_link_kl = 0.0;
-      for (int m = 0; m < 16; ++m) {
-        tc_link_kl = std::max(tc_link_kl, kl_divergence_logits(tr_p2p.data() + static_cast<size_t>(m) * V_m,
-                                                               tr_host.data() + static_cast<size_t>(m) * V_m, V_m));
+        run_tp2_parity("Muse-VTQ_T4-Host-LL8", rw_muse_vtq, engine::TpLinkMode::Host, /*exact_fp32=*/false, &tr_host);
+        double tc_link_kl = 0.0;
+        for (int m = 0; m < 16; ++m) {
+          tc_link_kl = std::max(tc_link_kl, kl_divergence_logits(tr_p2p.data() + static_cast<size_t>(m) * V_m,
+                                                                 tr_host.data() + static_cast<size_t>(m) * V_m, V_m));
+        }
+        const double tc_link_cos = cosine_similarity(tr_p2p, tr_host);
+        const bool tc_link_ok = (tr_p2p.size() == tr_host.size()) && (tc_link_kl < 1e-4) && (tc_link_cos > 0.9995);
+        if (!tc_link_ok) ++failures;
+        std::printf(" [%s] TP=2 TC+Q8KV NVLink-F16 vs Host-FP32 Comm Parity: max_KL=%.1e cos=%.6f\n",
+                    tc_link_ok ? "PASS" : "FAIL", tc_link_kl, tc_link_cos);
+      } else {
+        std::printf(" [SKIP] TP=2 NVLink-LL16 vs Host-LL8 Comm Parity: P2P/NVLink unavailable in auto mode (fell back to Host-LL8)\n");
       }
-      const double tc_link_cos = cosine_similarity(tr_p2p, tr_host);
-      const bool tc_link_ok = (tr_p2p.size() == tr_host.size()) && (tc_link_kl < 1e-4) && (tc_link_cos > 0.9995);
-      if (!tc_link_ok) ++failures;
-      std::printf(" [%s] TP=2 TC+Q8KV NVLink-F16 vs Host-FP32 Comm Parity: max_KL=%.1e cos=%.6f\n",
-                  tc_link_ok ? "PASS" : "FAIL", tc_link_kl, tc_link_cos);
     }
 
     const auto rw_gemma_fq = ref::make_synthetic_gemma4_fitq(
         4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 16, true);
-    run_tp2_parity("Gemma4-FITQ_T4-Exact", rw_gemma_fq, tp_force_host, /*exact_fp32=*/true);
-    run_tp2_parity("Gemma4-FITQ_T4-TC+Q8KV", rw_gemma_fq, tp_force_host, /*exact_fp32=*/false);
+    run_tp2_parity("Gemma4-FITQ_T4-Exact", rw_gemma_fq, tp_link_mode, /*exact_fp32=*/true);
+    run_tp2_parity("Gemma4-FITQ_T4-TC+Q8KV", rw_gemma_fq, tp_link_mode, /*exact_fp32=*/false);
   }
 
   std::printf("================================================================================\n");

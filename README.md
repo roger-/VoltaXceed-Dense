@@ -137,8 +137,8 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
 - **Multi-CTA `LL16-F16` + Balanced `VTQ-QP` Split-K (`SK=2`) + Lossless AVX2 `T=0.7` Verify**:
   - Volta native 10-bit `FP16x2` (`±65504` clamp) Multi-CTA fused AllReduce with deterministic self-resetting `Tp2RowBar` (`r0r1_mm=0` bit-exact across ranks, 0 `cudaMemset`, 100% CUDA Graph safe), plus `VoltaSplitKScratch::kMaxRows = 20480` and balanced `(s * nb) / S` Split-K (`SK=2` default).
   - Lossless AVX2 FMA Cephes `expf` read-only `(max, Z)` reduction + lazy materialization in `verify_specinfer_tree_sample`, accelerating `T=0.7` `DFlash-2` by up to **`+40.2%`** (`325.63 → 456.65 tok/s` EN `structured`, `287.99 → 401.81 tok/s` KO `structured`).
-- **Universal Dense Architecture Support & Tooling**:
-  - Added Llama-3 smoothstep RoPE scaling (`rope.scaling.type="llama3"`), Gemma-4 12B/31B (`gemma4_unified`), Qwen 2.5/3/3.5, Llama 3/3.2/3.3/4 & Mistral presets/chat templates, universal multi-GPU `VTQ`/`FITQ` converters (`tools/vtq128/convert_hf_dense_vtq.py`), auto-cuBLAS discovery (`VXD_CUDATOOLKIT_LIBDIR` + `BUILD_RPATH`), and native `sparkDash` `"items"[0]` JSON prompt loading.
+- **Dense Architecture Support & Multi-GPU Converters**:
+  - Added Llama-3 smoothstep RoPE scaling (`rope.scaling.type="llama3"`), planner presets (`gemma4-12b`, `gemma4-31b`, `qwen3-32b`, `llama3-70b`, `muse-glimmer-30b`), Qwen 2.5/3 & Llama-3 chat templates, multi-GPU standard-attention `VTQ`/`FITQ` converters (`tools/vtq128/convert_hf_dense_vtq.py`), auto-cuBLAS discovery (`VXD_CUDATOOLKIT_LIBDIR` + `BUILD_RPATH`), and native `sparkDash` `"items"[0]` JSON prompt loading.
   - Expanded test suites to **`vxd-host-tests` 11/11 PASS** and **`vxd kcheck --devices 4,5` 29/29 PASS (`0 failures`)**.
 
 <details>

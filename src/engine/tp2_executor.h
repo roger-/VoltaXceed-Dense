@@ -26,13 +26,16 @@ class DualRankExecutor {
  public:
   explicit DualRankExecutor(int dev0, int dev1) : dev_{dev0, dev1} {
     worker_ = std::thread([this]() { worker_loop(); });
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_done_.wait(lk, [&]() { return worker_ready_; });
-    if (worker_init_err_) {
-      auto e = worker_init_err_;
+    std::exception_ptr init_err = nullptr;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_done_.wait(lk, [&]() { return worker_ready_; });
+      init_err = worker_init_err_;
       worker_init_err_ = nullptr;
+    }
+    if (init_err) {
       stop();
-      std::rethrow_exception(e);
+      std::rethrow_exception(init_err);
     }
   }
 
@@ -48,6 +51,7 @@ class DualRankExecutor {
     std::function<void(int)> job = std::forward<Fn>(fn);
     err1_ = nullptr;
     std::exception_ptr err0 = nullptr;
+    job_aborted_.store(false, std::memory_order_release);
 
     cur_job_ = &job;
     const uint64_t next_gen = job_gen_ + 1;
@@ -68,6 +72,7 @@ class DualRankExecutor {
       }
       job(0);
     } catch (...) {
+      job_aborted_.store(true, std::memory_order_release);
       err0 = std::current_exception();
     }
 
@@ -81,16 +86,30 @@ class DualRankExecutor {
     }
     cur_job_ = nullptr;
 
+    if (job_aborted_.load(std::memory_order_acquire)) {
+      const uint64_t sync_g = std::max(barrier_gen_[0], barrier_gen_[1]);
+      barrier_gen_[0] = sync_g;
+      barrier_gen_[1] = sync_g;
+      barrier_arrived_[0].store(sync_g, std::memory_order_release);
+      barrier_arrived_[1].store(sync_g, std::memory_order_release);
+    }
+
     if (err0) std::rethrow_exception(err0);
     if (err1_) std::rethrow_exception(err1_);
   }
 
   void host_barrier(int rank) {
+    if (job_aborted_.load(std::memory_order_acquire)) {
+      vx::fail("DualRankExecutor: peer rank aborted before host_barrier");
+    }
     const uint64_t g = barrier_gen_[rank] + 1;
     barrier_gen_[rank] = g;
     barrier_arrived_[rank].store(g, std::memory_order_release);
     const int peer = 1 - rank;
     while (barrier_arrived_[peer].load(std::memory_order_acquire) < g) {
+      if (job_aborted_.load(std::memory_order_acquire)) {
+        vx::fail("DualRankExecutor: peer rank aborted during host_barrier");
+      }
       pause_hint();
     }
   }
@@ -115,20 +134,22 @@ class DualRankExecutor {
   }
 
   void worker_loop() {
+    std::exception_ptr local_init_err = nullptr;
     try {
       const cudaError_t e1 = cudaSetDevice(dev_[1]);
       if (e1 != cudaSuccess) {
         vx::fail("DualRankExecutor: cudaSetDevice({}) failed: {}", dev_[1], cudaGetErrorString(e1));
       }
     } catch (...) {
-      worker_init_err_ = std::current_exception();
+      local_init_err = std::current_exception();
     }
     {
       std::lock_guard<std::mutex> lk(mu_);
+      worker_init_err_ = local_init_err;
       worker_ready_ = true;
     }
     cv_done_.notify_one();
-    if (worker_init_err_) return;
+    if (local_init_err) return;
 
     uint64_t seen_gen = 0;
     for (;;) {
@@ -153,6 +174,7 @@ class DualRankExecutor {
       try {
         (*job)(1);
       } catch (...) {
+        job_aborted_.store(true, std::memory_order_release);
         err1_ = std::current_exception();
       }
       worker_done_fast_.store(seen_gen, std::memory_order_release);
@@ -176,6 +198,7 @@ class DualRankExecutor {
   alignas(64) std::atomic<uint64_t> job_gen_fast_{0};
   alignas(64) std::atomic<uint64_t> worker_done_fast_{0};
   alignas(64) std::atomic<bool> worker_sleeping_{false};
+  alignas(64) std::atomic<bool> job_aborted_{false};
   std::function<void(int)>* cur_job_ = nullptr;
   std::exception_ptr worker_init_err_ = nullptr;
   std::exception_ptr err1_ = nullptr;

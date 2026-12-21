@@ -3,11 +3,11 @@
 Universal Direct HuggingFace Safetensors -> Native Volta/Blackwell `VTQ 1.0` GGUF Multi-GPU Converter
 for VoltaXceed-Dense (`vxd`), AmpereXceed-Dense (`axd`), and BlackwellXceed-Dense (`bxd`).
 
-Supports ALL Dense architectures:
+Supports Dense architectures with standard full/sliding attention:
   - Google Gemma 4 Dense (`gemma-4-31B-it`, `gemma-4-12B-it` / `gemma4_unified`, uncensored/heretic/abliterated)
   - Google Gemma 2 / 3 Dense (auto-bakes zero-centered `+1.0` RMSNorm offset)
-  - Qwen 2.5 / 3 / 3.5 Dense (`Qwen/Qwen3-32B`, `Qwen/Qwen3-0.6B`, abliterated)
-  - Meta Llama 3 / 3.2 / 3.3 / 4 Dense (`Llama-3.3-70B-Instruct`, `Llama-3.2-1B-Instruct`, abliterated)
+  - Qwen 2.5 / 3 Dense (`Qwen/Qwen3-32B`, `Qwen/Qwen3-0.6B`, abliterated)
+  - Meta Llama 3 / 3.2 / 3.3 Dense (`Llama-3.3-70B-Instruct`, `Llama-3.2-1B-Instruct`, abliterated)
     with full Llama-3 smoothstep RoPE scaling metadata (`rope.scaling.type="llama3"`) & `rope.is_neox=1`
   - Mistral Dense & Meta Muse-Glimmer-1.5-30B
 
@@ -36,6 +36,7 @@ from convert_hf_gemma4_fitq import (  # noqa: E402
     fp16_bytes_to_f32_bytes,
     load_safetensors_headers,
     pwrite_all,
+    run_parallel_encode_pipeline,
     write_kv,
     write_str,
 )
@@ -193,12 +194,22 @@ def main():
         is_global = (not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types)
         ffn_tier = global_ffn_type if is_global else args.ffn_type
 
-        add_file_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
-        add_file_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
-        add_file_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.attn_type)
-        add_file_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.attn_type)
+        def req_tensor(hf_name: str, gguf_name: str, tier: str | None, centered_norm: bool = False):
+            if not add_file_tensor(hf_name, gguf_name, tier, centered_norm=centered_norm):
+                raise KeyError(
+                    f"Missing required tensor '{hf_name}' for layer {l} (arch={arch}); "
+                    "checkpoint layout is incompatible with VoltaXceed-Dense."
+                )
+
+        req_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
+        req_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
+        req_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.attn_type)
+        if has_v:
+            add_file_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.attn_type)
+        elif arch != "gemma4":
+            raise KeyError(f"Missing required tensor '{lp}self_attn.v_proj.weight' for layer {l} (arch={arch})")
         add_file_tensor(lp + "self_attn.gate_proj.weight", f"blk.{l}.attn_gate.weight", args.attn_type)
-        add_file_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.attn_type)
+        req_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.attn_type)
         add_file_tensor(lp + "self_attn.q_proj.bias", f"blk.{l}.attn_q.bias", None)
         add_file_tensor(lp + "self_attn.k_proj.bias", f"blk.{l}.attn_k.bias", None)
         add_file_tensor(lp + "self_attn.v_proj.bias", f"blk.{l}.attn_v.bias", None)
@@ -209,15 +220,15 @@ def main():
 
         if (lp + "pre_feedforward_layernorm.weight") in tensors:
             add_file_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.post_attention_norm.weight", None, centered_norm=centered_layer_norm)
-            add_file_tensor(lp + "pre_feedforward_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
+            req_tensor(lp + "pre_feedforward_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
         else:
-            add_file_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
+            req_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
 
         add_file_tensor(lp + "post_feedforward_layernorm.weight", f"blk.{l}.post_ffw_norm.weight", None, centered_norm=centered_layer_norm)
         add_file_tensor(lp + "layer_scalar", f"blk.{l}.layer_output_scale.weight", None)
-        add_file_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
-        add_file_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
-        add_file_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
+        req_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
+        req_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
+        req_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
 
     cur_off = 0
     for p in plan:
@@ -306,146 +317,58 @@ def main():
                 flush=True,
             )
 
-            ready_q = queue.Queue(maxsize=max(12, len(devices) * 4))
-            err_lock = threading.Lock()
-            first_error = [None]
-            progress_lock = threading.Lock()
-            state = {"done_src_bytes": 0, "done_tensors": done_init, "sqnr_sum": 0.0, "sqnr_cnt": 0}
+            def encode_vtq_chunk(gpu_id: int, item, buf: bytearray, out_buf_cache: bytearray,
+                                 fd_w: int, wlock: threading.Lock, out_f):
+                _, _, _, dst_off, _, p, nb = item
+                if p["dst_type"] == GGML_F32:
+                    dt = p["dtype"]
+                    if dt == "BF16":
+                        f32_bytes = bf16_bytes_to_f32_bytes(buf, p["n_elems"])
+                    elif dt == "F16":
+                        f32_bytes = fp16_bytes_to_f32_bytes(buf, p["n_elems"])
+                    elif dt == "F32":
+                        f32_bytes = bytes(buf)
+                    else:
+                        raise ValueError(f"Unsupported norm dtype {dt} on {p['hf_name']}")
+                    if p["centered_norm"]:
+                        f32_bytes = add_unit_offset_f32_bytes(f32_bytes, p["n_elems"])
+                    pwrite_all(fd_w, f32_bytes, dst_off, wlock, out_f)
+                    return None, out_buf_cache
 
-            def record_error(ex: BaseException):
-                with err_lock:
-                    if first_error[0] is None:
-                        first_error[0] = ex
+                dt = p["dtype"]
+                _, blk_bytes = VTQ_TYPES[p["dst_type_name"]]
+                out_len = nb * blk_bytes
+                if len(out_buf_cache) < out_len:
+                    out_buf_cache = bytearray(out_len)
+                last_sqnr = ctypes.c_double(0.0)
+                in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
+                if dt == "BF16":
+                    rc = enc_lib.vtq128_encode_bf16(
+                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                    )
+                elif dt == "F16":
+                    rc = enc_lib.vtq128_encode_f16(
+                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                    )
+                elif dt == "F32":
+                    rc = enc_lib.vtq128_encode_f32(
+                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                    )
+                else:
+                    raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
+                if rc != 0:
+                    raise RuntimeError(f"vtq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
+                pwrite_all(fd_w, memoryview(out_buf_cache)[:out_len], dst_off, wlock, out_f)
+                return last_sqnr.value, out_buf_cache
 
-            def reader_worker():
-                local_files = {}
-                local_pos = {}
-                try:
-                    for item in jobs:
-                        if first_error[0] is not None:
-                            break
-                        spath_s, src_off, in_b, dst_off, idx, p, nb = item
-                        f = local_files.get(spath_s)
-                        if f is None:
-                            f = open(spath_s, "rb", buffering=32 * 1024 * 1024)
-                            local_files[spath_s] = f
-                            local_pos[spath_s] = 0
-                        if local_pos[spath_s] != src_off:
-                            f.seek(src_off)
-                            local_pos[spath_s] = src_off
-                        buf = bytearray(in_b)
-                        mv = memoryview(buf)
-                        got = 0
-                        while got < in_b:
-                            n = f.readinto(mv[got:])
-                            if not n:
-                                raise IOError(f"Short read on {p['hf_name']} at {src_off + got}")
-                            got += n
-                        local_pos[spath_s] += in_b
-                        ready_q.put((item, buf))
-                except BaseException as ex:
-                    record_error(ex)
-                finally:
-                    for f in local_files.values():
-                        f.close()
-                    for _ in devices:
-                        ready_q.put(None)
-
-            def gpu_worker(gpu_id: int):
-                out_buf_cache = bytearray(MAX_BLOCKS_PER_CALL * 82)
-                try:
-                    while True:
-                        entry = ready_q.get()
-                        if entry is None:
-                            break
-                        if first_error[0] is not None:
-                            continue
-                        item, buf = entry
-                        spath_s, src_off, in_b, dst_off, idx, p, nb = item
-                        sqnr_val = None
-
-                        if p["dst_type"] == GGML_F32:
-                            dt = p["dtype"]
-                            if dt == "BF16":
-                                f32_bytes = bf16_bytes_to_f32_bytes(buf, p["n_elems"])
-                            elif dt == "F16":
-                                f32_bytes = fp16_bytes_to_f32_bytes(buf, p["n_elems"])
-                            elif dt == "F32":
-                                f32_bytes = bytes(buf)
-                            else:
-                                raise ValueError(f"Unsupported norm dtype {dt} on {p['hf_name']}")
-                            if p["centered_norm"]:
-                                f32_bytes = add_unit_offset_f32_bytes(f32_bytes, p["n_elems"])
-                            pwrite_all(fd, f32_bytes, dst_off, write_lock, out)
-                        else:
-                            dt = p["dtype"]
-                            _, blk_bytes = VTQ_TYPES[p["dst_type_name"]]
-                            out_len = nb * blk_bytes
-                            if len(out_buf_cache) < out_len:
-                                out_buf_cache = bytearray(out_len)
-                            last_sqnr = ctypes.c_double(0.0)
-                            in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-                            out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
-                            if dt == "BF16":
-                                rc = enc_lib.vtq128_encode_bf16(
-                                    gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                                    ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                                )
-                            elif dt == "F16":
-                                rc = enc_lib.vtq128_encode_f16(
-                                    gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                                    ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                                )
-                            elif dt == "F32":
-                                rc = enc_lib.vtq128_encode_f32(
-                                    gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                                    ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                                )
-                            else:
-                                raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
-                            if rc != 0:
-                                raise RuntimeError(f"vtq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
-                            pwrite_all(fd, memoryview(out_buf_cache)[:out_len], dst_off, write_lock, out)
-                            sqnr_val = last_sqnr.value
-
-                        with progress_lock:
-                            state["done_src_bytes"] += in_b
-                            if sqnr_val is not None:
-                                state["sqnr_sum"] += sqnr_val
-                                state["sqnr_cnt"] += 1
-                            tensor_rem_chunks[idx] -= 1
-                            if tensor_rem_chunks[idx] == 0:
-                                state["done_tensors"] += 1
-                                dt_n = state["done_tensors"]
-                                if sqnr_val is not None and (
-                                    dt_n % 20 == 0
-                                    or p["gguf_name"] in ("token_embd.weight", "output.weight")
-                                    or dt_n == len(plan)
-                                ):
-                                    el = max(0.001, time.time() - t_start)
-                                    pct = 100.0 * state["done_src_bytes"] / max(1, total_src_bytes)
-                                    mbs = (state["done_src_bytes"] / 1e6) / el
-                                    eta = max(0.0, (total_src_bytes - state["done_src_bytes"]) / 1e6 / max(0.1, mbs))
-                                    print(
-                                        f" [{dt_n:4d}/{len(plan):4d} | {pct:5.1f}%] gpu{gpu_id} {p['gguf_name']:<32s} "
-                                        f"-> {p['dst_type_name']:<8s} (SQNR={sqnr_val:5.2f} dB | "
-                                        f"{mbs:6.1f} MB/s | ETA={eta:4.0f}s)",
-                                        flush=True,
-                                    )
-                except BaseException as ex:
-                    record_error(ex)
-
-            rth = threading.Thread(target=reader_worker, daemon=True)
-            gths = [threading.Thread(target=gpu_worker, args=(gid,), daemon=True) for gid in devices]
-            rth.start()
-            for t in gths:
-                t.start()
-            rth.join()
-            for t in gths:
-                t.join()
-
-            if first_error[0] is not None:
-                raise first_error[0]
+            state = run_parallel_encode_pipeline(
+                jobs, devices, plan, done_init, tensor_rem_chunks, total_src_bytes,
+                fd, write_lock, out, t_start, encode_vtq_chunk, log_every=20,
+            )
             os.fsync(fd)
         os.replace(tmp_path, out_path)
     except Exception:

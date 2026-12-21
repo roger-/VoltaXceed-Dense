@@ -1943,6 +1943,7 @@ struct DFlashDrafter::Tp2Impl {
     uint4* d_ll16_inbox = nullptr;
     float* d_bulk_peer_rx = nullptr;
     uint32_t* d_timeout_flag = nullptr;
+    uint32_t* h_timeout_pin = nullptr;
 
     // Sharded Top-K + LSE + Peer Push Buffers (Rank 0 receives Rank 1's ~2 KB Top-K/argmax directly over NVLink!)
     float* d_topk_s1_val = nullptr;
@@ -1985,6 +1986,7 @@ struct DFlashDrafter::Tp2Impl {
   bool has_selector = false;
   bool cuda_graph_disabled = false;
   bool ll16_fp32 = false;
+  int common_sm_count = 80;
   uint32_t df_epoch = 0;
   size_t ll16_slot_stride_u4 = 0;
 
@@ -2207,6 +2209,8 @@ struct DFlashDrafter::Tp2Impl {
       AXD_DF_CK(cudaMalloc(&rs.d_bulk_peer_rx, ic * spec.n_embd * sizeof(float)));
       AXD_DF_CK(cudaMalloc(&rs.d_timeout_flag, sizeof(uint32_t)));
       AXD_DF_CK(cudaMemset(rs.d_timeout_flag, 0, sizeof(uint32_t)));
+      AXD_DF_CK(cudaMallocHost(&rs.h_timeout_pin, sizeof(uint32_t)));
+      *rs.h_timeout_pin = 0u;
 
       const size_t s1_elems = mw * kTopKChunks * kMaxSelTopK;
       const size_t ck_elems = mw * kMaxSelTopK;
@@ -2255,6 +2259,7 @@ struct DFlashDrafter::Tp2Impl {
         }
       }
     });
+    common_sm_count = std::max(1, std::min(rk[0].sm_count, rk[1].sm_count));
   }
 
   ~Tp2Impl() {
@@ -2295,7 +2300,7 @@ struct DFlashDrafter::Tp2Impl {
       cf(rs.d_row_mass); cf(rs.d_cand_probs); cf(rs.d_sel_hidden); cf(rs.d_proposal);
       cf(rs.d_xq); cf(rs.d_x_rot_f16); cf(rs.d_w_unpack_scratch);
       chf(rs.h_root_embd_pin); chf(rs.h_proposal_pin); chf(rs.h_step_meta_pin); chf(rs.h_ingest_epoch_pin);
-      chf(rs.h_pos_pin); chf(rs.h_swa_slots_pin); chf(rs.h_bidir_pin); chf(rs.h_row_idx_pin); chf(rs.h_logits_pin);
+      chf(rs.h_pos_pin); chf(rs.h_swa_slots_pin); chf(rs.h_bidir_pin); chf(rs.h_row_idx_pin); chf(rs.h_logits_pin); chf(rs.h_timeout_pin);
       if (rs.ev_row_idx_done) (void)cudaEventDestroy(rs.ev_row_idx_done);
       if (rs.ev_bulk_push) (void)cudaEventDestroy(rs.ev_bulk_push);
       if (rs.ev_bulk_rx_free) (void)cudaEventDestroy(rs.ev_bulk_rx_free);
@@ -2379,13 +2384,39 @@ struct DFlashDrafter::Tp2Impl {
       kern::tp2::launch_tp2_ll16_allreduce(
           rs.stream, d_buf, d_res_x_opt, total,
           pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
-          d_epoch_ptr, sync_id, rs.sm_count, rs.d_timeout_flag);
+          d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
     } else {
       kern::tp2::launch_tp2_ll16_allreduce_bf16(
           rs.stream, d_buf, d_res_x_opt, total,
           pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
-          d_epoch_ptr, sync_id, rs.sm_count, rs.d_timeout_flag);
+          d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
     }
+  }
+
+  void clear_propose_graphs() {
+    for (int r = 0; r < 2; ++r) {
+      (void)cudaSetDevice(rk[r].dev);
+      for (auto& g : rk[r].propose_graphs) {
+        if (g.exec) (void)cudaGraphExecDestroy(g.exec);
+      }
+      rk[r].propose_graphs.clear();
+    }
+    (void)cudaSetDevice(rk[0].dev);
+  }
+
+  void check_and_handle_timeout(const char* caller) {
+    const uint32_t t0 = rk[0].h_timeout_pin ? *rk[0].h_timeout_pin : 0u;
+    const uint32_t t1 = rk[1].h_timeout_pin ? *rk[1].h_timeout_pin : 0u;
+    if (t0 == 0u && t1 == 0u) return;
+    clear_propose_graphs();
+    exec->run_both([&](int r) {
+      if (rk[r].d_timeout_flag) (void)cudaMemset(rk[r].d_timeout_flag, 0, sizeof(uint32_t));
+      if (rk[r].h_timeout_pin) *rk[r].h_timeout_pin = 0u;
+    });
+    committed_len = 0;
+    max_committed_since_reset = 0;
+    vx::fail("DFlashDrafter(TP=2)::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); drafter KV reset",
+             caller, t0, t1);
   }
 
   void resolve_rank_taps(const uint16_t* d_taps_bf16_rank0, const uint16_t* out_taps[2]) const {
@@ -2493,9 +2524,14 @@ struct DFlashDrafter::Tp2Impl {
       });
     }
     exec->run_both([&](int r) {
+      if (rk[r].d_timeout_flag && rk[r].h_timeout_pin) {
+        AXD_DF_CK(cudaMemcpyAsync(rk[r].h_timeout_pin, rk[r].d_timeout_flag, sizeof(uint32_t),
+                                  cudaMemcpyDeviceToHost, rk[r].stream));
+      }
       AXD_DF_CK(cudaStreamSynchronize(rk[r].stream));
       rk[r].row_idx_event_pending = false;
     });
+    check_and_handle_timeout("ingest_contiguous_taps");
     committed_len = std::max(committed_len, start_pos + num_tokens);
     max_committed_since_reset = std::max(max_committed_since_reset, committed_len);
     const auto t1 = std::chrono::steady_clock::now();
@@ -2516,11 +2552,16 @@ struct DFlashDrafter::Tp2Impl {
       exec->run_both([&](int r) {
         ingest_chunk_rank(r, taps_r[r], row_indices.data() + off, 0, start_pos + off, chunk, ep);
         if (sync_after && off + chunk >= total) {
+          if (rk[r].d_timeout_flag && rk[r].h_timeout_pin) {
+            AXD_DF_CK(cudaMemcpyAsync(rk[r].h_timeout_pin, rk[r].d_timeout_flag, sizeof(uint32_t),
+                                      cudaMemcpyDeviceToHost, rk[r].stream));
+          }
           AXD_DF_CK(cudaStreamSynchronize(rk[r].stream));
           rk[r].row_idx_event_pending = false;
         }
       });
     }
+    if (sync_after) check_and_handle_timeout("ingest_indexed_taps");
     committed_len = start_pos + total;
     max_committed_since_reset = std::max(max_committed_since_reset, committed_len);
     const auto t1 = std::chrono::steady_clock::now();
@@ -2539,6 +2580,9 @@ struct DFlashDrafter::Tp2Impl {
                      float temperature, uint64_t rng_seed,
                      int32_t* sparse_cand_ids_out, float* sparse_cand_probs_out,
                      DFlashProposal* proposal_out, int max_draft_out) {
+    if (proposal_out && !has_selector) {
+      vx::fail("DFlashDrafter(TP=2)::propose_block: proposal_out requires a DFlash-2 candidate selector");
+    }
     if (verify_size <= 1) return;
     const int q_len = std::min(verify_size, spec.block_size);
     const int n_draft_body = q_len - 1;
@@ -2920,9 +2964,14 @@ struct DFlashDrafter::Tp2Impl {
                                   static_cast<size_t>(n_draft) * head.local_rows * sizeof(float),
                                   cudaMemcpyDeviceToHost, rs.stream));
       }
+      if (rs.d_timeout_flag && rs.h_timeout_pin) {
+        AXD_DF_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
+                                  cudaMemcpyDeviceToHost, rs.stream));
+      }
       AXD_DF_CK(cudaStreamSynchronize(rs.stream));
       rs.row_idx_event_pending = false;
-      if (logits_out && rs.h_logits_pin && head.local_rows > 0) {
+      const bool timed_out_r = (rs.h_timeout_pin && *rs.h_timeout_pin != 0u);
+      if (!timed_out_r && logits_out && rs.h_logits_pin && head.local_rows > 0) {
         const size_t row_b = static_cast<size_t>(head.local_rows) * sizeof(float);
         for (int m = 0; m < n_draft; ++m) {
           std::memcpy(logits_out + static_cast<size_t>(m) * head.n_vocab + head.vocab_offset,
@@ -2932,7 +2981,9 @@ struct DFlashDrafter::Tp2Impl {
       }
     });
 
-    if (proposal_out) {
+    check_and_handle_timeout("propose_block");
+
+    if (proposal_out && rk[0].h_proposal_pin) {
       *proposal_out = *rk[0].h_proposal_pin;
       if (draft_tokens_out) {
         std::memcpy(draft_tokens_out, proposal_out->toks, static_cast<size_t>(n_draft) * sizeof(int32_t));
@@ -3092,6 +3143,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
   const int q_len = std::min(verify_size, impl_->spec.block_size);
   const int n_draft_body = q_len - 1;
   const int n_draft = (max_draft_out > 0 && max_draft_out < n_draft_body) ? max_draft_out : n_draft_body;
+  if (proposal_out && !impl_->has_selector) {
+    vx::fail("DFlashDrafter::propose_block: proposal_out requires a DFlash-2 candidate selector");
+  }
   const auto t0 = std::chrono::steady_clock::now();
   AXD_DF_CK(cudaSetDevice(impl_->device));
 

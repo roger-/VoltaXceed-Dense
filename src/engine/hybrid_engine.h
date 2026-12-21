@@ -25,11 +25,19 @@ namespace axd::engine {
 inline constexpr int kMaxSpecWindow = 32;
 inline constexpr int kPrefillChunkSize = 512;
 
+enum class TpLinkMode : int {
+  Auto = 0,  // Prefer NVLink/P2P, fall back to mapped host LL8 if unavailable
+  P2P = 1,   // Require NVLink/P2P; fail closed if CUDA peer access cannot be enabled
+  Host = 2,  // Force mapped host LL8 (for ablation / non-P2P testing)
+};
+
 struct EngineConfig {
   int device = 0;
   std::vector<int> tp_devices;  // Empty or size 1 -> single GPU (`device`); size 2 -> 2-GPU NVLink/P2P TP=2
-  bool tp_force_host_link = false;        // Force mapped-host AllReduce even when P2P is available (for ablation)
+  TpLinkMode tp_link_mode = TpLinkMode::Auto;
+  bool tp_force_host_link = false;        // Legacy alias for `TpLinkMode::Host` (merged with `tp_link_mode`)
   bool keep_full_head_on_rank0 = false;   // Keep full [0, n_vocab) LM head on rank 0 for single-GPU DFlash sharing
+  bool keep_full_head_if_no_p2p = false;  // Keep full [0, n_vocab) LM head on rank 0 if P2P falls back to Host-LL8 (for DFlash fallback)
   int max_context = 4096;
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw

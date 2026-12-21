@@ -920,12 +920,13 @@ static __global__ void __launch_bounds__(256) k_tp2_pack_row_fp16(
 }
 
 // FUSED Bulk Prefill Tile Consumer:
-//   Unpack Peer (Row-Scaled FP16 or FP32) + Add Local `d_sub` -> PostNorm -> Residual Update `d_res`
-//   -> Optional BF16 Target Tap Capture -> Next Sublayer RMSNorm + In-Register FWHT-128/2x64!
+//   Unpack Local & Peer symmetrically (both Row-Scaled FP16 or both FP32 -> bit-exact across Rank 0 & Rank 1!)
+//   -> PostNorm -> Residual Update `d_res` -> Optional BF16 Target Tap Capture -> Next Sublayer RMSNorm + FWHT!
 // Runs overlapped on `compute_stream` while `comm_stream` pushes tile `t+1` over NVLink!
 template <bool PEER_FP16>
 static __global__ void __launch_bounds__(256) k_tp2_bulk_add_fused_norm_rot128(
-    const float* __restrict__ d_sub_tile,
+    const void* __restrict__ d_local_tile,
+    const float* __restrict__ d_local_scales,
     const void* __restrict__ d_peer_tile,
     const float* __restrict__ d_peer_scales,
     float* __restrict__ d_res_tile,
@@ -954,36 +955,46 @@ static __global__ void __launch_bounds__(256) k_tp2_bulk_add_fused_norm_rot128(
   const int lane = tid & 31;
   const int D4 = D >> 2;
 
-  const float4* sub4 = reinterpret_cast<const float4*>(d_sub_tile + static_cast<size_t>(m_loc) * D);
   float4* s4 = reinterpret_cast<float4*>(s_buf);
 
   float sq_p = 0.0f;
   if constexpr (PEER_FP16) {
+    // Symmetric Row-Scaled FP16 dequant + commutative FP32 add:
+    //   `__fmul_rn(f_local, lsc) + __fmul_rn(f_peer, psc)` is strictly bit-identical on Rank 0 & Rank 1!
+    const float lsc = d_local_scales[m_loc];
     const float psc = d_peer_scales[m_loc];
+    const uint2* l2 = reinterpret_cast<const uint2*>(
+        static_cast<const __half*>(d_local_tile) + static_cast<size_t>(m_loc) * D);
     const uint2* p2 = reinterpret_cast<const uint2*>(
         static_cast<const __half*>(d_peer_tile) + static_cast<size_t>(m_loc) * D);
     for (int i = tid; i < D4; i += 256) {
-      const float4 lv = __ldg(sub4 + i);
+      const uint2 lu = __ldg(l2 + i);
       const uint2 pu = __ldg(p2 + i);
-      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pu.x));
-      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pu.y));
-      const float a0 = __fmaf_rn(f0.x, psc, lv.x);
-      const float a1 = __fmaf_rn(f0.y, psc, lv.y);
-      const float a2 = __fmaf_rn(f1.x, psc, lv.z);
-      const float a3 = __fmaf_rn(f1.y, psc, lv.w);
+      const float2 lf0 = __half22float2(*reinterpret_cast<const __half2*>(&lu.x));
+      const float2 lf1 = __half22float2(*reinterpret_cast<const __half2*>(&lu.y));
+      const float2 pf0 = __half22float2(*reinterpret_cast<const __half2*>(&pu.x));
+      const float2 pf1 = __half22float2(*reinterpret_cast<const __half2*>(&pu.y));
+      const float a0 = __fadd_rn(__fmul_rn(lf0.x, lsc), __fmul_rn(pf0.x, psc));
+      const float a1 = __fadd_rn(__fmul_rn(lf0.y, lsc), __fmul_rn(pf0.y, psc));
+      const float a2 = __fadd_rn(__fmul_rn(lf1.x, lsc), __fmul_rn(pf1.x, psc));
+      const float a3 = __fadd_rn(__fmul_rn(lf1.y, lsc), __fmul_rn(pf1.y, psc));
       s4[i] = make_float4(a0, a1, a2, a3);
       if (post_w) sq_p += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
     }
   } else {
+    (void)d_local_scales;
+    (void)d_peer_scales;
+    const float4* sub4 = reinterpret_cast<const float4*>(
+        static_cast<const float*>(d_local_tile) + static_cast<size_t>(m_loc) * D);
     const float4* p4 = reinterpret_cast<const float4*>(
         static_cast<const float*>(d_peer_tile) + static_cast<size_t>(m_loc) * D);
     for (int i = tid; i < D4; i += 256) {
       const float4 lv = __ldg(sub4 + i);
       const float4 pv = __ldg(p4 + i);
-      const float a0 = lv.x + pv.x;
-      const float a1 = lv.y + pv.y;
-      const float a2 = lv.z + pv.z;
-      const float a3 = lv.w + pv.w;
+      const float a0 = __fadd_rn(lv.x, pv.x);
+      const float a1 = __fadd_rn(lv.y, pv.y);
+      const float a2 = __fadd_rn(lv.z, pv.z);
+      const float a3 = __fadd_rn(lv.w, pv.w);
       s4[i] = make_float4(a0, a1, a2, a3);
       if (post_w) sq_p += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3;
     }
@@ -1288,7 +1299,8 @@ inline void launch_tp2_pack_row_fp16(cudaStream_t stream, const float* d_src, in
 
 inline void launch_tp2_bulk_add_fused_norm_rot128(
     cudaStream_t stream, bool peer_fp16,
-    const float* d_sub_tile, const void* d_peer_tile, const float* d_peer_scales,
+    const void* d_local_tile, const float* d_local_scales,
+    const void* d_peer_tile, const float* d_peer_scales,
     float* d_res_tile, int row0_global, int n_rows, int D,
     const float* post_w, float post_eps, const float* layer_scalar,
     bool do_next_rot, const float* next_w, float next_eps, bool add_unit_offset,
@@ -1299,12 +1311,12 @@ inline void launch_tp2_bulk_add_fused_norm_rot128(
   ensure_tp2_fused_smem_attr(smem_bytes);
   if (peer_fp16) {
     k_tp2_bulk_add_fused_norm_rot128<true><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
-        d_sub_tile, d_peer_tile, d_peer_scales, d_res_tile, row0_global, D,
+        d_local_tile, d_local_scales, d_peer_tile, d_peer_scales, d_res_tile, row0_global, D,
         post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
         xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
   } else {
     k_tp2_bulk_add_fused_norm_rot128<false><<<static_cast<unsigned>(n_rows), 256, smem_bytes, stream>>>(
-        d_sub_tile, d_peer_tile, d_peer_scales, d_res_tile, row0_global, D,
+        d_local_tile, nullptr, d_peer_tile, nullptr, d_res_tile, row0_global, D,
         post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
         xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
   }

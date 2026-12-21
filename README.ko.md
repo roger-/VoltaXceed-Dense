@@ -138,8 +138,8 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
 - **Multi-CTA `LL16-F16` + 균형 `VTQ-QP` Split-K (`SK=2`) + 무손실 AVX2 `T=0.7` 검증**:
   - Volta 네이티브 10-bit `FP16x2` (`±65504` 클램프) Multi-CTA 융합 AllReduce + 결정적 자가 리셋 `Tp2RowBar`(`r0r1_mm=0` 랭크 간 비트 일치, `cudaMemset` 0회, CUDA Graph 안전), `VoltaSplitKScratch::kMaxRows = 20480` 및 균형 `(s * nb) / S` Split-K (`SK=2` 기본화).
   - `verify_specinfer_tree_sample`에 무손실 AVX2 FMA Cephes `expf` 읽기전용 `(max, Z)` 리덕션 + 지연 확률 생성 적용 — `T=0.7` `DFlash-2` 최대 **`+40.2%`** 가속(EN `structured` `325.63 → 456.65`, KO `structured` `287.99 → 401.81 tok/s`).
-- **범용 Dense 모델 지원 확장 & 변환/도구 고도화**:
-  - Llama-3 smoothstep RoPE 스케일링(`rope.scaling.type="llama3"`), Gemma-4 12B/31B(`gemma4_unified`), Qwen 2.5/3/3.5, Llama 3/3.2/3.3/4, Mistral 프리셋/챗 템플릿 및 범용 멀티-GPU `VTQ`/`FITQ` 변환기(`tools/vtq128/convert_hf_dense_vtq.py`) 추가.
+- **Dense 아키텍처 지원 확장 & 멀티-GPU 변환기**:
+  - Llama-3 smoothstep RoPE 스케일링(`rope.scaling.type="llama3"`), 플래너 프리셋(`gemma4-12b`, `gemma4-31b`, `qwen3-32b`, `llama3-70b`, `muse-glimmer-30b`), Qwen 2.5/3·Llama-3 챗 템플릿 및 표준 어텐션 멀티-GPU `VTQ`/`FITQ` 변환기(`tools/vtq128/convert_hf_dense_vtq.py`) 추가.
   - 자동 cuBLAS 탐색(`VXD_CUDATOOLKIT_LIBDIR` + `BUILD_RPATH`), 네이티브 `sparkDash` `"items"[0]` JSON 로더 지원, **`vxd-host-tests` 11/11 PASS** 및 **`vxd kcheck --devices 4,5` 29/29 PASS (`0 failures`)**.
 
 <details>
