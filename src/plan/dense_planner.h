@@ -50,6 +50,8 @@ struct PlanOptions {
   bool enable_cpu_avx2_overlap = true;
   // Runtime GeGLU Gate-Driven Sparsity on CPU-spilled FFN neurons (`0.0` = 100% dense lossless; e.g. `0.60` = skip 60% near-zero GeGLU channels -> keep top 40% active!):
   double cpu_geglu_skip_ratio = 0.0;
+  int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 = 2-GPU NVLink/P2P TP=2)
+  bool tp_nvlink = true;      // True when TP peers communicate over NVLink P2P
 };
 
 struct LayerSlicePlan {
@@ -104,6 +106,9 @@ struct SplitPlan {
   double est_spec_prose_tok_s = 0.0;
   double est_spec_code_tok_s = 0.0;
   double est_prefill_tok_s = 0.0;
+
+  int tp_world = 1;
+  bool tp_nvlink = false;
 
   std::vector<LayerSlicePlan> layers;
 };

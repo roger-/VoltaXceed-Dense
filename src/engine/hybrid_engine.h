@@ -27,6 +27,9 @@ inline constexpr int kPrefillChunkSize = 512;
 
 struct EngineConfig {
   int device = 0;
+  std::vector<int> tp_devices;  // Empty or size 1 -> single GPU (`device`); size 2 -> 2-GPU NVLink/P2P TP=2
+  bool tp_force_host_link = false;        // Force mapped-host AllReduce even when P2P is available (for ablation)
+  bool keep_full_head_on_rank0 = false;   // Keep full [0, n_vocab) LM head on rank 0 for single-GPU DFlash sharing
   int max_context = 4096;
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw
@@ -69,7 +72,11 @@ struct SharedHeadView {
   int n_vocab = 0;
   int n_embd = 0;
   bool fitq_sp = false;
+  int vocab_offset = 0;
+  int local_rows = 0;
 };
+
+class DualRankExecutor;
 
 struct MultimodalEmbedSpan {
   int token_offset = 0;             // Start index inside `prompt_tokens`
@@ -92,6 +99,10 @@ class HybridDenseEngine {
   void truncate_kv(int new_seq_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
   int device_id() const;
+  int tp_peer_device() const;
+  int tp_world() const;
+  bool tp_p2p_active() const;
+  DualRankExecutor* tp2_executor() const;
   int seq_len() const;
   bool uses_int8_kv() const;
   const model::DenseModelSpec& spec() const;
@@ -124,15 +135,19 @@ class HybridDenseEngine {
 
   // Device pointer to `[M, num_taps * n_embd]` BF16 (`uint16_t`) concatenated hidden states from the last step.
   const uint16_t* tap_buffer_bf16() const;
+  const uint16_t* tap_buffer_bf16_rank(int rank) const;
   int tap_concat_dim() const;
 
   // Read-only VRAM LM head view & raw host token embedding helper for zero-duplicate DFlash sharing.
   SharedHeadView shared_output_head() const;
+  SharedHeadView shared_output_head_shard(int rank) const;
   void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
 
  private:
   struct Impl;
+  struct Tp2Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Tp2Impl> tp2_impl_;
 };
 
 }  // namespace axd::engine

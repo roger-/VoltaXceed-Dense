@@ -85,7 +85,8 @@ struct DFlashProposal {
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
-uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context);
+bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf);
+uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
 
 class DFlashDrafter {
  public:
@@ -98,6 +99,7 @@ class DFlashDrafter {
   DFlashDrafter& operator=(const DFlashDrafter&) = delete;
 
   const DFlashSpec& spec() const;
+  int tp_world() const;
   int block_size() const;
   bool has_candidate_selector() const;
   int selector_top_k() const;
@@ -136,7 +138,9 @@ class DFlashDrafter {
 
  private:
   struct Impl;
+  struct Tp2Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Tp2Impl> tp2_impl_;
 };
 
 }  // namespace axd::spec

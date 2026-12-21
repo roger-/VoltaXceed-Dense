@@ -253,6 +253,23 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   const double local_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base_swa", default_rope_base);
   const float default_attn_softcap = static_cast<float>(kv_float_or(mf, s.arch_str, "attn_logit_softcapping", 0.0));
   const float default_qk_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.qk_scale_factor", is_muse ? 3.87 : 1.0));
+  std::string rope_scaling_type;
+  if (const auto* rst = find_arch_kv(mf, s.arch_str, "rope.scaling.type")) {
+    rope_scaling_type = rst->as_string();
+  }
+  const bool has_llama3_rope = (rope_scaling_type == "llama3");
+  const float llama3_rope_factor = has_llama3_rope
+      ? static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.factor", 8.0))
+      : 1.0f;
+  const float llama3_rope_low = has_llama3_rope
+      ? static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.low_freq_factor", 1.0))
+      : 1.0f;
+  const float llama3_rope_high = has_llama3_rope
+      ? static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.high_freq_factor", 4.0))
+      : 4.0f;
+  const int llama3_rope_orig_ctx = has_llama3_rope
+      ? static_cast<int>(kv_int_or(mf, s.arch_str, "rope.scaling.original_context_length", 8192))
+      : 8192;
 
   // Upstream llama.cpp writes `attention.sliding_window_pattern` as a boolean 0/1 array alongside scalar
   // `attention.sliding_window > 1`, whereas vxd stores explicit per-layer window sizes (e.g. `[2048, 2048, 0, ...]`).
@@ -362,6 +379,10 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       ls.rope_dim = std::clamp(meta_rope_dim, 0, ls.head_dim);
     }
     ls.rope_proportional = (s.family == Family::Gemma4) && (ls.rope_dim > 0 && ls.rope_dim < ls.head_dim);
+    ls.rope_llama3_factor = llama3_rope_factor;
+    ls.rope_llama3_low_freq = llama3_rope_low;
+    ls.rope_llama3_high_freq = llama3_rope_high;
+    ls.rope_llama3_orig_ctx = llama3_rope_orig_ctx;
 
     const double default_scale = (s.family == Family::Gemma4) ? 1.0 : (1.0 / std::sqrt(static_cast<double>(ls.head_dim)));
     ls.attn_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.scale", default_scale, l));
@@ -497,7 +518,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
     s.n_layer = 48;
     s.n_embd = 3840;
     s.n_vocab = 262144;
-    s.ctx_train = 131072;
+    s.ctx_train = 262144;
     s.rms_eps = 1e-6f;
     s.embd_scale = std::sqrt(3840.0f);
     s.final_logit_softcap = 30.0f;
@@ -512,7 +533,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.k_eq_v = global;
       ls.has_v_norm = true;
       ls.n_head = 16;
-      ls.n_head_kv = global ? 4 : 8;
+      ls.n_head_kv = global ? 1 : 8;
       ls.head_dim = global ? 512 : 256;
       ls.rope_dim = global ? 128 : 256;
       ls.rope_proportional = global;
@@ -611,6 +632,10 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.head_dim = 128;
       ls.rope_dim = 128;
       ls.rope_base = 500000.0f;
+      ls.rope_llama3_factor = 8.0f;
+      ls.rope_llama3_low_freq = 1.0f;
+      ls.rope_llama3_high_freq = 4.0f;
+      ls.rope_llama3_orig_ctx = 8192;
       ls.attn_scale = 1.0f / std::sqrt(128.0f);
       ls.n_ff = 28672;
       ls.layer_attn_type = attn_type;

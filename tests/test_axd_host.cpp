@@ -10,6 +10,7 @@
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
+#include "ref/dense_ref.h"
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
 #include "spec/adaptive_relax.h"
@@ -1775,6 +1776,98 @@ void test_vision_preprocessing_and_geometry() {
   std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Geometry, LFI/PNG-Bomb Defense & Sentinel Safety\n");
 }
 
+void test_dense_multimodel_rope_and_presets() {
+  const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+  AXD_EXPECT(g12.ctx_train == 262144, "gemma4-12b preset ctx_train == 262144");
+  AXD_EXPECT(g12.layers.size() == 48 && g12.layers[0].n_head_kv == 8 && g12.layers[5].n_head_kv == 1,
+             "gemma4-12b preset uses 8 SWA KV heads and 1 Global KV head");
+
+  const auto l70 = axd::model::make_preset_spec("llama3-70b");
+  AXD_EXPECT(l70.layers.size() == 80 && std::fabs(l70.layers[0].rope_llama3_factor - 8.0f) < 1e-6f &&
+                 l70.layers[0].rope_llama3_orig_ctx == 8192,
+             "llama3-70b preset configures Llama-3 smoothstep RoPE scaling");
+
+  auto syn_unscaled = axd::ref::make_synthetic_gemma4_fitq(
+      2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, /*use_gpu_encoder=*/false);
+  for (auto& ls : syn_unscaled.spec.layers) {
+    ls.rope_base = 500000.0f;
+    ls.rope_proportional = false;
+    ls.rope_dim = ls.head_dim;
+    ls.rope_llama3_factor = 1.0f;
+  }
+  auto syn_scaled = syn_unscaled;
+  for (auto& ls : syn_scaled.spec.layers) {
+    ls.rope_llama3_factor = 8.0f;
+    ls.rope_llama3_low_freq = 1.0f;
+    ls.rope_llama3_high_freq = 4.0f;
+    ls.rope_llama3_orig_ctx = 8192;
+  }
+  axd::ref::GoldenCpuReference ref_unscaled(syn_unscaled, 32, false);
+  axd::ref::GoldenCpuReference ref_scaled(syn_scaled, 32, false);
+  std::vector<float> lg_u(64, 0.0f), lg_s(64, 0.0f);
+  for (int32_t tok : {1, 7, 13, 21}) {
+    ref_unscaled.forward_token(tok, lg_u.data());
+    ref_scaled.forward_token(tok, lg_s.data());
+  }
+  float max_diff = 0.0f;
+  for (int i = 0; i < 64; ++i) {
+    AXD_EXPECT(std::isfinite(lg_s[static_cast<size_t>(i)]), "Llama-3 RoPE scaled logits are finite");
+    max_diff = std::max(max_diff, std::fabs(lg_u[static_cast<size_t>(i)] - lg_s[static_cast<size_t>(i)]));
+  }
+  AXD_EXPECT(max_diff > 1e-4f, "Llama-3 smoothstep RoPE scaling alters attention logits vs unscaled RoPE");
+
+  axd::server::ChatMessage um;
+  um.role = "user";
+  um.content = "Hello";
+  const std::string q_nothink = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, false);
+  const std::string q_think = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, true);
+  AXD_EXPECT(q_nothink.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+             "Qwen3 non-thinking template emits empty <think> block");
+  AXD_EXPECT(q_think.ends_with("<|im_start|>assistant\n"),
+             "Qwen3 thinking template ends with <|im_start|>assistant\\n");
+  const std::string l_fmt = axd::server::format_chat_messages(axd::model::Family::Llama, {um}, false);
+  AXD_EXPECT(l_fmt.find("<|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n") != std::string::npos,
+             "Llama-3.3 chat template matches official header/eot_id format");
+
+  std::printf(" [PASS] Multi-Model Dense Presets (Gemma4-12B, Llama-3.3-70B), Llama-3 RoPE Scaling & Qwen3/Llama3 Chat Templates\n");
+}
+
+void test_tp2_nvlink_planner_sharding() {
+  const auto muse_t5 = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T5),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T5),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+
+  axd::plan::PlanOptions po1;
+  po1.max_context = 32768;
+  po1.spec_window_m = 16;
+  po1.kv_fp8_or_q8 = true;
+  po1.drafter_vram_bytes = 1600ull * 1024 * 1024;
+  po1.tp_world = 1;
+  const auto sp1 = axd::plan::build_split_plan(muse_t5, v100, po1);
+
+  axd::plan::PlanOptions po2 = po1;
+  po2.tp_world = 2;
+  po2.tp_nvlink = true;
+  const auto sp2 = axd::plan::build_split_plan(muse_t5, v100, po2);
+
+  AXD_EXPECT(sp1.ffn_vram_ratio < 0.99, "Muse-30B VTQ_T5 + DF2 spills on 1x V100-16G");
+  AXD_EXPECT(sp2.tp_world == 2 && sp2.tp_nvlink, "TP=2 plan records tp_world=2 and tp_nvlink=true");
+  AXD_EXPECT(sp2.ffn_vram_ratio > 0.999 && sp2.host_pinned_dma_bytes == 0 && sp2.host_avx2_ram_bytes == 0,
+             "Muse-30B VTQ_T5 + DF2 + 32K KV fits 100% Full-VRAM on 2x V100-16G NVLink");
+  AXD_EXPECT(sp2.kv_cache_vram_bytes < sp1.kv_cache_vram_bytes,
+             "TP=2 shards KV cache per GPU when n_head_kv is even");
+  AXD_EXPECT(sp2.est_ar_tok_s > sp1.est_ar_tok_s * 1.4,
+             "TP=2 roofline AR tok/s beats 1x V100-16G significantly");
+  const std::string txt = axd::plan::format_split_plan(muse_t5, sp2);
+  AXD_EXPECT(txt.find("[TP=2 NVLink P2P]") != std::string::npos,
+             "format_split_plan displays TP=2 NVLink P2P banner");
+  std::printf(" [PASS] TP=2 NVLink Planner Sharding (1x=%.1f%% VRAM -> 2x=%.1f%% Full-VRAM, est AR %.1f tok/s, PF %.0f tok/s)\n",
+              sp1.ffn_vram_ratio * 100.0, sp2.ffn_vram_ratio * 100.0, sp2.est_ar_tok_s, sp2.est_prefill_tok_s);
+}
+
 }  // namespace
 
 int main() {
@@ -1788,6 +1881,8 @@ int main() {
     test_fitq_sp_roundtrip_and_prose_detector();
     test_vision_preprocessing_and_geometry();
     test_openai_server_protocol_and_chat();
+    test_dense_multimodel_rope_and_presets();
+    test_tp2_nvlink_planner_sharding();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

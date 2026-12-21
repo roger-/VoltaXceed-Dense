@@ -5,17 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.2"><img src="https://img.shields.io/badge/release-v0.1.2-2563EB.svg" alt="Release v0.1.2" /></a>
+  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/release-v0.1.3-2563EB.svg" alt="Release v0.1.3" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
+  <a href="#냉각-유지-2-v100-16gb-nvlink-tp2-실측-벤치마크"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20478%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
   <a href="#허깅페이스-vtq-모델-다운로드"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#멀티모달-비전-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-9%2F9%20Host%20%7C%2022%2F22%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-11%2F11%20Host%20%7C%2029%2F29%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
-**VoltaXceed-Dense (`vxd`)**는 단일 **16 GB NVIDIA Tesla V100 (`sm_70`)** 한 장에서 **30B급 Dense VLM + `DFlash-2` 투기 디코딩 + 50레이어 비전 인코더**를 구동하는 C++20/CUDA 추론 엔진입니다.
+**VoltaXceed-Dense (`vxd`)**는 단일 **16 GB NVIDIA Tesla V100 (`sm_70`)** 또는 **2× V100-16GB NVLink (`TP=2`)** 환경에서 **30B급 Dense VLM + `DFlash-2` 투기 디코딩 + 50레이어 비전 인코더**를 구동하는 C++20/CUDA 추론 엔진입니다.
 Volta 네이티브 **`VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** 및 **`FITQ-128`** 양자화를 지원합니다.
 
-**빠른 이동:** [허깅페이스 VTQ 모델](#허깅페이스-vtq-모델-다운로드) · [빠른 시작](#빠른-시작) · [v0.1.2 변경 사항](#v012-주요-변경-사항) · [VRAM 배치표](#단일-v100-16gb-풀-vram-메모리-배치) · [실측 벤치마크](#냉각-유지-단일-v100-16gb-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-auto-tier-vramram)
+**빠른 이동:** [허깅페이스 VTQ 모델](#허깅페이스-vtq-모델-다운로드) · [빠른 시작](#빠른-시작) · [v0.1.3 변경 사항](#v013-주요-변경-사항) · [2× V100 NVLink 벤치마크](#냉각-유지-2-v100-16gb-nvlink-tp2-실측-벤치마크) · [1× V100 벤치마크](#냉각-유지-단일-v100-16gb-실측-벤치마크) · [VRAM 배치표](#단일-v100-16gb-풀-vram-메모리-배치) · [멀티모달 비전](#멀티모달-비전-auto-tier-vramram)
 
 > [!IMPORTANT]
 > **필수 권장 — Volta GPU(`sm_70`)에서는 반드시 네이티브 `VTQ` 양자화를 사용하세요!**
@@ -36,18 +37,18 @@ Volta 네이티브 **`VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** 및 **`F
 | :--- | :--- | ---: | ---: | :--- |
 | **`All-VTQ_T4` (`4.125 bpw`)** ⭐ | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) | **`13.39 GiB`** | **`22.33 dB`** | **V100 16GB 최적 권장** — `14.87 / 15.21 GiB` (`30B + DF2 + 32K KV`, 오프로딩 `0%`, **`362.9 tok/s`**) |
 | **`All-VTQ_T3P5` (`3.625 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw) | **`11.77 GiB`** | **`18.93 dB`** | **V100 16GB 풀-VRAM + 비전** — `30B + DF2 + 50L 비전 VTQ_T5` (`651 MiB` 여유, **`146.9 tok/s`** VLM) |
-| **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **V100 32GB / 24GB+** — 준무손실 품질; `30B + DF2 + F16 비전` 100% 풀-VRAM |
+| **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **2× V100-16GB NVLink (`11.1 GiB/GPU`, 오프로드 `0%`, `349.0 tok/s`)** & V100 32GB — 준무손실 품질 |
 
 ---
 
 ## 빠른 시작
 
-### 1. 프리빌드 릴리즈 (`v0.1.2` Linux `sm_70`) 또는 소스 빌드
+### 1. 프리빌드 릴리즈 (`v0.1.3` Linux `sm_70`) 또는 소스 빌드
 
 ```bash
 # 방법 A: Linux x86_64 Volta sm_70 프리빌드 바이너리 (CUDA 12.x)
-curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.2/voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
+curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.3/voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
 export VXD=./vxd
 
 # 방법 B: 소스 빌드 (CUDA 12.8 / 12.9, -Werror 경고 0)
@@ -55,9 +56,10 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# 무결성 검증 (호스트 테스트 9/9 & GPU 커널 검증 22/22)
+# 무결성 검증 (호스트 테스트 11/11 & 단일/TP=2 GPU 커널 검증 29/29)
 ./build-sm70/vxd-host-tests
-"$VXD" kcheck --device 0
+"$VXD" kcheck --device 0          # 단일 GPU (22/22)
+"$VXD" kcheck --devices 0,1       # 듀얼 GPU NVLink TP=2 (29/29)
 ```
 
 ### 2. `VTQ` 모델 다운로드 (또는 직접 변환)
@@ -108,7 +110,14 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   --image photo.png --ctx 32768 --max-tokens 256 --temp 0.0 \
   --prompt "이 이미지를 간결하게 설명해 주세요."
 
-# 3. OpenAI 호환 비전+텍스트 HTTP/SSE 서버 + 웹 플레이그라운드 (http://localhost:8080)
+# 3. 2-GPU NVLink TP=2 + 샤딩 DFlash-2 (16.64 GiB All-VTQ_T5도 100% 풀-VRAM!)
+"$VXD" run \
+  --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
+  --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --ctx 32768 --max-tokens 256 --temp 0.0 --devices 0,1 \
+  --prompt "파이썬으로 이진 탐색 함수와 단위 테스트를 작성해 주세요."
+
+# 4. OpenAI 호환 비전+텍스트 HTTP/SSE 서버 + 웹 플레이그라운드 (http://localhost:8080; --devices 0,1 지원)
 "$VXD" serve \
   --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
@@ -118,7 +127,23 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
 
 ---
 
-## `v0.1.2` 주요 변경 사항
+## `v0.1.3` 주요 변경 사항
+
+- **2-GPU NVLink 텐서 병렬 (`TP=2`, `--devices 0,1`, `--tp-link auto|p2p|host`)**:
+  - 공유 스핀-웨이크업 `DualRankExecutor` 기반 무펜스 NVLink/P2P 엔진(`Tp2Impl`) 및 비-P2P 환경 자동 `Host-LL8` 폴백 탑재. `2× V100-16GB`에서 **`All-VTQ_T5` (`16.64 GiB`, `28.37 dB`) 100% 풀-VRAM 상주**(`11.1 GiB/GPU`, GPU당 4.8 GiB 이상 여유).
+  - **더블버퍼 Row-Scaled FP16 프리필 + 3-Way 오버랩**: `comm_stream` 양방향 P2P 통신을 융합 `AddPeer + PostNorm + Res + Tap + NextNorm + FWHT` 및 `unpack_stream` strip-0 선행 언팩과 중첩해 `4K / 16K / 32K` **`2,683.4 / 2,516.7 / 2,346.8 tok/s`** 달성 (`32K`에서 `1× V100` 대비 **`2.01×` 초선형 스케일링**).
+- **2-GPU NVLink 샤딩 `DFlash-2` 드래프터 + 공유 Sharded LM Head**:
+  - `w_fc`, 5개 `DFlash-2` 레이어, KV 캐시, 무펜스 NVLink Top-K + LSE 병합을 **동기화된 듀얼 GPU CUDA Graph**에 100% 캡처하고, 타깃의 샤딩 `d_output_head` (`[101024, 101024]`)를 직접 공유.
+  - 드래프트 지연 **`6.33 ms → 3.62–3.97 ms/round` (`-37~43%`)** 단축 및 Rank 0 중복 full head 제거로 **GPU 0 VRAM 약 `-1.0 GiB` 절감**(`9,780 / 9,668 MiB` 대칭 분산).
+- **Multi-CTA `LL16-F16` + 균형 `VTQ-QP` Split-K (`SK=2`) + 무손실 AVX2 `T=0.7` 검증**:
+  - Volta 네이티브 10-bit `FP16x2` (`±65504` 클램프) Multi-CTA 융합 AllReduce + 결정적 자가 리셋 `Tp2RowBar`(`r0r1_mm=0` 랭크 간 비트 일치, `cudaMemset` 0회, CUDA Graph 안전), `VoltaSplitKScratch::kMaxRows = 20480` 및 균형 `(s * nb) / S` Split-K (`SK=2` 기본화).
+  - `verify_specinfer_tree_sample`에 무손실 AVX2 FMA Cephes `expf` 읽기전용 `(max, Z)` 리덕션 + 지연 확률 생성 적용 — `T=0.7` `DFlash-2` 최대 **`+40.2%`** 가속(EN `structured` `325.63 → 456.65`, KO `structured` `287.99 → 401.81 tok/s`).
+- **범용 Dense 모델 지원 확장 & 변환/도구 고도화**:
+  - Llama-3 smoothstep RoPE 스케일링(`rope.scaling.type="llama3"`), Gemma-4 12B/31B(`gemma4_unified`), Qwen 2.5/3/3.5, Llama 3/3.2/3.3/4, Mistral 프리셋/챗 템플릿 및 범용 멀티-GPU `VTQ`/`FITQ` 변환기(`tools/vtq128/convert_hf_dense_vtq.py`) 추가.
+  - 자동 cuBLAS 탐색(`VXD_CUDATOOLKIT_LIBDIR` + `BUILD_RPATH`), 네이티브 `sparkDash` `"items"[0]` JSON 로더 지원, **`vxd-host-tests` 11/11 PASS** 및 **`vxd kcheck --devices 4,5` 29/29 PASS (`0 failures`)**.
+
+<details>
+<summary><b><code>v0.1.2</code> 서빙·비전·툴콜 안정화 &amp; 멀티-NUMA 내역</b></summary>
 
 - **Muse-Glimmer 1.5 멀티-세그먼트 추론 & OpenAI ATEM 툴콜**:
   - `vxd serve`와 `vxd run` 양쪽에 `MuseStreamParser`(`to=self`/`to=user`/`to=commentary`/`to=<tool>`) 적용해 사고 과정 및 헤더 유출 차단.
@@ -131,8 +156,10 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   - `O(L log L)` BPE, RFC 3629 UTF-8 `U+FFFD` `StreamDecoder` 및 `json_escape()`, 서로게이트 페어 디코딩, `JsonSchemaGrammar`(256B+ 키, `enum`/`const`/nullable/`$ref`/`anyOf`, 재귀/캐시 상한).
   - `T > 0` 문법 SpecInfer 수정 및 공유 타깃 버킷 EWMA 영속화.
 - **멀티-NUMA CPU 오프로드 · WDDM/NVML 플래너 · 엔진 안전성**:
-  - 멀티소켓/NPS4 `num_threads < numa_nodes` 시 `CpuFfnPool` 스트라이프 누락 수정(실기 V100 `vxd kcheck` **22/22 PASS**) 및 `FITQ_T2/T2P5/T3` AVX2 `kBiasInt <= 30` 가드 보강.
+  - 멀티소켓/NPS4 `num_threads < numa_nodes` 시 `CpuFfnPool` 스트라이프 누락 수정(`vxd kcheck` **22/22 PASS**) 및 `FITQ_T2/T2P5/T3` AVX2 `kBiasInt <= 30` 가드 보강.
   - WDDM `-1024 MiB` 중복 차감 제거, NVML PCI Bus ID 매칭, `--vram-margin-mb`, `mmproj` 예약, OOB 경계 검사, `ev_embd_raw_copied` 동기화, Windows UTF-8 CLI 인자 적용.
+
+</details>
 
 <details>
 <summary><b><code>v0.1.1</code> 커널 최적화 내역</b></summary>
@@ -160,6 +187,55 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
 | **텍스트 + DFlash 총 VRAM** | **14.87 GiB** *(V100-16G 오프로드 `0%`)* | **13.33 GiB** *(+1.15G 비전 50/50)* | **17.95 GiB** *(V100-32G / 24G+)* |
 
 > 8~12 GB GPU(예: `RTX 3060 12GB`, `sm_86`)에서는 3-Way 하드웨어 오버랩(`VRAM || 비동기 PCIe DMA || Dual-NUMA AVX2`)이 자동 활성화됩니다.
+
+---
+
+## 냉각 유지 2× V100-16GB NVLink (`TP=2`) 실측 벤치마크
+
+**`2× Tesla V100-SXM2-16GB NVLink`**(`sm_70`, 각 순정 `300 W` TDP, `NV2` NVLink, `32K` ctx, `100%` 풀-VRAM)에서 매 회차 **`≤58°C` 냉각 대기**(`--cooldown-temp 58 --cooldown-sec 3`), 워밍업 제외 Best-of-3, 환경변수 0개 기본 실행 기준 측정(`v0.1.3`).
+
+### 1. `All-VTQ_T4` (`4.125 bpw`, `13.39 GiB`, `22.31 dB`) — 순수 프리필 & 순수 AR
+
+`DFlash-2 TP=2` + `32K` KV 적재 시 양 GPU 대칭 **`9,780 / 9,668 MiB`** 사용(GPU당 `6 GiB` 이상 여유).
+
+| 항목 | `1× V100` | `2× V100` 초기 TP=2 | **`2× V100` `v0.1.3`** | 최적화 개선 | `1× V100` 대비 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **순수 프리필 `4K`** (`vxd vx-prefill`) | `1,462.8` | `2,395.8` | **`2,683.4 tok/s`** | **+12.0%** | **1.83×** |
+| **순수 프리필 `16K`** (`vxd vx-prefill`) | `1,327.7` | `2,254.3` | **`2,516.7 tok/s`** | **+11.6%** | **1.90×** |
+| **순수 프리필 `32K`** (`vxd vx-prefill`) | `1,168.2` | `2,117.1` | **`2,346.8 tok/s`** | **+10.9%** | **2.01×** |
+| **순수 AR `M=1`** (NVLink) | `39.70` | `63.51` | **`68.09 tok/s`** | **+7.2%** | **1.72×** |
+| **순수 AR `M=1`** (Host-LL8 폴백) | — | `54.65` | **`56.07 tok/s`** | **+2.6%** | — |
+
+### 2. `All-VTQ_T4` — 10개 도메인 `sparkDash` EN + `sparkDash-KO` `DFlash-2` 무손실 (`T=0.0` & `T=0.7`)
+
+| 도메인 (`32K ctx`, `256 tok`, `lossless=yes`) | 라우팅 | **`T=0.0` `v0.1.3`** (`E[τ]`) | 초기 TP=2 대비 | **`T=0.7` `v0.1.3`** (`E[τ]`) | 초기 TP=2 대비 |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **`sparkDash` EN — `structured_c1`** | `to=self` | **`478.39 tok/s`** (`12.14`) | **+13.8%** | **`456.65 tok/s`** (`15.00`) | **+40.2%** |
+| **`sparkDash` EN — `code_c1`** | `to=self` | **`297.76 tok/s`** (`7.29`) | **+14.5%** | **`272.18 tok/s`** (`7.97`) | **+26.2%** |
+| **`sparkDash` EN — `json_c1`** *(자유)* | `to=self` | **`314.98 tok/s`** (`7.97`) | **+11.2%** | **`257.33 tok/s`** (`7.73`) | **+36.9%** |
+| **`sparkDash` EN — `json_guided_c1`** *(스키마)* | `to=user` | **`244.71 tok/s`** (`7.08`) | **+11.2%** | **`279.39 tok/s`** (`10.20`) | **+9.5%** |
+| **`sparkDash` EN — `prose_c1`** | `to=self` | **`171.33 tok/s`** (`3.92`) | **+16.4%** | **`145.77 tok/s`** (`3.75`) | **+23.1%** |
+| **`sparkDash-KO` — `structured_c1`** | `to=self` | **`448.21 tok/s`** (`11.59`) | **+20.4%** | **`401.81 tok/s`** (`12.14`) | **+39.5%** |
+| **`sparkDash-KO` — `code_c1`** | `to=self` | **`260.58 tok/s`** (`6.71`) | **+16.3%** | **`240.36 tok/s`** (`6.89`) | **+13.6%** |
+| **`sparkDash-KO` — `json_c1`** *(자유)* | `to=self` | **`269.76 tok/s`** (`6.71`) | **+34.0%** | **`256.94 tok/s`** (`7.73`) | **+19.0%** |
+| **`sparkDash-KO` — `json_guided_c1`** *(스키마)* | `to=user` | **`263.19 tok/s`** (`7.97`) | **+5.3%** | **`289.05 tok/s`** (`10.62`) | *라운드당 -7.0%* |
+| **`sparkDash-KO` — `prose_c1`** | `to=self` | **`114.35 tok/s`** (`2.52`) | **+14.7%** | **`99.63 tok/s`** (`2.41`) | **+17.8%** |
+
+- **가변 완화 수락 (`--relax 0.30 --relax-prose 0.10`, `T=0.0`)**: EN `structured` **`545.90 tok/s`** (`E[τ]=14.17`, `rel=2`), EN `code` **`340.84 tok/s`** (`8.79`, `rel=5`), EN `prose` **`188.78 tok/s`** (`4.90`, `rel=17`), KO `prose` **`123.13 tok/s`** (`3.19`, `rel=18`).
+
+### 3. `All-VTQ_T5` (`5.125 bpw`, `16.64 GiB`, `28.37 dB`) — `2× V100-16GB` 100% 풀-VRAM
+
+`DFlash-2 TP=2` + `32K` KV 포함 양 GPU 대칭 **`11,344 / 11,234 MiB`** (오프로딩 `0%`, GPU당 `~4.8 GiB` 여유).
+
+| 항목 (`All-VTQ_T5`, `32K ctx`, `lossless=yes`) | 초기 TP=2 (`E[τ]`) | **`v0.1.3` 최적화** (`E[τ]`) | 최적화 개선 |
+| :--- | ---: | ---: | ---: |
+| **순수 프리필 `4K / 16K / 32K`** | `2,396.9 / 2,254.3 / 2,119.7` | **`2,672.3 / 2,503.8 / 2,336.4 tok/s`** | **+11.5% / +11.1% / +10.2%** |
+| **순수 AR `M=1`** (NVLink) | `39.27` (`1.00`) | **`41.22 tok/s`** (`1.00`) | **+5.0%** |
+| **`DFlash-2` EN `structured_c1`** (`T=0.0`) | `307.81` (`12.14`) | **`349.02 tok/s`** (`12.14`) | **+13.4%** |
+| **`DFlash-2` EN `code_c1`** (`T=0.0`) | `186.73` (`7.29`) | **`222.21 tok/s`** (`7.73`) | **+19.0%** |
+| **`DFlash-2` EN `json_guided_c1`** (`T=0.0`, 스키마) | — | **`187.33 tok/s`** (`7.50`, valid-prefix) | — |
+| **`DFlash-2` EN `prose_c1`** (`T=0.0`) | `106.35` (`4.18`) | **`116.77 tok/s`** (`4.05`) | **+9.8%** (라운드당 `-11.8%`) |
+| **`DFlash-2` KO `prose_c1`** (`T=0.0`) | — | **`85.60 tok/s`** (`2.97`) | — |
 
 ---
 

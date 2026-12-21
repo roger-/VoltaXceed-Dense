@@ -18,6 +18,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -93,6 +94,28 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   }
 }
 
+// Exact HuggingFace Llama-3 smoothstep RoPE frequency scaling (`_compute_llama3_parameters`).
+// Zero-overhead no-op when `factor <= 1.0f`.
+static __device__ __forceinline__ float apply_llama3_rope_scaling(
+    float inv_freq, float factor, float low_freq_factor, float high_freq_factor, int orig_ctx) {
+  if (factor <= 1.0f || orig_ctx <= 0 || high_freq_factor <= low_freq_factor || inv_freq <= 0.0f) {
+    return inv_freq;
+  }
+  constexpr float kTwoPi = 6.28318530717958647692f;
+  const float f_orig = static_cast<float>(orig_ctx);
+  const float wavelen = kTwoPi / inv_freq;
+  const float low_freq_wavelen = f_orig / low_freq_factor;
+  const float high_freq_wavelen = f_orig / high_freq_factor;
+  if (wavelen > low_freq_wavelen) {
+    return inv_freq / factor;
+  }
+  if (wavelen >= high_freq_wavelen) {
+    const float smooth = (f_orig / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+    return (1.0f - smooth) * (inv_freq / factor) + smooth * inv_freq;
+  }
+  return inv_freq;
+}
+
 // ---- 2. Fused Bias + QK-Norm + V-Norm + RoPE / p-RoPE + SWA Ring / Unified K==V Cache Write ----
 // Supports arbitrary head_dim <= 512 (1 warp per head!) and BOTH FP16 (`KV_INT8=false`) and
 // symmetric per-head INT8 + FP16 scale (`KV_INT8=true`, cutting KV VRAM & KV GDDR bandwidth by ~2x!).
@@ -114,7 +137,11 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
     void* __restrict__ k_cache_raw,         // `__half*` if !KV_INT8 else `int8_t*`
     void* __restrict__ v_cache_raw,         // `__half*` if !KV_INT8 else `int8_t*`
     __half* __restrict__ k_scale_cache = nullptr,  // [kv_cap_tokens, n_head_kv] when KV_INT8
-    __half* __restrict__ v_scale_cache = nullptr) {
+    __half* __restrict__ v_scale_cache = nullptr,
+    float rope_llama3_factor = 1.0f,
+    float rope_llama3_low_freq = 1.0f,
+    float rope_llama3_high_freq = 4.0f,
+    int rope_llama3_orig_ctx = 8192) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -155,7 +182,9 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       const int neox_stride = rope_proportional ? (head_dim >> 1) : half_rope;
       const float neg_log2_base = (half_rope > 0 && rope_base > 0.0f) ? (-log2f(rope_base) / rope_denom) : 0.0f;
       for (int pair = lane; pair < half_rope; pair += 32) {
-        const float freq = exp2f(static_cast<float>(2 * pair) * neg_log2_base);
+        const float freq = apply_llama3_rope_scaling(
+            exp2f(static_cast<float>(2 * pair) * neg_log2_base),
+            rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         __sincosf(ang, &s, &c);
@@ -236,7 +265,9 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       const int neox_stride = rope_proportional ? (head_dim >> 1) : half_rope;
       const float neg_log2_base = (half_rope > 0 && rope_base > 0.0f) ? (-log2f(rope_base) / rope_denom) : 0.0f;
       for (int pair = lane; pair < half_rope; pair += 32) {
-        const float freq = exp2f(static_cast<float>(2 * pair) * neg_log2_base);
+        const float freq = apply_llama3_rope_scaling(
+            exp2f(static_cast<float>(2 * pair) * neg_log2_base),
+            rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         __sincosf(ang, &s, &c);
@@ -292,7 +323,11 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
     __half* __restrict__ k_scale_cache = nullptr,
     __half* __restrict__ v_scale_cache = nullptr,
     int ld_q_in = 0,
-    int ld_kv_in = 0) {
+    int ld_kv_in = 0,
+    float rope_llama3_factor = 1.0f,
+    float rope_llama3_low_freq = 1.0f,
+    float rope_llama3_high_freq = 4.0f,
+    int rope_llama3_orig_ctx = 8192) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -301,8 +336,16 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
   const size_t q_stride_in = (ld_q_in > 0) ? static_cast<size_t>(ld_q_in) : static_cast<size_t>(n_head) * 128;
   const size_t kv_stride_in = (ld_kv_in > 0) ? static_cast<size_t>(ld_kv_in) : static_cast<size_t>(n_head_kv) * 128;
 
-  const float f0 = (rope_dim > 0) ? exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom) : 0.0f;
-  const float f1 = (rope_dim > 0) ? exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom) : 0.0f;
+  const float f0 = (rope_dim > 0)
+      ? apply_llama3_rope_scaling(
+            exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom),
+            rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx)
+      : 0.0f;
+  const float f1 = (rope_dim > 0)
+      ? apply_llama3_rope_scaling(
+            exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom),
+            rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx)
+      : 0.0f;
 
   for (int item = static_cast<int>(blockIdx.x) * 8 + warp; item < work_items; item += static_cast<int>(gridDim.x) * 8) {
     const int m = item / total_heads;
@@ -414,7 +457,9 @@ inline void launch_qkv_prep_and_cache_write(
     const int32_t* positions, const int32_t* kv_slots,
     void* k_cache_raw, void* v_cache_raw,
     __half* k_scale_cache = nullptr, __half* v_scale_cache = nullptr,
-    const float* q_in_override = nullptr, int ld_q_in = 0, int ld_kv_in = 0) {
+    const float* q_in_override = nullptr, int ld_q_in = 0, int ld_kv_in = 0,
+    float rope_llama3_factor = 1.0f, float rope_llama3_low_freq = 1.0f,
+    float rope_llama3_high_freq = 4.0f, int rope_llama3_orig_ctx = 8192) {
   if (head_dim == 128 && (rope_dim == 0 || rope_dim == 128) && rope_neox && !rope_proportional &&
       !bq && !bk && !bv && !k_eq_v && !has_v_norm && v_raw != nullptr) {
     const float neg_log2 = (rope_dim > 0 && rope_base > 0.0f) ? (-std::log2(rope_base) / 128.0f) : 0.0f;
@@ -422,7 +467,7 @@ inline void launch_qkv_prep_and_cache_write(
         q_in_override ? q_in_override : q, q, k_raw, v_raw, q_norm_w, k_norm_w, M, n_head, n_head_kv, rope_dim,
         neg_log2, rms_eps, norm_add_unit, is_sliding, kv_cap_tokens,
         positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
-        ld_q_in, ld_kv_in);
+        ld_q_in, ld_kv_in, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
     return;
   }
   k_qkv_prep_and_cache_write<KV_INT8><<<prep_grid, 256, 0, stream>>>(
@@ -430,7 +475,8 @@ inline void launch_qkv_prep_and_cache_write(
       M, n_head, n_head_kv, head_dim, rope_dim,
       rope_base, rope_neox, rope_proportional, rms_eps, norm_add_unit,
       k_eq_v, has_v_norm, is_sliding, kv_cap_tokens,
-      positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache);
+      positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
+      rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
 }
 
 // Fast Specialized `head_dim == 128` Online-Softmax Multi-Warp FlashDecoding (`4.7 KiB` SMEM vs `18.5 KiB`,
@@ -1484,30 +1530,36 @@ inline void launch_flash_attention(
     const __half* d_k_scale = nullptr,
     const __half* d_v_scale = nullptr,
     const int32_t* d_prefix_len_ptr = nullptr) {
-  static int cached_cc = 0;
-  static int cached_cc_min = 0;
-  if (cached_cc == 0) {
-    int dev = 0;
-    (void)cudaGetDevice(&dev);
+  static std::atomic<int> cached_cc[16];
+  static std::atomic<int> cached_cc_min[16];
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  int dev_slot = (dev >= 0 && dev < 16) ? dev : 0;
+  int cc_maj = cached_cc[dev_slot].load(std::memory_order_acquire);
+  int cc_min = cached_cc_min[dev_slot].load(std::memory_order_acquire);
+  if (cc_maj == 0) {
     int maj = 7, min_v = 0;
     if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
     if (cudaDeviceGetAttribute(&min_v, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || min_v < 0) min_v = 0;
-    cached_cc = maj;
-    cached_cc_min = min_v;
+    cached_cc_min[dev_slot].store(min_v, std::memory_order_relaxed);
+    cached_cc[dev_slot].store(maj, std::memory_order_release);
+    cc_maj = maj;
+    cc_min = min_v;
   }
+  const uint32_t dev_bit = 1u << (dev_slot & 31);
   if (M >= 16 && d_tree_mask == nullptr && d_kv_slots == nullptr && d_prefix_len_ptr == nullptr &&
       head_dim <= FlashPrefillWmmaSmem::kMaxD && (head_dim % 16 == 0) &&
-      n_head_kv > 0 && (n_head % n_head_kv == 0) && cached_cc >= 7) {
+      n_head_kv > 0 && (n_head % n_head_kv == 0) && cc_maj >= 7) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
-    if (cached_cc == 7 && cached_cc_min == 0 && head_dim == 128) {
-      static bool sm70_attr_set = false;
-      if (!sm70_attr_set) {
+    if (cc_maj == 7 && cc_min == 0 && head_dim == 128) {
+      static std::atomic<uint32_t> sm70_attr_mask{0};
+      if ((sm70_attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
         (void)cudaFuncSetAttribute(k_flash_prefill_m8n8k4_d128_sm70<KV_INT8>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        sm70_attr_set = true;
+        sm70_attr_mask.fetch_or(dev_bit, std::memory_order_release);
       }
       const dim3 sm70_grid(static_cast<unsigned>(n_head_kv),
                            static_cast<unsigned>((total_q + 127) / 128));
@@ -1518,8 +1570,8 @@ inline void launch_flash_attention(
       return;
     }
     constexpr size_t smem_bytes = sizeof(FlashPrefillWmmaSmem);
-    static bool attr_set = false;
-    if (!attr_set) {
+    static std::atomic<uint32_t> attr_mask{0};
+    if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
       auto cfg_fn = [&](auto fn_ptr) {
         (void)cudaFuncSetAttribute(fn_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         if (smem_bytes >= 48 * 1024) {
@@ -1530,7 +1582,7 @@ inline void launch_flash_attention(
       cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 0>);
       cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 8>);
       cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 16>);
-      attr_set = true;
+      attr_mask.fetch_or(dev_bit, std::memory_order_release);
     }
     if (head_dim == 128) {
       k_flash_prefill_wmma_gqa<KV_INT8, 8><<<grid, 128, smem_bytes, stream>>>(
@@ -1813,7 +1865,8 @@ static __global__ void __launch_bounds__(256) k_fast_argmax_stage1(
 
 static __global__ void __launch_bounds__(64) k_fast_argmax_stage2(
     const float* __restrict__ part_val, const int32_t* __restrict__ part_idx,
-    int32_t* __restrict__ argmax_out) {
+    int32_t* __restrict__ argmax_out,
+    float* __restrict__ argmax_val_out = nullptr) {
   __shared__ float s_val[2];
   __shared__ int32_t s_idx[2];
   const int m = static_cast<int>(blockIdx.x);
@@ -1837,17 +1890,20 @@ static __global__ void __launch_bounds__(64) k_fast_argmax_stage2(
     s_idx[warp] = idx;
   }
   __syncthreads();
-  if (tid == 0 && argmax_out) {
+  if (tid == 0) {
     const float v0 = s_val[0], v1 = s_val[1];
     const int32_t i0 = s_idx[0], i1 = s_idx[1];
-    argmax_out[m] = (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
+    const bool take1 = (v1 > v0 || (v1 == v0 && i1 < i0));
+    if (argmax_out) argmax_out[m] = take1 ? i1 : i0;
+    if (argmax_val_out) argmax_val_out[m] = take1 ? v1 : v0;
   }
 }
 
 static __global__ void __launch_bounds__(256) k_logit_softcap_and_argmax(
     float* __restrict__ logits, int n_vocab, float softcap,
     int32_t* __restrict__ argmax_out,
-    float output_multiplier = 1.0f) {
+    float output_multiplier = 1.0f,
+    float* __restrict__ argmax_val_out = nullptr) {
   __shared__ float s_val[8];
   __shared__ int32_t s_idx[8];
   const int m = static_cast<int>(blockIdx.x);
@@ -1899,7 +1955,10 @@ static __global__ void __launch_bounds__(256) k_logit_softcap_and_argmax(
         idx = oi;
       }
     }
-    if (lane == 0 && argmax_out) argmax_out[m] = idx;
+    if (lane == 0) {
+      if (argmax_out) argmax_out[m] = idx;
+      if (argmax_val_out) argmax_val_out[m] = v;
+    }
   }
 }
 
@@ -1909,20 +1968,21 @@ inline void launch_logit_softcap_and_argmax(cudaStream_t stream,
                                             float output_multiplier,
                                             bool need_scaled_logits,
                                             float* d_part_val = nullptr,
-                                            int32_t* d_part_idx = nullptr) {
+                                            int32_t* d_part_idx = nullptr,
+                                            float* d_argmax_val = nullptr) {
   if (logit_rows <= 0) return;
   if (d_part_val != nullptr && d_part_idx != nullptr && n_vocab >= 4096 && output_multiplier > 0.0f) {
     const dim3 g1(static_cast<unsigned>(kFastArgmaxChunks), static_cast<unsigned>(logit_rows));
     k_fast_argmax_stage1<<<g1, 256, 0, stream>>>(
         d_logits, n_vocab, softcap, output_multiplier, need_scaled_logits, d_part_val, d_part_idx);
-    if (d_argmax != nullptr) {
+    if (d_argmax != nullptr || d_argmax_val != nullptr) {
       k_fast_argmax_stage2<<<static_cast<unsigned>(logit_rows), 64, 0, stream>>>(
-          d_part_val, d_part_idx, d_argmax);
+          d_part_val, d_part_idx, d_argmax, d_argmax_val);
     }
     return;
   }
   k_logit_softcap_and_argmax<<<static_cast<unsigned>(logit_rows), 256, 0, stream>>>(
-      d_logits, n_vocab, softcap, d_argmax, output_multiplier);
+      d_logits, n_vocab, softcap, d_argmax, output_multiplier, d_argmax_val);
 }
 
 // ============================================================================================================

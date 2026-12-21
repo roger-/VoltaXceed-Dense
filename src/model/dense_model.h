@@ -49,6 +49,10 @@ struct LayerSpec {
   bool rope_proportional = false;
   float rope_base = 10000.0f;
   float rope_freq_scale = 1.0f;
+  float rope_llama3_factor = 1.0f;     // > 1.0 enables Llama-3 smoothstep RoPE scaling (e.g. 8.0 on 70B, 32.0 on 1B)
+  float rope_llama3_low_freq = 1.0f;   // low_freq_factor (default 1.0)
+  float rope_llama3_high_freq = 4.0f;  // high_freq_factor (default 4.0)
+  int rope_llama3_orig_ctx = 8192;     // original_max_position_embeddings (default 8192)
   float attn_scale = 0.0f;
   float attn_softcap = 0.0f;
   float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm

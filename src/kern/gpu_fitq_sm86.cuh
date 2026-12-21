@@ -19,6 +19,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -1217,8 +1218,8 @@ __global__ void __launch_bounds__(256, (NP == 1) ? 3 : 2) k_fitq_sp_tc_sm70(
 struct VoltaSplitKScratch {
   static constexpr int kMaxSplits = 8;
   static constexpr int kMaxToks = 16;
-  static constexpr int kMaxRows = 16384;
-  static constexpr int kMaxTiles = kMaxRows / 32;  // 512 (covers both 64-row FITQ-SP and 32-row VTQ-QP CTAs!)
+  static constexpr int kMaxRows = 20480;
+  static constexpr int kMaxTiles = kMaxRows / 32;  // 640 (covers 64-row FITQ-SP and 32-row VTQ-QP CTAs incl. TP=2 GateUp 19968!)
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
 };
@@ -2163,16 +2164,18 @@ static __global__ void __launch_bounds__(256, 4) k_generic_dense_gemv(
 
 // ---- Host Architecture Query & Launch Wrappers ----
 inline int current_device_cc_major() {
-  static int cached[16] = {};
+  static std::atomic<int> cached[16];
   int dev = 0;
   (void)cudaGetDevice(&dev);
   if (dev >= 0 && dev < 16) {
-    if (cached[dev] == 0) {
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
       int maj = 7;
       if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
-      cached[dev] = maj;
+      cached[dev].store(maj, std::memory_order_release);
+      v = maj;
     }
-    return cached[dev];
+    return v;
   }
   int maj = 7;
   (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
@@ -2248,18 +2251,26 @@ inline void launch_sigmoid_gate_and_fitq_act(cudaStream_t stream,
 }
 
 inline int current_device_sms() {
-  static int cached[16] = {};
+  static std::atomic<int> cached[16];
   int dev = 0;
   (void)cudaGetDevice(&dev);
   if (dev >= 0 && dev < 16) {
-    if (cached[dev] == 0) {
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
       int sms = 80;
       if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 80;
-      cached[dev] = sms;
+      cached[dev].store(sms, std::memory_order_release);
+      v = sms;
     }
-    return cached[dev];
+    return v;
   }
   return 80;
+}
+
+inline int current_device_slot() {
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  return (dev >= 0 && dev < 16) ? dev : 0;
 }
 
 template <int FTYPE, int NP>
@@ -2267,15 +2278,18 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
                                       const __half* d_x_rot_f16, int M,
                                       const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(FitqSpTcSm70Smem<FTYPE, NP>);
-  static int cached_bps = 0;
-  if (cached_bps == 0) {
+  static std::atomic<int> cached_bps[16];
+  const int dev_slot = current_device_slot();
+  int bps_cur = cached_bps[dev_slot].load(std::memory_order_acquire);
+  if (bps_cur == 0) {
     (void)cudaFuncSetAttribute(k_fitq_sp_tc_sm70<FTYPE, NP>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     int bps = (NP == 1) ? 3 : 2;
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, k_fitq_sp_tc_sm70<FTYPE, NP>, 256, smem_bytes) != cudaSuccess || bps <= 0) {
       bps = (NP == 1) ? 3 : 2;
     }
-    cached_bps = bps;
+    cached_bps[dev_slot].store(bps, std::memory_order_release);
+    bps_cur = bps;
   }
   const int sms = current_device_sms();
   const int n_tiles = (N + 63) / 64;
@@ -2294,7 +2308,7 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
     }
   }
   // When `S == 1`, launch persistent resident grid (`min(n_tiles, bps * sms)`) to eliminate tail-wave SM idling!
-  const int grid_x = (S == 1) ? std::min(n_tiles, std::max(1, cached_bps * sms)) : n_tiles;
+  const int grid_x = (S == 1) ? std::min(n_tiles, std::max(1, bps_cur * sms)) : n_tiles;
   const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(S));
   k_fitq_sp_tc_sm70<FTYPE, NP><<<grid, 256, smem_bytes, stream>>>(
       d_w_sp, N, K, d_x_rot_f16, M, out_segs, accumulate, S, d_ws, d_cnt);
@@ -2324,8 +2338,9 @@ inline void launch_fitq_wmma_4blk_m16_sm70_typed(cudaStream_t stream, const uint
                                                  const __half* d_x_rot_f16, int M,
                                                  const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(Wmma4BlkM16Smem<FTYPE>);
-  static bool attr_set = false;
-  if (!attr_set) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t dev_bit = 1u << current_device_slot();
+  if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     (void)cudaFuncSetAttribute(k_fitq_wmma_4blk_m16_sm70<FTYPE>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
@@ -2333,7 +2348,7 @@ inline void launch_fitq_wmma_4blk_m16_sm70_typed(cudaStream_t stream, const uint
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_mask.fetch_or(dev_bit, std::memory_order_release);
   }
   const unsigned grid = static_cast<unsigned>((N + 15) / 16);
   k_fitq_wmma_4blk_m16_sm70<FTYPE><<<grid, 512, smem_bytes, stream>>>(
@@ -2344,8 +2359,9 @@ template <int FTYPE, int MTILE, int NWARPS = 4>
 inline void launch_fitq_wmma_sm70_typed(cudaStream_t stream, const uint8_t* d_w, size_t rb, int N, int K,
                                         const __half* d_x_rot_f16, int M, float* d_y, int ldy, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(WmmaDenseSmem<FTYPE, MTILE, NWARPS>);
-  static bool attr_set = false;
-  if (!attr_set) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t dev_bit = 1u << current_device_slot();
+  if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     (void)cudaFuncSetAttribute(k_fitq_wmma_gemm_sm70<FTYPE, MTILE, NWARPS>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
@@ -2353,7 +2369,7 @@ inline void launch_fitq_wmma_sm70_typed(cudaStream_t stream, const uint8_t* d_w,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_mask.fetch_or(dev_bit, std::memory_order_release);
   }
   constexpr int kCtaRows = NWARPS * 16;
   const dim3 grid(static_cast<unsigned>((N + kCtaRows - 1) / kCtaRows),
@@ -2408,15 +2424,16 @@ inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8
                                                 const OutSeg4& out_segs, bool accumulate,
                                                 void* d_scratch, size_t scratch_bytes, bool is_sp) {
   constexpr size_t smem_bytes = sizeof(WmmaF16GemmSmem);
-  static bool attr_set = false;
-  if (!attr_set) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t dev_bit = 1u << current_device_slot();
+  if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     (void)cudaFuncSetAttribute(k_unpack_fitq_sp_strip_f16<FTYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
       (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_mask.fetch_or(dev_bit, std::memory_order_release);
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
@@ -2514,12 +2531,13 @@ inline void launch_fitq_imma_typed(cudaStream_t stream, const uint8_t* d_w, size
                                    const FitqAct128* d_xq, int M,
                                    const OutSeg4& out_segs, bool accumulate, bool is_sp) {
   constexpr size_t smem_bytes = sizeof(ImmaDenseSmem<FTYPE, MTILE>);
-  static bool attr_set = false;
-  if (!attr_set && smem_bytes > 48 * 1024) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t dev_bit = 1u << current_device_slot();
+  if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u && smem_bytes > 48 * 1024) {
     (void)cudaFuncSetAttribute(k_fitq_imma_gemm_sm86<FTYPE, MTILE>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(smem_bytes));
-    attr_set = true;
+    attr_mask.fetch_or(dev_bit, std::memory_order_release);
   }
   const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + MTILE - 1) / MTILE));
   k_fitq_imma_gemm_sm86<FTYPE, MTILE><<<grid, 128, smem_bytes, stream>>>(
@@ -2599,8 +2617,9 @@ template <int VTYPE>
 inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
                                         const __half* d_x_rot_qp_f16, int M,
                                         const OutSeg4& out_segs, bool accumulate) {
-  static bool attrs_init = false;
-  if (!attrs_init) {
+  static std::atomic<uint32_t> attrs_mask{0};
+  const uint32_t dev_bit = 1u << current_device_slot();
+  if ((attrs_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, true>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, true>,
@@ -2625,12 +2644,16 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    attrs_init = true;
+    attrs_mask.fetch_or(dev_bit, std::memory_order_release);
   }
 
   // Batch-invariant Split-K `S` for `M >= 2` depends ONLY on `(N, K, sms)` -> guarantees `M=2..8` vs `M=16` diff == `0.0f`!
-  // Target `2 * sms` (`160` CTAs on `n_tiles_64` -> `S = 2` on `N=6656` wo/down = `208` m16 / `416` m8 CTAs = 0.87 waves,
-  // `S = 1` on `N=8704` QKV+Gate -> zero 1.13-wave tail & zero Split-K reduction overhead!).
+  // On Volta `sm_70` (`3 CTAs/SM = 240 CTAs/wave` for `m16`, `6 CTAs/SM = 480 CTAs/wave` for `m1`):
+  // fill 1 full SM wave cleanly without spilling into a tiny tail wave!
+  static const int sk_mode = []() {
+    const char* e = std::getenv("VXD_VTQ_SK_MODE");
+    return (e && *e) ? std::atoi(e) : 2;
+  }();
   const int sms = current_device_sms();
   const int n_tiles_64 = (N + 63) / 64;
   const int n_tiles_32 = (N + 31) / 32;
@@ -2639,14 +2662,35 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   int S = 1;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
-  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 2 * sms) {
-    const auto sc = get_volta_splitk_scratch();
-    if (sc.d_ws && sc.d_cnt) {
-      const int target_ctas = (nb >= 32) ? (2 * sms) : (2 * sms);
-      S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
-                    std::max(1, (target_ctas + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
-      d_ws = sc.d_ws;
-      d_cnt = sc.d_cnt;
+  if (sk_mode == 0) {
+    if (N <= 16384 && nb_split >= 2 && n_tiles_64 < 2 * sms) {
+      const auto sc = get_volta_splitk_scratch();
+      if (sc.d_ws && sc.d_cnt) {
+        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+                      std::max(1, (2 * sms + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+        d_ws = sc.d_ws;
+        d_cnt = sc.d_cnt;
+      }
+    }
+  } else {
+    const int wave_m16 = 3 * sms;  // 240 CTAs = 1 full wave at 3 CTAs/SM on 80-SM V100
+    if (N <= 16384 && nb_split >= 2 && n_tiles_64 < wave_m16) {
+      const auto sc = get_volta_splitk_scratch();
+      if (sc.d_ws && sc.d_cnt) {
+        // Floor-biased fill of 1 full wave (`QKV+Gate 68->S=3 (204)`, `Down/Wo 104->S=2 (208)`, `DFlash Q 32->S=7 (224)`!)
+        const int s_fit = std::max(1, wave_m16 / std::max(1, n_tiles_64));
+        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, s_fit});
+        d_ws = sc.d_ws;
+        d_cnt = sc.d_cnt;
+      }
+    } else if (sk_mode >= 2 && N <= VoltaSplitKScratch::kMaxRows && nb_split >= 3 && n_tiles_64 > wave_m16 && n_tiles_64 < 2 * wave_m16) {
+      // Optional `sk_mode=2`: eliminate 1.3-wave tail on TP=2 `GateUp (N=19968, n_tiles_64=312 -> S=3, 936 CTAs = 3.90 waves!)`
+      const auto sc = get_volta_splitk_scratch();
+      if (sc.d_ws && sc.d_cnt) {
+        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, 3});
+        d_ws = sc.d_ws;
+        d_cnt = sc.d_cnt;
+      }
     }
   }
   const bool aligned8 = ((N & 7) == 0);
@@ -2661,12 +2705,14 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     if (mn == 1) {
       // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
       int S1 = S;
-      if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
+      const int wave_m1 = (sk_mode == 0) ? ((K >= 16384) ? (6 * sms) : (4 * sms)) : (6 * sms);
+      if (N <= 16384 && nb_split >= 2 && n_tiles_32 < wave_m1) {
         const auto sc = get_volta_splitk_scratch();
         if (sc.d_ws && sc.d_cnt) {
-          const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
-          S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
-                         std::max(S1, (target_ctas + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+          const int s_fit = (sk_mode == 0)
+                                ? std::max(S1, (wave_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))
+                                : std::max(S1, wave_m1 / std::max(1, n_tiles_32));
+          S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, s_fit});
           d_ws = sc.d_ws;
           d_cnt = sc.d_cnt;
         }
@@ -2783,15 +2829,16 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
                                                const OutSeg4& out_segs, bool accumulate,
                                                void* d_scratch, size_t scratch_bytes, bool is_qp) {
   constexpr size_t smem_bytes = sizeof(WmmaF16GemmSmem);
-  static bool attr_set = false;
-  if (!attr_set) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t dev_bit = 1u << current_device_slot();
+  if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     (void)cudaFuncSetAttribute(vtq_gpu::k_unpack_vtq_strip_f16<VTYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
       (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_mask.fetch_or(dev_bit, std::memory_order_release);
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;

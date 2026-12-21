@@ -5,16 +5,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.2"><img src="https://img.shields.io/badge/release-v0.1.2-2563EB.svg" alt="Release v0.1.2" /></a>
+  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/release-v0.1.3-2563EB.svg" alt="Release v0.1.3" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
+  <a href="#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20478%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
   <a href="#pre-quantized-vtq-models-on-huggingface"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#multimodal-vision-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-9%2F9%20Host%20%7C%2022%2F22%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-11%2F11%20Host%20%7C%2029%2F29%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
-**VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference engine built to run **30B-class Dense VLMs + `DFlash-2` Speculative Decoding + 50-layer Vision** on a **single 16 GB NVIDIA Tesla V100 (`sm_70`)** using **Native Volta `VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
+**VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference engine built to run **30B-class Dense VLMs + `DFlash-2` Speculative Decoding + 50-layer Vision** on a **single 16 GB NVIDIA Tesla V100 (`sm_70`)** or across **2× V100-16GB NVLink (`TP=2`)** using **Native Volta `VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
 
-**Jump to:** [Pre-Quantized VTQ Models](#pre-quantized-vtq-models-on-huggingface) · [Quick Start](#quick-start) · [What's New (`v0.1.2`)](#whats-new-in-v012) · [VRAM Ledger](#single-v100-16gb-full-vram-ledger) · [Benchmarks](#verified-cooled-v100-16gb-benchmarks) · [Multimodal Vision](#multimodal-vision-auto-tier-vramram)
+**Jump to:** [Pre-Quantized VTQ Models](#pre-quantized-vtq-models-on-huggingface) · [Quick Start](#quick-start) · [What's New (`v0.1.3`)](#whats-new-in-v013) · [2× V100 NVLink Benchmarks](#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks) · [1× V100 Benchmarks](#verified-cooled-single-v100-16gb-benchmarks) · [VRAM Ledger](#single-v100-16gb-full-vram-ledger) · [Multimodal Vision](#multimodal-vision-auto-tier-vramram)
 
 > [!IMPORTANT]
 > **Always Use Native `VTQ` on Volta (`sm_70`)**
@@ -35,18 +36,18 @@ Each repository includes the `Muse-Glimmer-1.5-30B` **`VTQ`** main GGUF, the off
 | :--- | :--- | ---: | ---: | :--- |
 | **`All-VTQ_T4` (`4.125 bpw`)** ⭐ | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) | **`13.39 GiB`** | **`22.33 dB`** | **V100 16GB Sweet Spot** — `14.87 / 15.21 GiB` (`30B + DF2 + 32K KV`, `0%` offload, **`362.9 tok/s`**) |
 | **`All-VTQ_T3P5` (`3.625 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw) | **`11.77 GiB`** | **`18.93 dB`** | **V100 16GB Full-VRAM + Vision** — `30B + DF2 + 50L Vision VTQ_T5` (`651 MiB` free, **`146.9 tok/s`** VLM) |
-| **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **V100 32GB / 24GB+** — Near-FP16 fidelity; `30B + DF2 + F16 Vision` 100% Full-VRAM |
+| **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **2× V100-16GB NVLink (`11.1 GiB/GPU`, `0%` offload, `349.0 tok/s`)** & V100 32GB — Near-FP16 fidelity |
 
 ---
 
 ## Quick Start
 
-### 1. Download Prebuilt Release (`v0.1.2` Linux `sm_70`) or Build from Source
+### 1. Download Prebuilt Release (`v0.1.3` Linux `sm_70`) or Build from Source
 
 ```bash
 # Option A: Prebuilt Linux x86_64 Volta sm_70 binaries (CUDA 12.x)
-curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.2/voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.2-linux-x86_64-sm70.tar.gz
+curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.3/voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
 export VXD=./vxd
 
 # Option B: Build from source (CUDA 12.8 / 12.9, -Werror clean)
@@ -54,9 +55,10 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# Verify (9/9 Host Tests & 22/22 GPU Kernel Checks)
+# Verify (11/11 Host Tests & 29/29 Single/TP=2 GPU Kernel Checks)
 ./build-sm70/vxd-host-tests
-"$VXD" kcheck --device 0
+"$VXD" kcheck --device 0          # Single GPU (22/22)
+"$VXD" kcheck --devices 0,1       # Dual-GPU NVLink TP=2 (29/29)
 ```
 
 ### 2. Download `VTQ` Weights (or Convert from HF)
@@ -107,7 +109,14 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   --image photo.png --ctx 32768 --max-tokens 256 --temp 0.0 \
   --prompt "Describe this image concisely."
 
-# 3. OpenAI-compatible Vision + Text HTTP/SSE server + Web Playground (http://localhost:8080)
+# 3. 2-GPU NVLink TP=2 + Sharded DFlash-2 (100% Full-VRAM even for 16.64 GiB All-VTQ_T5!)
+"$VXD" run \
+  --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
+  --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --ctx 32768 --max-tokens 256 --temp 0.0 --devices 0,1 \
+  --prompt "Write a fast binary search in Python with unit tests."
+
+# 4. OpenAI-compatible Vision + Text HTTP/SSE server + Web Playground (http://localhost:8080; supports --devices 0,1)
 "$VXD" serve \
   --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
@@ -117,7 +126,23 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
 
 ---
 
-## What's New in `v0.1.2`
+## What's New in `v0.1.3`
+
+- **2-GPU NVLink Tensor Parallelism (`TP=2`, `--devices 0,1`, `--tp-link auto|p2p|host`)**:
+  - Zero-fence NVLink/P2P engine (`Tp2Impl`) with shared spin-wakeup `DualRankExecutor`, automatic `Host-LL8` fallback on non-P2P links, and **100% Full-VRAM execution of `All-VTQ_T5` (`16.64 GiB`, `28.37 dB`)** on `2× V100-16GB` (`11.1 GiB/GPU`, `>4.8 GiB` free per GPU).
+  - **Double-Buffered Row-Scaled FP16 Prefill + 3-Way Overlap**: Overlaps `comm_stream` bidirectional P2P transfers with fused `AddPeer + PostNorm + Res + Tap + NextNorm + FWHT` and `unpack_stream` strip-0 prefetch — delivering **`2,683.4 / 2,516.7 / 2,346.8 tok/s`** at `4K / 16K / 32K` (**`2.01×` super-linear scaling** at `32K` vs `1× V100`).
+- **2-GPU NVLink Sharded `DFlash-2` Drafter + Shared Sharded LM Head**:
+  - Shards `w_fc`, all 5 `DFlash-2` layers, KV caches, and zero-fence NVLink Top-K + LSE merge inside **synchronized Dual-GPU CUDA Graphs**, directly sharing the target's sharded `d_output_head` (`[101024, 101024]`).
+  - Cuts `DFlash-2` draft latency by **`-37% to -43%`** (`6.33 ms → 3.62–3.97 ms/round`) while eliminating the duplicate Rank 0 full head (**`-1.0 GiB` VRAM** on GPU 0; symmetric `9,780 / 9,668 MiB` usage).
+- **Multi-CTA `LL16-F16` + Balanced `VTQ-QP` Split-K (`SK=2`) + Lossless AVX2 `T=0.7` Verify**:
+  - Volta native 10-bit `FP16x2` (`±65504` clamp) Multi-CTA fused AllReduce with deterministic self-resetting `Tp2RowBar` (`r0r1_mm=0` bit-exact across ranks, 0 `cudaMemset`, 100% CUDA Graph safe), plus `VoltaSplitKScratch::kMaxRows = 20480` and balanced `(s * nb) / S` Split-K (`SK=2` default).
+  - Lossless AVX2 FMA Cephes `expf` read-only `(max, Z)` reduction + lazy materialization in `verify_specinfer_tree_sample`, accelerating `T=0.7` `DFlash-2` by up to **`+40.2%`** (`325.63 → 456.65 tok/s` EN `structured`, `287.99 → 401.81 tok/s` KO `structured`).
+- **Universal Dense Architecture Support & Tooling**:
+  - Added Llama-3 smoothstep RoPE scaling (`rope.scaling.type="llama3"`), Gemma-4 12B/31B (`gemma4_unified`), Qwen 2.5/3/3.5, Llama 3/3.2/3.3/4 & Mistral presets/chat templates, universal multi-GPU `VTQ`/`FITQ` converters (`tools/vtq128/convert_hf_dense_vtq.py`), auto-cuBLAS discovery (`VXD_CUDATOOLKIT_LIBDIR` + `BUILD_RPATH`), and native `sparkDash` `"items"[0]` JSON prompt loading.
+  - Expanded test suites to **`vxd-host-tests` 11/11 PASS** and **`vxd kcheck --devices 4,5` 29/29 PASS (`0 failures`)**.
+
+<details>
+<summary><b><code>v0.1.2</code> Server/Tool/Vision Hardening &amp; Multi-NUMA Highlights</b></summary>
 
 - **Muse-Glimmer 1.5 Reasoning & ATEM OpenAI Tool Calling**:
   - `MuseStreamParser` (`to=self`/`to=user`/`to=commentary`/`to=<tool>`) across both `vxd serve` and `vxd run` (eliminating thought and header leaks).
@@ -130,8 +155,10 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   - `O(L log L)` BPE, RFC 3629 UTF-8 `U+FFFD` `StreamDecoder` & `json_escape()`, surrogate-pair decoding, and `JsonSchemaGrammar` (256B+ keys, `enum`/`const`/nullable/`$ref`/`anyOf`, recursion/cache caps).
   - Fixed `T > 0` grammar SpecInfer and shared target-bucket EWMA persistence.
 - **Multi-NUMA CPU Offload, WDDM/NVML Planner & Safety**:
-  - Fixed `CpuFfnPool` stripe clamping when `num_threads < numa_nodes` (live V100 `vxd kcheck` **22/22 PASS**) and `FITQ_T2/T2P5/T3` AVX2 `kBiasInt <= 30` guard.
+  - Fixed `CpuFfnPool` stripe clamping when `num_threads < numa_nodes` (`vxd kcheck` **22/22 PASS**) and `FITQ_T2/T2P5/T3` AVX2 `kBiasInt <= 30` guard.
   - Removed duplicate WDDM `-1024 MiB` deduction, added NVML PCI Bus ID matching, `--vram-margin-mb`, `mmproj` reservation, strict OOB bounds checks, `ev_embd_raw_copied` sync, and Windows UTF-8 CLI argv.
+
+</details>
 
 <details>
 <summary><b><code>v0.1.1</code> Kernel Optimization Highlights</b></summary>
@@ -162,7 +189,56 @@ Placing `embed_tokens` in Host RAM (`0.00 GiB` VRAM, `O(1)` lookup) and compress
 
 ---
 
-## Verified Cooled V100-16GB Benchmarks
+## Verified Cooled 2× V100-16GB NVLink (`TP=2`) Benchmarks
+
+Measured on **`2× Tesla V100-SXM2-16GB NVLink`** (`sm_70`, stock `300 W` TDP each, `NV2` NVLink, `32K` ctx, `100%` Full-VRAM, cooled **`≤58°C`** via `--cooldown-temp 58 --cooldown-sec 3`, Best-of-3 excl. warmup, zero env vars, `v0.1.3`).
+
+### 1. `All-VTQ_T4` (`4.125 bpw`, `13.39 GiB`, `22.31 dB`) — Prefill & Pure AR
+
+Symmetric VRAM with `DFlash-2 TP=2` + `32K` KV: **`9,780 / 9,668 MiB`** (`> 6 GiB` free per V100-16GB).
+
+| Workload | `1× V100` | `2× V100` Initial TP=2 | **`2× V100` `v0.1.3`** | Opt Gain | vs `1× V100` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Pure Prefill `4K`** (`vxd vx-prefill`) | `1,462.8` | `2,395.8` | **`2,683.4 tok/s`** | **+12.0%** | **1.83×** |
+| **Pure Prefill `16K`** (`vxd vx-prefill`) | `1,327.7` | `2,254.3` | **`2,516.7 tok/s`** | **+11.6%** | **1.90×** |
+| **Pure Prefill `32K`** (`vxd vx-prefill`) | `1,168.2` | `2,117.1` | **`2,346.8 tok/s`** | **+10.9%** | **2.01×** |
+| **Pure AR `M=1`** (NVLink) | `39.70` | `63.51` | **`68.09 tok/s`** | **+7.2%** | **1.72×** |
+| **Pure AR `M=1`** (Host-LL8 fallback) | — | `54.65` | **`56.07 tok/s`** | **+2.6%** | — |
+
+### 2. `All-VTQ_T4` — 10-Domain `sparkDash` EN + `sparkDash-KO` `DFlash-2` Lossless (`T=0.0` & `T=0.7`)
+
+| Domain (`32K ctx`, `256 tok`, `lossless=yes`) | Route | **`T=0.0` `v0.1.3`** (`E[τ]`) | vs Initial TP=2 | **`T=0.7` `v0.1.3`** (`E[τ]`) | vs Initial TP=2 |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **`sparkDash` EN — `structured_c1`** | `to=self` | **`478.39 tok/s`** (`12.14`) | **+13.8%** | **`456.65 tok/s`** (`15.00`) | **+40.2%** |
+| **`sparkDash` EN — `code_c1`** | `to=self` | **`297.76 tok/s`** (`7.29`) | **+14.5%** | **`272.18 tok/s`** (`7.97`) | **+26.2%** |
+| **`sparkDash` EN — `json_c1`** *(Free)* | `to=self` | **`314.98 tok/s`** (`7.97`) | **+11.2%** | **`257.33 tok/s`** (`7.73`) | **+36.9%** |
+| **`sparkDash` EN — `json_guided_c1`** *(Schema)* | `to=user` | **`244.71 tok/s`** (`7.08`) | **+11.2%** | **`279.39 tok/s`** (`10.20`) | **+9.5%** |
+| **`sparkDash` EN — `prose_c1`** | `to=self` | **`171.33 tok/s`** (`3.92`) | **+16.4%** | **`145.77 tok/s`** (`3.75`) | **+23.1%** |
+| **`sparkDash-KO` — `structured_c1`** | `to=self` | **`448.21 tok/s`** (`11.59`) | **+20.4%** | **`401.81 tok/s`** (`12.14`) | **+39.5%** |
+| **`sparkDash-KO` — `code_c1`** | `to=self` | **`260.58 tok/s`** (`6.71`) | **+16.3%** | **`240.36 tok/s`** (`6.89`) | **+13.6%** |
+| **`sparkDash-KO` — `json_c1`** *(Free)* | `to=self` | **`269.76 tok/s`** (`6.71`) | **+34.0%** | **`256.94 tok/s`** (`7.73`) | **+19.0%** |
+| **`sparkDash-KO` — `json_guided_c1`** *(Schema)* | `to=user` | **`263.19 tok/s`** (`7.97`) | **+5.3%** | **`289.05 tok/s`** (`10.62`) | *-7.0% ms/rnd* |
+| **`sparkDash-KO` — `prose_c1`** | `to=self` | **`114.35 tok/s`** (`2.52`) | **+14.7%** | **`99.63 tok/s`** (`2.41`) | **+17.8%** |
+
+- **Adaptive Relax (`--relax 0.30 --relax-prose 0.10`, `T=0.0`)**: EN `structured` **`545.90 tok/s`** (`E[τ]=14.17`, `rel=2`), EN `code` **`340.84 tok/s`** (`8.79`, `rel=5`), EN `prose` **`188.78 tok/s`** (`4.90`, `rel=17`), KO `prose` **`123.13 tok/s`** (`3.19`, `rel=18`).
+
+### 3. `All-VTQ_T5` (`5.125 bpw`, `16.64 GiB`, `28.37 dB`) — 100% Full-VRAM on `2× V100-16GB`
+
+Fits **100% in HBM2 (`0%` offload)** with `DFlash-2 TP=2` + `32K` KV at **`11,344 / 11,234 MiB`** (`~4.8 GiB` free per GPU).
+
+| Workload (`All-VTQ_T5`, `32K ctx`, `lossless=yes`) | Initial TP=2 (`E[τ]`) | **`v0.1.3` Optimized** (`E[τ]`) | Opt Gain |
+| :--- | ---: | ---: | ---: |
+| **Pure Prefill `4K / 16K / 32K`** | `2,396.9 / 2,254.3 / 2,119.7` | **`2,672.3 / 2,503.8 / 2,336.4 tok/s`** | **+11.5% / +11.1% / +10.2%** |
+| **Pure AR `M=1`** (NVLink) | `39.27` (`1.00`) | **`41.22 tok/s`** (`1.00`) | **+5.0%** |
+| **`DFlash-2` EN `structured_c1`** (`T=0.0`) | `307.81` (`12.14`) | **`349.02 tok/s`** (`12.14`) | **+13.4%** |
+| **`DFlash-2` EN `code_c1`** (`T=0.0`) | `186.73` (`7.29`) | **`222.21 tok/s`** (`7.73`) | **+19.0%** |
+| **`DFlash-2` EN `json_guided_c1`** (`T=0.0`, Schema) | — | **`187.33 tok/s`** (`7.50`, valid-prefix) | — |
+| **`DFlash-2` EN `prose_c1`** (`T=0.0`) | `106.35` (`4.18`) | **`116.77 tok/s`** (`4.05`) | **+9.8%** (`-11.8%` ms/rnd) |
+| **`DFlash-2` KO `prose_c1`** (`T=0.0`) | — | **`85.60 tok/s`** (`2.97`) | — |
+
+---
+
+## Verified Cooled Single V100-16GB Benchmarks
 
 Measured on **`1× Tesla V100-SXM2-16GB`** (`sm_70`, stock `300 W` TDP, `32K` ctx, `100%` Full-VRAM, cooled **`≤58°C`** via `--cooldown-temp 58 --cooldown-sec 3`, Best-of-3 excl. warmup, `v0.1.1` baseline verified parity in `v0.1.2`).
 

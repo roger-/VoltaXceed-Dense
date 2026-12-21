@@ -64,7 +64,7 @@ double kl_divergence_logits(const float* p_logits, const float* q_logits, int V)
 
 }  // namespace
 
-int run_gpu_kcheck(int device) {
+int run_gpu_kcheck(int device, int tp_peer_device, bool tp_force_host) {
   int failures = 0;
   if (cudaSetDevice(device) != cudaSuccess) {
     std::fprintf(stderr, "[FAIL] cudaSetDevice(%d) failed\n", device);
@@ -855,6 +855,198 @@ int run_gpu_kcheck(int device) {
       std::printf(" [%s] GPU Top-20 Relaxed Verifier (M=%d, V=%d, softcap=30, ties): id_mm=%d/84, max_vdiff=%.1e\n",
                   ok_tk ? "PASS" : "FAIL", M_tk, V_tk, tk_mismatches, tk_max_vdiff);
     }
+  }
+
+  // ---- Suite 6: 2-GPU NVLink / P2P Tensor-Parallel (TP=2) Exact Parity vs 1-GPU ----
+  if (tp_peer_device >= 0) {
+    auto run_tp2_parity = [&](const char* label, const ref::RawDenseWeights& rw, bool force_host,
+                              bool exact_fp32, std::vector<float>* out_tree_logits = nullptr) {
+      const int V = rw.spec.n_vocab;
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po1;
+      po1.max_context = 512;
+      po1.spec_window_m = 16;
+      po1.kv_fp8_or_q8 = !exact_fp32;
+      po1.drafter_vram_bytes = 0;
+      const auto sp1 = plan::build_split_plan(rw.spec, hw1, po1);
+
+      plan::PlanOptions po2 = po1;
+      po2.tp_world = 2;
+      po2.tp_nvlink = !force_host;
+      const auto sp2 = plan::build_split_plan(rw.spec, hw1, po2);
+
+      engine::EngineConfig c1;
+      c1.device = device;
+      c1.max_context = 512;
+      c1.exact_fp32_fitq = exact_fp32;
+
+      engine::EngineConfig c2 = c1;
+      c2.tp_devices = {device, tp_peer_device};
+      c2.tp_force_host_link = force_host;
+      c2.keep_full_head_on_rank0 = true;
+
+      engine::HybridDenseEngine eng1(rw, sp1, c1);
+      engine::HybridDenseEngine eng2(rw, sp2, c2);
+
+      const std::array<int32_t, 2> tap_layers = {0, std::max(0, rw.spec.n_layer - 1)};
+      eng1.configure_target_taps(tap_layers);
+      eng2.configure_target_taps(tap_layers);
+
+      // 1) Prefill M=140 (exercises Bulk P2P AllReduce + FlashPrefill + SWA ring wrap)
+      std::vector<int32_t> pf_toks(140);
+      for (size_t i = 0; i < pf_toks.size(); ++i) pf_toks[i] = static_cast<int32_t>((i * 7 + 3) % V);
+      std::vector<float> pf_l1(static_cast<size_t>(V)), pf_l2(static_cast<size_t>(V));
+      const int32_t pf_n1 = eng1.prefill(pf_toks, pf_l1.data());
+      const int32_t pf_n2 = eng2.prefill(pf_toks, pf_l2.data());
+      const double pf_kl = kl_divergence_logits(pf_l1.data(), pf_l2.data(), V);
+      const double pf_cos = cosine_similarity(pf_l1, pf_l2);
+
+      // 2) Decode M=1 x 4 steps (exercises eager + CUDA Graph capture + CUDA Graph replay + LL16 NVLink)
+      double max_dec_kl = 0.0;
+      double min_dec_cos = 1.0;
+      int dec_am_mm = 0;
+      int shard_self_mm = 0;
+      auto argmax_ref = [&](const float* row) -> int32_t {
+        int32_t best = 0;
+        for (int i = 1; i < V; ++i) {
+          if (row[i] > row[best]) best = i;
+        }
+        return best;
+      };
+      if (pf_n2 != argmax_ref(pf_l2.data())) ++shard_self_mm;
+
+      int32_t cur1 = pf_n1, cur2 = pf_n2;
+      std::vector<float> d_l1(static_cast<size_t>(V)), d_l2(static_cast<size_t>(V));
+      for (int s = 0; s < 4; ++s) {
+        const int32_t tk = (s == 0) ? cur1 : static_cast<int32_t>((s * 19 + 5) % V);
+        cur1 = eng1.decode_one(tk, d_l1.data());
+        cur2 = eng2.decode_one(tk, d_l2.data());
+        max_dec_kl = std::max(max_dec_kl, kl_divergence_logits(d_l1.data(), d_l2.data(), V));
+        min_dec_cos = std::min(min_dec_cos, cosine_similarity(d_l1, d_l2));
+        if (cur1 != cur2) ++dec_am_mm;
+        if (cur2 != argmax_ref(d_l2.data())) ++shard_self_mm;
+      }
+
+      // 3) SpecTree M=16 x 3 rounds (eager + capture + replay) + Sharded Top-20 + Commit + Post-Commit Parity
+      engine::TreeWindow tw;
+      tw.tokens = {cur1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+      tw.parent = {-1,   0, 1, 2, 3, 0, 5, 6, 1, 8,  0,  10, 2,  12, 5,  14};
+      std::vector<int32_t> am1(16), am2(16);
+      std::vector<engine::Top20Row> tk1(16), tk2(16);
+      std::vector<float> tr_l1(16 * static_cast<size_t>(V)), tr_l2(16 * static_cast<size_t>(V));
+      double max_tree_kl = 0.0;
+      double min_tree_cos = 1.0;
+      int tree_am_mm = 0;
+      int top20_mm = 0;
+      for (int round = 0; round < 3; ++round) {
+        eng1.evaluate_tree(tw, am1.data(), tr_l1.data(), tk1.data());
+        eng2.evaluate_tree(tw, am2.data(), tr_l2.data(), tk2.data());
+        for (int m = 0; m < 16; ++m) {
+          const float* row1 = tr_l1.data() + static_cast<size_t>(m) * V;
+          const float* row2 = tr_l2.data() + static_cast<size_t>(m) * V;
+          max_tree_kl = std::max(max_tree_kl, kl_divergence_logits(row1, row2, V));
+          std::vector<float> v1(row1, row1 + V), v2(row2, row2 + V);
+          min_tree_cos = std::min(min_tree_cos, cosine_similarity(v1, v2));
+          if (am1[static_cast<size_t>(m)] != am2[static_cast<size_t>(m)]) ++tree_am_mm;
+          for (int k = 0; k < 5; ++k) {
+            if (tk1[static_cast<size_t>(m)].ids[k] != tk2[static_cast<size_t>(m)].ids[k]) ++top20_mm;
+          }
+          // Exact self-consistency of TP=2 sharded argmax & Top-20 merge against TP=2 logits:
+          std::vector<std::pair<float, int32_t>> sorted_ref(static_cast<size_t>(V));
+          for (int i = 0; i < V; ++i) sorted_ref[static_cast<size_t>(i)] = {row2[i], i};
+          std::partial_sort(sorted_ref.begin(), sorted_ref.begin() + engine::Top20Row::kK, sorted_ref.end(),
+                            [](const auto& a, const auto& b) {
+                              return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                            });
+          if (am2[static_cast<size_t>(m)] != sorted_ref[0].second) ++shard_self_mm;
+          for (int k = 0; k < engine::Top20Row::kK; ++k) {
+            if (tk2[static_cast<size_t>(m)].ids[k] != sorted_ref[static_cast<size_t>(k)].second) ++shard_self_mm;
+          }
+        }
+        const std::array<int32_t, 3> acc = {0, 5, 6};
+        eng1.commit_tree_path(acc);
+        eng2.commit_tree_path(acc);
+        tw.tokens[0] = am1[6];
+      }
+      if (out_tree_logits) *out_tree_logits = tr_l2;
+
+      // 4) Verify DFlash tap buffers on BOTH Rank 0 AND Rank 1 match 1-GPU & are bit-exact identical across ranks!
+      const size_t tap_elems = 16ull * static_cast<size_t>(eng1.tap_concat_dim());
+      std::vector<uint16_t> h_tap1(tap_elems), h_tap2_r0(tap_elems), h_tap2_r1(tap_elems);
+      (void)cudaSetDevice(device);
+      (void)cudaMemcpy(h_tap1.data(), eng1.tap_buffer_bf16(), tap_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_tap2_r0.data(), eng2.tap_buffer_bf16_rank(0), tap_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      (void)cudaSetDevice(tp_peer_device);
+      (void)cudaMemcpy(h_tap2_r1.data(), eng2.tap_buffer_bf16_rank(1), tap_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      (void)cudaSetDevice(device);
+      int rank_tap_mm = 0;
+      for (size_t i = 0; i < tap_elems; ++i) {
+        if (h_tap2_r0[i] != h_tap2_r1[i]) ++rank_tap_mm;
+      }
+      std::vector<float> ft1(tap_elems), ft2(tap_elems);
+      for (size_t i = 0; i < tap_elems; ++i) {
+        uint32_t u1 = static_cast<uint32_t>(h_tap1[i]) << 16;
+        uint32_t u2 = static_cast<uint32_t>(h_tap2_r0[i]) << 16;
+        std::memcpy(&ft1[i], &u1, 4);
+        std::memcpy(&ft2[i], &u2, 4);
+      }
+      const double tap_cos = cosine_similarity(ft1, ft2);
+
+      const double min_logit_cos = std::min({pf_cos, min_dec_cos, min_tree_cos});
+      const bool ok_exact = (!exact_fp32) ||
+                            ((pf_n1 == pf_n2) && (pf_kl < 1e-6) && (max_dec_kl < 1e-6) && (max_tree_kl < 1e-6) &&
+                             (dec_am_mm == 0) && (tree_am_mm == 0) && (top20_mm == 0) &&
+                             (min_logit_cos > 0.99999) && (tap_cos > 0.999995));
+      const bool ok = ok_exact && (shard_self_mm == 0) && (rank_tap_mm == 0) &&
+                      (pf_kl < 1e-4) && (max_dec_kl < 1e-4) && (max_tree_kl < 1e-4) &&
+                      (min_logit_cos > 0.999) && (tap_cos > 0.9999) && (eng2.tp_world() == 2);
+      if (!ok) ++failures;
+      std::printf(" [%s] TP=2 (%d,%d %s) %-22s | pf_KL=%.1e dec_KL=%.1e tree_KL=%.1e | cos=%.5f self_mm=%d tap_cos=%.6f r0r1_mm=%d\n",
+                  ok ? "PASS" : "FAIL", device, tp_peer_device,
+                  eng2.tp_p2p_active() ? "NVLink/P2P" : "Host-LL8",
+                  label, pf_kl, max_dec_kl, max_tree_kl, min_logit_cos, shard_self_mm, tap_cos, rank_tap_mm);
+    };
+
+    const auto rw_muse_vtq = ref::make_synthetic_muse_glimmer_fitq(
+        4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::VTQ_T4), 16, true);
+    std::vector<float> tr_exact_p2p, tr_exact_host;
+    run_tp2_parity("Muse-VTQ_T4-Exact", rw_muse_vtq, tp_force_host, /*exact_fp32=*/true, &tr_exact_p2p);
+    std::vector<float> tr_p2p, tr_host;
+    run_tp2_parity("Muse-VTQ_T4-TC+Q8KV", rw_muse_vtq, tp_force_host, /*exact_fp32=*/false, &tr_p2p);
+    if (!tp_force_host) {
+      run_tp2_parity("Muse-VTQ_T4-Host-Exact", rw_muse_vtq, /*force_host=*/true, /*exact_fp32=*/true, &tr_exact_host);
+      float exact_max_diff = 0.0f;
+      double exact_kl = 0.0;
+      const int V_m = rw_muse_vtq.spec.n_vocab;
+      for (size_t i = 0; i < tr_exact_p2p.size() && i < tr_exact_host.size(); ++i) {
+        exact_max_diff = std::max(exact_max_diff, std::fabs(tr_exact_p2p[i] - tr_exact_host[i]));
+      }
+      for (int m = 0; m < 16; ++m) {
+        exact_kl = std::max(exact_kl, kl_divergence_logits(tr_exact_p2p.data() + static_cast<size_t>(m) * V_m,
+                                                           tr_exact_host.data() + static_cast<size_t>(m) * V_m, V_m));
+      }
+      const bool exact_link_ok = (tr_exact_p2p.size() == tr_exact_host.size()) && (exact_max_diff < 1e-4f) && (exact_kl < 1e-8);
+      if (!exact_link_ok) ++failures;
+      std::printf(" [%s] TP=2 Exact NVLink-LL16 vs Host-LL8 Comm Parity: max_diff=%.1e max_KL=%.1e\n",
+                  exact_link_ok ? "PASS" : "FAIL", exact_max_diff, exact_kl);
+
+      run_tp2_parity("Muse-VTQ_T4-Host-LL8", rw_muse_vtq, /*force_host=*/true, /*exact_fp32=*/false, &tr_host);
+      double tc_link_kl = 0.0;
+      for (int m = 0; m < 16; ++m) {
+        tc_link_kl = std::max(tc_link_kl, kl_divergence_logits(tr_p2p.data() + static_cast<size_t>(m) * V_m,
+                                                               tr_host.data() + static_cast<size_t>(m) * V_m, V_m));
+      }
+      const double tc_link_cos = cosine_similarity(tr_p2p, tr_host);
+      const bool tc_link_ok = (tr_p2p.size() == tr_host.size()) && (tc_link_kl < 1e-4) && (tc_link_cos > 0.9995);
+      if (!tc_link_ok) ++failures;
+      std::printf(" [%s] TP=2 TC+Q8KV NVLink-F16 vs Host-FP32 Comm Parity: max_KL=%.1e cos=%.6f\n",
+                  tc_link_ok ? "PASS" : "FAIL", tc_link_kl, tc_link_cos);
+    }
+
+    const auto rw_gemma_fq = ref::make_synthetic_gemma4_fitq(
+        4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 16, true);
+    run_tp2_parity("Gemma4-FITQ_T4-Exact", rw_gemma_fq, tp_force_host, /*exact_fp32=*/true);
+    run_tp2_parity("Gemma4-FITQ_T4-TC+Q8KV", rw_gemma_fq, tp_force_host, /*exact_fp32=*/false);
   }
 
   std::printf("================================================================================\n");

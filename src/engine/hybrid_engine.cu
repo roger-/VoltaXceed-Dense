@@ -1,4 +1,5 @@
 #include "engine/hybrid_engine.h"
+#include "engine/tp2_engine.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1702,7 +1703,8 @@ struct HybridDenseEngine::Impl {
               ls.rope_base, spec.rope_neox, ls.rope_proportional, spec.rms_eps, spec.norm_add_unit_offset,
               ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
               eff_d_positions, d_layer_slots, rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale,
-              q_prep_in, ld_qkv_in, ld_qkv_in);
+              q_prep_in, ld_qkv_in, ld_qkv_in,
+              ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx);
           pt1(3);  // QKVPrep+KVWrite
 
           pt0();
@@ -1723,7 +1725,8 @@ struct HybridDenseEngine::Impl {
               ls.rope_base, spec.rope_neox, ls.rope_proportional, spec.rms_eps, spec.norm_add_unit_offset,
               ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
               eff_d_positions, d_layer_slots, rt.d_k_cache, rt.d_v_cache,
-              nullptr, nullptr, q_prep_in, ld_qkv_in, ld_qkv_in);
+              nullptr, nullptr, q_prep_in, ld_qkv_in, ld_qkv_in,
+              ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx);
           pt1(3);
 
           pt0();
@@ -2150,23 +2153,47 @@ struct HybridDenseEngine::Impl {
 
 HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
                                      const plan::SplitPlan& split_plan,
-                                     const EngineConfig& cfg)
-    : impl_(std::make_unique<Impl>(weights, split_plan, cfg)) {}
+                                     const EngineConfig& cfg) {
+  if (cfg.tp_devices.size() == 2) {
+    tp2_impl_ = std::make_unique<Tp2Impl>(weights, split_plan, cfg);
+  } else {
+    if (cfg.tp_devices.size() > 2) {
+      vx::fail("HybridDenseEngine: only 1-GPU or 2-GPU TP=2 is currently supported (got {} devices)",
+               cfg.tp_devices.size());
+    }
+    EngineConfig eff;
+    eff.device = (cfg.tp_devices.size() == 1) ? cfg.tp_devices[0] : cfg.device;
+    eff.tp_force_host_link = cfg.tp_force_host_link;
+    eff.keep_full_head_on_rank0 = cfg.keep_full_head_on_rank0;
+    eff.max_context = cfg.max_context;
+    eff.cpu_threads = cfg.cpu_threads;
+    eff.exact_fp32_fitq = cfg.exact_fp32_fitq;
+    eff.allow_imma = cfg.allow_imma;
+    eff.force_wmma_fp16 = cfg.force_wmma_fp16;
+    eff.kv_int8_override = cfg.kv_int8_override;
+    eff.fast_bench_init = cfg.fast_bench_init;
+    eff.reserved_vram_after_engine = cfg.reserved_vram_after_engine;
+    impl_ = std::make_unique<Impl>(weights, split_plan, eff);
+  }
+}
 
 HybridDenseEngine::~HybridDenseEngine() = default;
 
 void HybridDenseEngine::reset_kv() {
+  if (tp2_impl_) { tp2_impl_->reset_kv(); return; }
   impl_->seq_len = 0;
   impl_->max_seq_since_reset = 0;
   impl_->last_tree_m = 0;
 }
 
 void HybridDenseEngine::truncate_kv(int new_seq_len) {
+  if (tp2_impl_) { tp2_impl_->truncate_kv(new_seq_len); return; }
   impl_->seq_len = std::clamp(new_seq_len, 0, impl_->seq_len);
   impl_->last_tree_m = 0;
 }
 
 bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const {
+  if (tp2_impl_) return tp2_impl_->can_reuse_kv_prefix(prefix_len);
   if (prefix_len <= 0 || prefix_len > impl_->seq_len || prefix_len >= impl_->cfg.max_context) {
     return false;
   }
@@ -2181,16 +2208,21 @@ bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const {
   return true;
 }
 
-int HybridDenseEngine::device_id() const { return impl_->cfg.device; }
-int HybridDenseEngine::seq_len() const { return impl_->seq_len; }
-bool HybridDenseEngine::uses_int8_kv() const { return impl_->kv_int8; }
-const model::DenseModelSpec& HybridDenseEngine::spec() const { return impl_->spec; }
-const plan::SplitPlan& HybridDenseEngine::split_plan() const { return impl_->plan; }
-const EngineStats& HybridDenseEngine::stats() const { return impl_->stats; }
+int HybridDenseEngine::device_id() const { return tp2_impl_ ? tp2_impl_->device_id() : impl_->cfg.device; }
+int HybridDenseEngine::tp_peer_device() const { return tp2_impl_ ? tp2_impl_->peer_device_id() : -1; }
+int HybridDenseEngine::tp_world() const { return tp2_impl_ ? 2 : 1; }
+bool HybridDenseEngine::tp_p2p_active() const { return tp2_impl_ ? tp2_impl_->p2p_active() : false; }
+DualRankExecutor* HybridDenseEngine::tp2_executor() const { return tp2_impl_ ? tp2_impl_->executor() : nullptr; }
+int HybridDenseEngine::seq_len() const { return tp2_impl_ ? tp2_impl_->seq_len() : impl_->seq_len; }
+bool HybridDenseEngine::uses_int8_kv() const { return tp2_impl_ ? tp2_impl_->uses_int8_kv() : impl_->kv_int8; }
+const model::DenseModelSpec& HybridDenseEngine::spec() const { return tp2_impl_ ? tp2_impl_->spec() : impl_->spec; }
+const plan::SplitPlan& HybridDenseEngine::split_plan() const { return tp2_impl_ ? tp2_impl_->split_plan() : impl_->plan; }
+const EngineStats& HybridDenseEngine::stats() const { return tp2_impl_ ? tp2_impl_->stats() : impl_->stats; }
 
 int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                                    float* last_logits_out,
                                    std::span<const MultimodalEmbedSpan> mm_spans) {
+  if (tp2_impl_) return tp2_impl_->prefill(prompt_tokens, last_logits_out, mm_spans);
   if (prompt_tokens.empty()) vx::fail("HybridDenseEngine::prefill: empty prompt");
   AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const auto t0 = std::chrono::steady_clock::now();
@@ -2291,6 +2323,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 }
 
 int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out) {
+  if (tp2_impl_) return tp2_impl_->decode_one(token_id, logits_out);
   AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   impl_->check_kv_capacity(impl_->seq_len + 1, "decode_one");
   const auto t0 = std::chrono::steady_clock::now();
@@ -2322,6 +2355,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
                                       int32_t* argmax_per_node,
                                       float* logits_out,
                                       Top20Row* top20_out) {
+  if (tp2_impl_) { tp2_impl_->evaluate_tree(tree, argmax_per_node, logits_out, top20_out); return; }
   AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const int M = static_cast<int>(tree.tokens.size());
   if (M <= 0 || M > kMaxSpecWindow) {
@@ -2405,6 +2439,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
 }
 
 void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes) {
+  if (tp2_impl_) { tp2_impl_->commit_tree_path(accepted_nodes); return; }
   if (accepted_nodes.empty()) return;
   AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const int K = static_cast<int>(accepted_nodes.size());
@@ -2435,6 +2470,7 @@ void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes
 
 void HybridDenseEngine::configure_target_taps(std::span<const int32_t> layer_ids,
                                               PrefillTapCallback on_prefill_chunk) {
+  if (tp2_impl_) { tp2_impl_->configure_target_taps(layer_ids, std::move(on_prefill_chunk)); return; }
   AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const bool same_layers =
       (layer_ids.size() == impl_->tap_layer_ids.size()) &&
@@ -2465,14 +2501,20 @@ void HybridDenseEngine::configure_target_taps(std::span<const int32_t> layer_ids
 }
 
 const uint16_t* HybridDenseEngine::tap_buffer_bf16() const {
-  return impl_->d_tap_bf16;
+  return tp2_impl_ ? tp2_impl_->tap_buffer_bf16() : impl_->d_tap_bf16;
+}
+
+const uint16_t* HybridDenseEngine::tap_buffer_bf16_rank(int rank) const {
+  if (tp2_impl_) return tp2_impl_->tap_buffer_bf16_rank(rank);
+  return (rank == 0) ? impl_->d_tap_bf16 : nullptr;
 }
 
 int HybridDenseEngine::tap_concat_dim() const {
-  return static_cast<int>(impl_->tap_layer_ids.size()) * impl_->spec.n_embd;
+  return tp2_impl_ ? tp2_impl_->tap_concat_dim() : (static_cast<int>(impl_->tap_layer_ids.size()) * impl_->spec.n_embd);
 }
 
 SharedHeadView HybridDenseEngine::shared_output_head() const {
+  if (tp2_impl_) return tp2_impl_->shared_output_head();
   SharedHeadView v;
   v.d_weight = impl_->d_output_head;
   v.type = impl_->head_type;
@@ -2480,10 +2522,19 @@ SharedHeadView HybridDenseEngine::shared_output_head() const {
   v.n_vocab = impl_->spec.n_vocab;
   v.n_embd = impl_->spec.n_embd;
   v.fitq_sp = impl_->head_is_sp;
+  v.vocab_offset = 0;
+  v.local_rows = impl_->spec.n_vocab;
   return v;
 }
 
+SharedHeadView HybridDenseEngine::shared_output_head_shard(int rank) const {
+  if (tp2_impl_) return tp2_impl_->shared_output_head_shard(rank);
+  if (rank != 0) vx::fail("HybridDenseEngine::shared_output_head_shard: rank {} invalid on single-GPU engine", rank);
+  return shared_output_head();
+}
+
 void HybridDenseEngine::dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const {
+  if (tp2_impl_) { tp2_impl_->dequant_token_embedding(token_id, out_f32, scale); return; }
   if (token_id < 0 || token_id >= impl_->spec.n_vocab) {
     vx::fail("HybridDenseEngine::dequant_token_embedding: token_id {} out of [0, {})", token_id, impl_->spec.n_vocab);
   }

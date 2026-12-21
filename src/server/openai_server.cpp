@@ -881,6 +881,9 @@ std::vector<PromptSegment> build_chat_segments(model::Family family,
     push_seg(segs, "<|im_end|>\n", true);
   }
   push_seg(segs, "<|im_start|>assistant\n", true);
+  if (family == model::Family::Qwen && !enable_thinking) {
+    push_seg(segs, "<think>\n\n</think>\n\n", true);
+  }
   return segs;
 }
 
