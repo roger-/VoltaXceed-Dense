@@ -39,6 +39,21 @@ Volta 네이티브 **`VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** 및 **`F
 | **`All-VTQ_T3P5` (`3.625 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw) | **`11.77 GiB`** | **`18.93 dB`** | **V100 16GB 풀-VRAM + 비전** — `30B + DF2 + 50L 비전 VTQ_T5` (`651 MiB` 여유, **`146.9 tok/s`** VLM) |
 | **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **2× V100-16GB NVLink (`11.1 GiB/GPU`, 오프로드 `0%`, `349.0 tok/s`)** & V100 32GB — 준무손실 품질 |
 
+### 멀티 모델 Dense `VTQ` 스위트 (공식 원본 & 비검열)
+
+모든 저장소에 `VTQ_T4` `DFlash` / `Companion` 투기 드래프터와 `SHA256SUMS.txt`가 번들되어 있습니다. `Llama-3.3-70B` 변환본에는 `tools/vtq128/convert_hf_dense_vtq.py`의 **Constant-RMS Norm Absorption**이 적용되어 Layer 0~5의 `37.48×` 프리놈 아웃라이어를 양자화 전 FP32 수학적 동치 변환(FP32 반올림 오차 범위 내)으로 가중치에 흡수(Layer 0 SQNR `+36.8 dB` 복구)했습니다.
+
+| 모델군 | 변형 | 허깅페이스 저장소 | 주요 용량 및 번들 드래프터 | 단일 `V100` 실측 무손실 `T=0.0` (`sparkDash` EN / KO, Best-of-3) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Gemma 4 12B** | 공식 원본 | [`karwin7664/VX-Gemma-4-12B-it-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-12B-it-VTQ) | `VTQ_T4` `5.73 GiB` · `VTQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **V100 16GB 풀-VRAM**: AR `72.51` · EN Struct **`434.05`** (`10.20`) · EN Code **`358.98`** (`8.50`) · KO Struct **`430.72`** · KO Code **`314.10 tok/s`** |
+| **Gemma 4 12B** | 비검열 (Heretic) | [`karwin7664/VX-Gemma-4-12B-it-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-12B-it-Uncensored-VTQ) | `VTQ_T4` `5.73 GiB` · `VTQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **V100 16GB 풀-VRAM**: AR `73.18` · EN Struct **`436.39`** (`10.20`) · EN Code **`326.27`** (`7.73`) · KO Struct **`490.60`** · KO JSON **`331.85 tok/s`** |
+| **Gemma 4 31B** | 공식 원본 | [`karwin7664/VX-Gemma-4-31B-it-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-VTQ) | 혼합 `VTQ_T3/T3P5` `12.05 GiB` · `VTQ_T4` `14.76 GiB` + `DFlash` `756 MiB` | **V100 16GB 풀-VRAM**: AR `30.52` · EN Struct **`236.06`** (`13.42`) · EN Code **`128.13`** (`7.50`) · KO Code **`142.71`** (`8.50`) `tok/s` |
+| **Gemma 4 31B** | 비검열 (Heretic) | [`karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) | 혼합 `VTQ_T3/T3P5` `12.05 GiB` · `VTQ_T4` `14.76 GiB` + `DFlash` `756 MiB` | **V100 16GB 풀-VRAM**: AR `30.52` · EN Struct **`235.60`** (`13.42`) · EN Code **`149.99`** (`8.79`) · KO Struct **`247.69`** · KO Code **`166.87 tok/s`** |
+| **Qwen3-32B** | 공식 원본 | [`karwin7664/VX-Qwen3-32B-VTQ`](https://huggingface.co/karwin7664/VX-Qwen3-32B-VTQ) | `VTQ_T3` `12.46 GiB` · `VTQ_T4` `15.74 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | **V100 32GB (`VTQ_T4`) / 16GB (`VTQ_T3`)**: AR `32.48` · EN Struct **`221.80`** (`11.59`) · EN Code **`131.98`** (`VTQ_T3`: **`149.78`**) · KO Code **`146.70 tok/s`** |
+| **Qwen3-32B** | 비검열 (Abliterated) | [`karwin7664/VX-Qwen3-32B-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) | `VTQ_T3` `12.46 GiB` · `VTQ_T4` `15.74 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | **V100 16GB 풀-VRAM (`VTQ_T3`)**: AR `33.88` · EN Code **`184.41`** (`9.44`) · EN Struct **`172.92`** (`8.79`) · KO Code **`147.08 tok/s`** |
+| **Llama-3.3-70B** | 공식 원본 | [`karwin7664/VX-Llama-3.3-70B-Instruct-VTQ`](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-VTQ) | `VTQ_T3` `26.63 GiB` · `VTQ_T4` `33.89 GiB` + `Llama-3.2-1B` `615 MiB` | **V100 32GB 풀-VRAM (스필 `0%`)**: AR `15.46` · EN Struct **`63.35`** (`6.89`) · EN JSON **`62.39`** (`7.08`) · KO JSON **`61.59`** · KO Code **`51.99`** (`T=0.7` EN Code **`48.50 tok/s`**) |
+| **Llama-3.3-70B** | 비검열 (Abliterated) | [`karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) | `VTQ_T3` `26.63 GiB` · `VTQ_T4` `33.89 GiB` + `Llama-3.2-1B` `615 MiB` | **V100 32GB 풀-VRAM (스필 `0%`)**: AR `15.41` · EN Struct **`63.36`** (`6.89`) · EN Code **`49.44`** (`5.61`) · EN JSON **`61.23`** · KO JSON **`60.84`** (`T=0.7` EN Code **`45.98 tok/s`**) |
+
 ---
 
 ## 빠른 시작
