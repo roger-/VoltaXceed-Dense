@@ -440,11 +440,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
   }
 
-  // Reserve Vision Encoder (--mmproj) weights + activation peak before Static FFN claims remaining VRAM.
+  // Reserve mandatory Vision Encoder (--mmproj) weights + activation headroom before Static FFN claims remaining VRAM.
+  // Never silently shrink the mandatory reserve below what VisionEncoder requires (prevents runtime image-encode OOM).
   if (p.mmproj_vram_bytes > 0) {
     if (!consume_vram(p.mmproj_vram_bytes)) {
-      p.mmproj_vram_bytes = rem_vram;
-      rem_vram = 0;
+      vx::fail(
+          "dense_planner: insufficient VRAM for mandatory vision reserve ({:.1f} MiB required, {:.1f} MiB remaining; "
+          "reduce --ctx, disable --drafter, use --kv-q8, or omit --mmproj)",
+          p.mmproj_vram_bytes / 1048576.0, rem_vram / 1048576.0);
     }
   }
 

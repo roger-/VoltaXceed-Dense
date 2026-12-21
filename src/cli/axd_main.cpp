@@ -83,7 +83,7 @@ axd::plan::VisionVramBudget estimate_mmproj_vram_budget(const std::string& mmpro
     return axd::plan::estimate_vision_vram_budget(static_cast<uint64_t>(mm_sz), vision_mode, explicit_vram_layers);
   }
   constexpr uint64_t kFallbackAct = 512ull * 1024 * 1024;
-  return axd::plan::VisionVramBudget{kFallbackAct, 0, kFallbackAct};
+  return axd::plan::VisionVramBudget{kFallbackAct, 0, 0, kFallbackAct};
 }
 
 #if defined(AXD_HAVE_CUDA)

@@ -180,6 +180,48 @@ void test_gemma4_31b_anatomy_and_planner() {
                  "Offloading V100 All-VTQ_T5 + vision preserves >= 640 MiB even under --vram-margin-mb 0");
     }
 
+    // Codex R3 P1-2 Regression: On low-VRAM GPUs (e.g. 8 GiB RTX 3070) where mandatory vision reserve
+    // (~679.6 MiB for All-VTQ_T5 + DFlash + 1.15 GiB mmproj) cannot fit after KV/workspace/drafter/attention,
+    // build_split_plan MUST fail explicitly instead of silently shrinking mmproj_vram_bytes below required headroom!
+    {
+      const auto rtx3070_hw = axd::plan::make_preset_card("rtx3070-8g");
+      for (auto vmode : {axd::vision::VisionOffloadMode::Stream, axd::vision::VisionOffloadMode::Auto}) {
+        const auto vb8 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, vmode);
+        struct LowVramCase {
+          int ctx;
+          bool kv_q8;
+          int64_t margin_mb;
+        };
+        const LowVramCase cases[] = {
+            {32768, true, -1},   // default WDDM margin: rem_vram < 679.6 MiB
+            {32768, false, -1},  // FP16 KV: rem_vram ~383 MiB < 679.6 MiB
+            {65536, true, -1},   // 64K Q8 KV: rem_vram ~417 MiB < 679.6 MiB
+            {98304, false, 0},   // 96K FP16 KV even at margin=0: rem_vram ~383 MiB < 679.6 MiB
+        };
+        for (const auto& tc : cases) {
+          axd::plan::PlanOptions o8;
+          o8.max_context = tc.ctx;
+          o8.kv_fp8_or_q8 = tc.kv_q8;
+          o8.vram_margin_mb_override = tc.margin_mb;
+          o8.spec_window_m = 16;
+          o8.drafter_vram_bytes = 1663ull * 1024 * 1024;
+          o8.mmproj_vram_bytes = vb8.mandatory_vram_bytes;
+          o8.mmproj_optional_vram_bytes = vb8.optional_vram_bytes;
+          o8.mmproj_offload_activation_bytes = vb8.offload_activation_bytes;
+          bool threw_vram = false;
+          std::string err_msg;
+          try {
+            (void)axd::plan::build_split_plan(muse_vtq5, rtx3070_hw, o8);
+          } catch (const std::exception& e) {
+            threw_vram = true;
+            err_msg = e.what();
+          }
+          AXD_EXPECT(threw_vram && err_msg.find("mandatory vision reserve") != std::string::npos,
+                     "Low-VRAM RTX 3070 8 GiB offloading config fails explicitly instead of shrinking mandatory vision reserve");
+        }
+      }
+    }
+
     const auto vb_0 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 0);
     const auto vb_25 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 25);
     const auto vb_50 = axd::plan::estimate_vision_vram_budget(mmproj_vtq5_bytes, axd::vision::VisionOffloadMode::Auto, 50);
