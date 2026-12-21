@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(VoltaXceedDense VERSION 0.1.2 LANGUAGES CXX)
+project(VoltaXceedDense VERSION 0.1.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,7 +38,7 @@ else()
   endif()
 endif()
 
-set(_VXD_BUILD_ID "0.1.2-sm70")
+set(_VXD_BUILD_ID "0.1.3-sm70")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_VXD_BUILD_ID}\""
@@ -111,6 +111,7 @@ if(VXD_CUDA)
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
     src/engine/hybrid_engine.cu
+    src/engine/tp2_engine.cu
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
@@ -118,6 +119,9 @@ if(VXD_CUDA)
     src/cli/axd_kcheck.cu
   )
   target_compile_definitions(vxdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
+  if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
+    target_compile_definitions(vxdcuda PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\"${CUDAToolkit_LIBRARY_DIR}\"")
+  endif()
   target_include_directories(vxdcuda PUBLIC src)
   target_link_libraries(vxdcuda PUBLIC vxdhost CUDA::cudart_static)
   target_link_libraries(vxdhost PUBLIC CUDA::cudart_static)
@@ -137,6 +141,9 @@ endif()
 add_executable(vxd src/cli/axd_main.cpp)
 if(VXD_CUDA)
   target_link_libraries(vxd PRIVATE vxdcuda vxdhost vxdcuda)
+  if(UNIX AND DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
+    set_target_properties(vxd PROPERTIES BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+  endif()
 else()
   target_link_libraries(vxd PRIVATE vxdhost)
 endif()

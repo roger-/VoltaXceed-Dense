@@ -137,13 +137,15 @@ bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
 
 // Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`).
 // For `MuseGlimmer`, `reasoning_effort` accepts `"auto"`, `"low"` (8), `"medium"` (32), `"high"` (256), `"xhigh"` (512), or `"none"` (0 / direct `to=user`).
+// For `Qwen`, pass `arch_str` (e.g. `"qwen3"` vs `"qwen2"`) so `<think>\n\n</think>\n\n` is only emitted for Qwen3 thinking-capable architectures.
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  bool enable_thinking = false,
                                  std::string_view reasoning_effort = "",
                                  const std::vector<ToolDef>& tools = {},
                                  std::string_view tool_choice = "auto",
-                                 bool force_direct_user_prefill = false);
+                                 bool force_direct_user_prefill = false,
+                                 std::string_view arch_str = "");
 
 // Injection-safe chat message tokenizer: encodes control framing with `parse_special = true` and untrusted
 // message bodies with `parse_special = false` (preventing special-token & image-sentinel forgery across all families).
@@ -154,7 +156,8 @@ std::vector<int32_t> encode_chat_messages(const tok::Tokenizer& tok,
                                           std::string_view reasoning_effort = "",
                                           const std::vector<ToolDef>& tools = {},
                                           std::string_view tool_choice = "auto",
-                                          bool force_direct_user_prefill = false);
+                                          bool force_direct_user_prefill = false,
+                                          std::string_view arch_str = "");
 
 // Parses Muse-Glimmer 1.5 ATEM `<atem:function_calls><atem:invoke name="..."><atem:parameter ...>` blocks
 // (and raw JSON object fallback under `to=<tool_name>`) into OpenAI `ToolCall` records.

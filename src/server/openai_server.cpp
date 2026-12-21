@@ -532,13 +532,18 @@ std::string unescape_xml_attr(std::string_view s) {
   return o;
 }
 
+bool is_qwen3_thinking_arch(std::string_view arch_str) {
+  return arch_str == "qwen3" || arch_str.starts_with("qwen3");
+}
+
 std::vector<PromptSegment> build_chat_segments(model::Family family,
                                                const std::vector<ChatMessage>& messages,
                                                bool enable_thinking,
                                                std::string_view reasoning_effort,
                                                const std::vector<ToolDef>& tools,
                                                std::string_view tool_choice,
-                                               bool force_direct_user_prefill) {
+                                               bool force_direct_user_prefill,
+                                               bool emit_qwen_nothink_prefix) {
   std::vector<PromptSegment> segs;
   const bool active_tools = !tools.empty() && tool_choice != "none";
 
@@ -881,6 +886,9 @@ std::vector<PromptSegment> build_chat_segments(model::Family family,
     push_seg(segs, "<|im_end|>\n", true);
   }
   push_seg(segs, "<|im_start|>assistant\n", true);
+  if (family == model::Family::Qwen && !enable_thinking && emit_qwen_nothink_prefix) {
+    push_seg(segs, "<think>\n\n</think>\n\n", true);
+  }
   return segs;
 }
 
@@ -1283,9 +1291,12 @@ std::string format_chat_messages(model::Family family,
                                  std::string_view reasoning_effort,
                                  const std::vector<ToolDef>& tools,
                                  std::string_view tool_choice,
-                                 bool force_direct_user_prefill) {
+                                 bool force_direct_user_prefill,
+                                 std::string_view arch_str) {
+  const bool emit_qwen_nothink = (family == model::Family::Qwen) && is_qwen3_thinking_arch(arch_str);
   const auto segs = build_chat_segments(
-      family, messages, enable_thinking, reasoning_effort, tools, tool_choice, force_direct_user_prefill);
+      family, messages, enable_thinking, reasoning_effort, tools, tool_choice,
+      force_direct_user_prefill, emit_qwen_nothink);
   size_t total = 0;
   for (const auto& seg : segs) total += seg.text.size();
   std::string out;
@@ -1301,9 +1312,16 @@ std::vector<int32_t> encode_chat_messages(const tok::Tokenizer& tok,
                                           std::string_view reasoning_effort,
                                           const std::vector<ToolDef>& tools,
                                           std::string_view tool_choice,
-                                          bool force_direct_user_prefill) {
+                                          bool force_direct_user_prefill,
+                                          std::string_view arch_str) {
+  const bool emit_qwen_nothink =
+      (family == model::Family::Qwen) &&
+      (is_qwen3_thinking_arch(arch_str) ||
+       (arch_str.empty() && tok.find_special_token_id("<think>") >= 0 &&
+        tok.find_special_token_id("</think>") >= 0));
   const auto segs = build_chat_segments(
-      family, messages, enable_thinking, reasoning_effort, tools, tool_choice, force_direct_user_prefill);
+      family, messages, enable_thinking, reasoning_effort, tools, tool_choice,
+      force_direct_user_prefill, emit_qwen_nothink);
   std::vector<int32_t> out;
   const bool strip_extra_bos = tok.add_bos_default() && tok.bos_id() >= 0;
   bool emitted_first = false;
@@ -3629,7 +3647,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
 
   const std::vector<int32_t> raw_prompt_ids = encode_chat_messages(
       tok_, target_.spec().family, messages, enable_thinking, reasoning_effort,
-      tools, tool_choice, /*force_direct_user_prefill=*/has_json_schema);
+      tools, tool_choice, /*force_direct_user_prefill=*/has_json_schema, target_.spec().arch_str);
   if (raw_prompt_ids.empty()) {
     send_json_error(csock, 400, "Bad Request", "Encoded prompt is empty", cors_origin);
     return;

@@ -11,6 +11,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "core/error.h"
 #include "spec/adaptive_relax.h"
 #include "spec/prose.h"
@@ -128,26 +132,124 @@ inline double clamp_prob_d(double p) {
   return std::isfinite(p) ? std::clamp(p, 1e-6, 1.0) : 1e-6;
 }
 
-void softmax_temp(const float* logits, int V, float temp, std::vector<float>& probs) {
-  probs.resize(static_cast<size_t>(V));
-  const float inv_t = 1.0f / std::max(1e-5f, temp);
+#if defined(__AVX2__)
+// Exact-precision (< 2 ULP) 8-wide AVX2 Cephes `expf(x)` for `x <= 0` (softmax shifts by `max`!).
+static inline __m256 avx2_expf_neg(__m256 x) {
+  const __m256 v_min = _mm256_set1_ps(-87.33654475f);
+  const __m256 mask = _mm256_cmp_ps(x, v_min, _CMP_GE_OQ);
+  const __m256 xc = _mm256_max_ps(x, v_min);
+  const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+  const __m256 k = _mm256_round_ps(_mm256_mul_ps(xc, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+  const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+#if defined(__FMA__)
+  __m256 r = _mm256_fnmadd_ps(k, ln2_hi, xc);
+  r = _mm256_fnmadd_ps(k, ln2_lo, r);
+  __m256 p = _mm256_set1_ps(1.38888889e-3f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.33333333e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.16666667e-2f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.66666667e-1f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.00000000e-1f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+#else
+  __m256 r = _mm256_sub_ps(_mm256_sub_ps(xc, _mm256_mul_ps(k, ln2_hi)), _mm256_mul_ps(k, ln2_lo));
+  __m256 p = _mm256_set1_ps(1.38888889e-3f);
+  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(8.33333333e-3f));
+  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(4.16666667e-2f));
+  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.66666667e-1f));
+  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(5.00000000e-1f));
+  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0f));
+  p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.0f));
+#endif
+  const __m256i ik = _mm256_cvtps_epi32(k);
+  const __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ik, _mm256_set1_epi32(127)), 23));
+  return _mm256_and_ps(_mm256_mul_ps(p, pow2k), mask);
+}
+#endif
+
+// Read-only AVX2 softmax partition normalizer (`max` + `Z = sum exp(z*inv_t - mx)` with ZERO RAM writes!).
+void softmax_stats_temp(const float* logits, int V, float inv_t, float& out_mx, double& out_sum) {
   float mx = -1e38f;
-  for (int i = 0; i < V; ++i) {
+  int i = 0;
+#if defined(__AVX2__)
+  const __m256 v_inv_t = _mm256_set1_ps(inv_t);
+  const __m256 v_cut = _mm256_set1_ps(-1e30f);
+  const __m256 v_ninf = _mm256_set1_ps(-1e38f);
+  __m256 vmax = v_ninf;
+  for (; i + 8 <= V; i += 8) {
+    const __m256 z = _mm256_loadu_ps(logits + i);
+    const __m256 valid = _mm256_cmp_ps(z, v_cut, _CMP_GT_OQ);
+    const __m256 zs = _mm256_blendv_ps(v_ninf, _mm256_mul_ps(z, v_inv_t), valid);
+    vmax = _mm256_max_ps(vmax, zs);
+  }
+  alignas(32) float tmp_mx[8];
+  _mm256_store_ps(tmp_mx, vmax);
+  for (int k = 0; k < 8; ++k) mx = std::max(mx, tmp_mx[k]);
+#endif
+  for (; i < V; ++i) {
     if (logits[i] > -1e30f) mx = std::max(mx, logits[i] * inv_t);
   }
   if (mx <= -1e30f) mx = 0.0f;
+
   double sum = 0.0;
-  for (int i = 0; i < V; ++i) {
+  i = 0;
+#if defined(__AVX2__)
+  const __m256 v_mx = _mm256_set1_ps(mx);
+  __m256d dsum0 = _mm256_setzero_pd();
+  __m256d dsum1 = _mm256_setzero_pd();
+  for (; i + 8 <= V; i += 8) {
+    const __m256 z = _mm256_loadu_ps(logits + i);
+    const __m256 valid = _mm256_cmp_ps(z, v_cut, _CMP_GT_OQ);
+    const __m256 x = _mm256_sub_ps(_mm256_mul_ps(z, v_inv_t), v_mx);
+    const __m256 ev = _mm256_and_ps(avx2_expf_neg(x), valid);
+    dsum0 = _mm256_add_pd(dsum0, _mm256_cvtps_pd(_mm256_castps256_ps128(ev)));
+    dsum1 = _mm256_add_pd(dsum1, _mm256_cvtps_pd(_mm256_extractf128_ps(ev, 1)));
+  }
+  alignas(32) double tmp_s[4];
+  _mm256_store_pd(tmp_s, _mm256_add_pd(dsum0, dsum1));
+  sum = tmp_s[0] + tmp_s[1] + tmp_s[2] + tmp_s[3];
+#endif
+  for (; i < V; ++i) {
+    if (logits[i] > -1e30f) sum += static_cast<double>(std::exp(logits[i] * inv_t - mx));
+  }
+  out_mx = mx;
+  out_sum = sum;
+}
+
+void softmax_materialize_from_stats(const float* logits, int V, float inv_t, float mx, double sum,
+                                    std::vector<float>& probs) {
+  probs.resize(static_cast<size_t>(V));
+  const float inv_s = static_cast<float>(1.0 / std::max(1e-30, sum));
+  int i = 0;
+#if defined(__AVX2__)
+  const __m256 v_inv_t = _mm256_set1_ps(inv_t);
+  const __m256 v_cut = _mm256_set1_ps(-1e30f);
+  const __m256 v_mx = _mm256_set1_ps(mx);
+  const __m256 v_inv_s = _mm256_set1_ps(inv_s);
+  for (; i + 8 <= V; i += 8) {
+    const __m256 z = _mm256_loadu_ps(logits + i);
+    const __m256 valid = _mm256_cmp_ps(z, v_cut, _CMP_GT_OQ);
+    const __m256 x = _mm256_sub_ps(_mm256_mul_ps(z, v_inv_t), v_mx);
+    const __m256 p = _mm256_mul_ps(_mm256_and_ps(avx2_expf_neg(x), valid), v_inv_s);
+    _mm256_storeu_ps(probs.data() + i, p);
+  }
+#endif
+  for (; i < V; ++i) {
     if (logits[i] <= -1e30f) {
       probs[static_cast<size_t>(i)] = 0.0f;
     } else {
-      const float e = std::exp(logits[i] * inv_t - mx);
-      probs[static_cast<size_t>(i)] = e;
-      sum += e;
+      probs[static_cast<size_t>(i)] = std::exp(logits[i] * inv_t - mx) * inv_s;
     }
   }
-  const float inv_s = static_cast<float>(1.0 / std::max(1e-30, sum));
-  for (int i = 0; i < V; ++i) probs[static_cast<size_t>(i)] *= inv_s;
+}
+
+void softmax_temp(const float* logits, int V, float temp, std::vector<float>& probs) {
+  const float inv_t = 1.0f / std::max(1e-5f, temp);
+  float mx = 0.0f;
+  double sum = 0.0;
+  softmax_stats_temp(logits, V, inv_t, mx, sum);
+  softmax_materialize_from_stats(logits, V, inv_t, mx, sum, probs);
 }
 
 int32_t sample_categorical(const std::vector<float>& probs, std::mt19937_64& rng) {
@@ -779,16 +881,10 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
   std::vector<float> p_rem;
 
   int cur_node = 0;
+  const bool has_filters = (sampling && sampling->has_prob_filters());
+  const float inv_t = 1.0f / std::max(1e-5f, temperature);
   while (true) {
     const float* node_logits = target_logits + static_cast<size_t>(cur_node) * V;
-    if (sampling && sampling->has_prob_filters()) {
-      SamplingParams eff = *sampling;
-      eff.temperature = temperature;
-      build_sampling_probs(node_logits, V, eff, p_orig);
-    } else {
-      softmax_temp(node_logits, V, temperature, p_orig);
-    }
-    p_rem = p_orig;
 
     // Collect children of `cur_node`: at most 1 stochastic child tested first, followed by deterministic children.
     int stoch_child = -1;
@@ -805,10 +901,17 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
     int accepted_child = -1;
     bool resid_valid = true;
 
-    if (stoch_child >= 0) {
+    if (!has_filters && stoch_child >= 0) {
+      // Lossless Zero-Write Fast Path: compute exact AVX2 `(mx, Z)` read-only (0 RAM writes!) and test acceptance;
+      // materialize `p_orig` / `p_rem` ONLY on rejection (<= 1 node per round instead of all accepted nodes!).
+      float mx = 0.0f;
+      double z_sum = 0.0;
+      softmax_stats_temp(node_logits, V, inv_t, mx, z_sum);
+
       const int step = node_stoch_step[stoch_child];
       const int32_t cand = tree.tokens[static_cast<size_t>(stoch_child)];
-      const float pt = (cand >= 0 && cand < V) ? p_rem[static_cast<size_t>(cand)] : 0.0f;
+      const float zc = (cand >= 0 && cand < V) ? node_logits[cand] : -1e38f;
+      const float pt = (zc > -1e30f) ? static_cast<float>(std::exp(zc * inv_t - mx) / std::max(1e-30, z_sum)) : 0.0f;
       float qd = 1.0f;
       if (sparse_ids && sparse_probs && sel_top_k > 0) {
         qd = 0.0f;
@@ -823,6 +926,8 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
       if (qd <= 0.0f ? (pt > 0.0f) : (u01(rng) * static_cast<double>(qd) < static_cast<double>(pt))) {
         accepted_child = stoch_child;
       } else {
+        softmax_materialize_from_stats(node_logits, V, inv_t, mx, z_sum, p_orig);
+        p_rem = p_orig;
         if (sparse_ids && sparse_probs && sel_top_k > 0) {
           const size_t sb = static_cast<size_t>(step) * sel_top_k;
           resid_valid = subtract_sparse_q_and_normalize(p_rem, sparse_ids + sb, sparse_probs + sb, sel_top_k, V);
@@ -832,12 +937,50 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
           resid_valid = zero_point_and_normalize(p_rem, cand, V);
         }
       }
-    } else if (early_reject_leaf_node == cur_node && early_reject_step >= 0 &&
-               sparse_ids && sparse_probs && sel_top_k > 0) {
-      // Stochastic draft from q_{early_reject_step} was already rejected (e.g., grammar-blocked with p(d) == 0).
-      // Subtract q BEFORE testing any deterministic backup children OR sampling the bonus token to preserve KL == 0!
-      const size_t sb = static_cast<size_t>(early_reject_step) * sel_top_k;
-      resid_valid = subtract_sparse_q_and_normalize(p_rem, sparse_ids + sb, sparse_probs + sb, sel_top_k, V);
+    } else {
+      if (has_filters) {
+        SamplingParams eff = *sampling;
+        eff.temperature = temperature;
+        build_sampling_probs(node_logits, V, eff, p_orig);
+      } else {
+        softmax_temp(node_logits, V, temperature, p_orig);
+      }
+      p_rem = p_orig;
+
+      if (stoch_child >= 0) {
+        const int step = node_stoch_step[stoch_child];
+        const int32_t cand = tree.tokens[static_cast<size_t>(stoch_child)];
+        const float pt = (cand >= 0 && cand < V) ? p_rem[static_cast<size_t>(cand)] : 0.0f;
+        float qd = 1.0f;
+        if (sparse_ids && sparse_probs && sel_top_k > 0) {
+          qd = 0.0f;
+          const size_t sb = static_cast<size_t>(step) * sel_top_k;
+          for (int j = 0; j < sel_top_k; ++j) {
+            if (sparse_ids[sb + j] == cand) qd += sparse_probs[sb + j];
+          }
+        } else if (dense_chain_probs) {
+          qd = std::max(1e-12f, dense_chain_probs[static_cast<size_t>(step) * V + cand]);
+        }
+
+        if (qd <= 0.0f ? (pt > 0.0f) : (u01(rng) * static_cast<double>(qd) < static_cast<double>(pt))) {
+          accepted_child = stoch_child;
+        } else {
+          if (sparse_ids && sparse_probs && sel_top_k > 0) {
+            const size_t sb = static_cast<size_t>(step) * sel_top_k;
+            resid_valid = subtract_sparse_q_and_normalize(p_rem, sparse_ids + sb, sparse_probs + sb, sel_top_k, V);
+          } else if (dense_chain_probs) {
+            resid_valid = subtract_dense_q_and_normalize(p_rem, dense_chain_probs + static_cast<size_t>(step) * V, V);
+          } else {
+            resid_valid = zero_point_and_normalize(p_rem, cand, V);
+          }
+        }
+      } else if (early_reject_leaf_node == cur_node && early_reject_step >= 0 &&
+                 sparse_ids && sparse_probs && sel_top_k > 0) {
+        // Stochastic draft from q_{early_reject_step} was already rejected (e.g., grammar-blocked with p(d) == 0).
+        // Subtract q BEFORE testing any deterministic backup children OR sampling the bonus token to preserve KL == 0!
+        const size_t sb = static_cast<size_t>(early_reject_step) * sel_top_k;
+        resid_valid = subtract_sparse_q_and_normalize(p_rem, sparse_ids + sb, sparse_probs + sb, sel_top_k, V);
+      }
     }
 
     // SpecInfer Theorem 3.1 Stage 2..B: test deterministic point-mass backup children against normalized residual `p_rem`!

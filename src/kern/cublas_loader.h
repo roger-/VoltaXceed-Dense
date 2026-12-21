@@ -39,7 +39,8 @@ struct DynamicCublas {
   static constexpr int kGemmDefaultTensorOp = 99;// CUBLAS_GEMM_DEFAULT_TENSOR_OP
   static constexpr int kTensorOpMath = 1;        // CUBLAS_TENSOR_OP_MATH
 
-  std::mutex mu;
+  std::mutex init_mu;
+  std::mutex dev_mu[16];
   bool init_tried = false;
   bool ok = false;
   void* lib = nullptr;
@@ -144,6 +145,9 @@ struct DynamicCublas {
       }
     }
     static constexpr const char* kFallbackDirs[] = {
+#if defined(VXD_CUDATOOLKIT_LIBDIR)
+        VXD_CUDATOOLKIT_LIBDIR,
+#endif
         "/usr/local/cuda/lib64",
         "/usr/local/cuda/targets/x86_64-linux/lib",
         "/usr/local/cuda-12.9/lib64",
@@ -206,10 +210,14 @@ struct DynamicCublas {
                        float beta,
                        float* d_y, int ldy) {
     if ((N & 7) != 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
-    std::lock_guard<std::mutex> lk(mu);
-    if (!ensure_loaded_locked()) return false;
+    {
+      std::lock_guard<std::mutex> lk(init_mu);
+      if (!ensure_loaded_locked()) return false;
+    }
     int dev = 0;
     (void)cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return false;
+    std::lock_guard<std::mutex> dlk(dev_mu[dev]);
     Handle h = handle_for_device_locked(dev);
     if (!h) return false;
     if (set_stream_fn(h, stream) != 0) return false;

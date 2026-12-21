@@ -897,9 +897,8 @@ __global__ void __launch_bounds__(128, 6) k_vtq_qp_m1_f16dot_sm70(
   (void)BB;
   (void)full_rows;
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
-  const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
-  const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
-  const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+  const int b_start = SPLIT_K ? ((s * nb) / S) : 0;
+  const int b_end = SPLIT_K ? (((s + 1) * nb) / S) : nb;
 
   const uint4* x0_row = reinterpret_cast<const uint4*>(x_rot_qp_f16) + q * 4;
   const int row0 = tile * 32 + warp * 8;
@@ -1059,9 +1058,8 @@ __global__ void __launch_bounds__(128, 6) k_vtq_qp_tc_m8_sm70(
   (void)BB;
   (void)full_rows;
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
-  const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
-  const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
-  const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+  const int b_start = SPLIT_K ? ((s * nb) / S) : 0;
+  const int b_end = SPLIT_K ? (((s + 1) * nb) / S) : nb;
 
   const int row0 = tile * 32 + warp * 8;
   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1293,9 +1291,8 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
   (void)BB;
   (void)full_rows;
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
-  const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
-  const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
-  const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+  const int b_start = SPLIT_K ? ((s * nb) / S) : 0;
+  const int b_end = SPLIT_K ? (((s + 1) * nb) / S) : nb;
 
   const int row0 = tile * 64 + warp * 8;
   float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};

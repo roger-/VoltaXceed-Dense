@@ -85,7 +85,8 @@ struct DFlashProposal {
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
-uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context);
+bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf);
+uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
 
 class DFlashDrafter {
  public:
@@ -98,6 +99,7 @@ class DFlashDrafter {
   DFlashDrafter& operator=(const DFlashDrafter&) = delete;
 
   const DFlashSpec& spec() const;
+  int tp_world() const;
   int block_size() const;
   bool has_candidate_selector() const;
   int selector_top_k() const;
@@ -117,7 +119,7 @@ class DFlashDrafter {
                            int start_pos,
                            bool sync_after = true);
 
-  void sync_stream() const;
+  void sync_stream();
 
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs
@@ -136,7 +138,9 @@ class DFlashDrafter {
 
  private:
   struct Impl;
+  struct Tp2Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Tp2Impl> tp2_impl_;
 };
 
 }  // namespace axd::spec

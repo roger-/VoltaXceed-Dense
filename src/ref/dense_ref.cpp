@@ -86,13 +86,28 @@ void ref_rmsnorm(const float* x, const std::vector<float>& w, int D, float eps, 
   }
 }
 
-void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float base, bool neox, bool proportional) {
+void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float base, bool neox, bool proportional,
+                      float llama3_factor = 1.0f, float llama3_low = 1.0f, float llama3_high = 4.0f,
+                      int llama3_orig_ctx = 8192) {
   if (rope_dim <= 0) return;
   const int half = rope_dim / 2;
   const float denom = static_cast<float>(proportional ? head_dim : rope_dim);
   const int neox_stride = proportional ? (head_dim / 2) : half;
+  constexpr float kTwoPi = 6.28318530717958647692f;
   for (int p = 0; p < half; ++p) {
-    const float freq = std::pow(base, -static_cast<float>(2 * p) / denom);
+    float freq = std::pow(base, -static_cast<float>(2 * p) / denom);
+    if (llama3_factor > 1.0f && llama3_orig_ctx > 0 && llama3_high > llama3_low && freq > 0.0f) {
+      const float f_orig = static_cast<float>(llama3_orig_ctx);
+      const float wavelen = kTwoPi / freq;
+      const float low_wl = f_orig / llama3_low;
+      const float high_wl = f_orig / llama3_high;
+      if (wavelen > low_wl) {
+        freq /= llama3_factor;
+      } else if (wavelen >= high_wl) {
+        const float smooth = (f_orig / wavelen - llama3_low) / (llama3_high - llama3_low);
+        freq = (1.0f - smooth) * (freq / llama3_factor) + smooth * freq;
+      }
+    }
     const float ang = static_cast<float>(pos) * freq;
     const float c = std::cos(ang);
     const float s = std::sin(ang);
@@ -464,7 +479,8 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       if (!lw.q_norm.empty()) {
         ref_rmsnorm(qh, lw.q_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, qh);
       }
-      ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional);
+      ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
+                       ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx);
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -485,7 +501,8 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       } else {
         std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
       }
-      ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional);
+      ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
+                       ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx);
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;
