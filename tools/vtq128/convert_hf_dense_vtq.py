@@ -29,12 +29,14 @@ from convert_hf_gemma4_fitq import (  # noqa: E402
     GGML_F32,
     add_unit_offset_f32_bytes,
     align_up,
+    apply_col_scale_chunk_f32,
     bf16_bytes_to_f32_bytes,
     build_dense_model_kvs,
     build_tokenizer_kvs,
     detect_dense_arch,
     fp16_bytes_to_f32_bytes,
     load_safetensors_headers,
+    prepare_rmsnorm_fold,
     pwrite_all,
     run_parallel_encode_pipeline,
     write_kv,
@@ -235,6 +237,8 @@ def main():
         req_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
         req_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
 
+    prepare_rmsnorm_fold(tensors, plan, arch, centered_layer_norm)
+
     cur_off = 0
     for p in plan:
         cur_off = align_up(cur_off, 32)
@@ -301,11 +305,13 @@ def main():
                     dt = p["dtype"]
                     _, blk_bytes = VTQ_TYPES[p["dst_type_name"]]
                     total_blocks = p["n_elems"] // 128
+                    row_blocks = max(1, int(p["gguf_shape"][0]) // 128)
+                    chunk_cap = max(row_blocks, (MAX_BLOCKS_PER_CALL // row_blocks) * row_blocks)
                     elem_bytes = 2 if dt in ("BF16", "F16") else 4
                     done_blocks = 0
                     n_chunks = 0
                     while done_blocks < total_blocks:
-                        nb = min(MAX_BLOCKS_PER_CALL, total_blocks - done_blocks)
+                        nb = min(chunk_cap, total_blocks - done_blocks)
                         in_b = nb * 128 * elem_bytes
                         src_off = p["d0"] + done_blocks * 128 * elem_bytes
                         dst_off = base_dst + done_blocks * blk_bytes
@@ -348,7 +354,14 @@ def main():
                 last_sqnr = ctypes.c_double(0.0)
                 in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
                 out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
-                if dt == "BF16":
+                fold_scale = p.get("fold_col_scale")
+                if fold_scale is not None:
+                    f32_arr = apply_col_scale_chunk_f32(buf, dt, int(p["gguf_shape"][0]), fold_scale)
+                    rc = enc_lib.vtq128_encode_f32(
+                        gpu_id, p["dst_type"], ctypes.c_void_p(f32_arr.ctypes.data),
+                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                    )
+                elif dt == "BF16":
                     rc = enc_lib.vtq128_encode_bf16(
                         gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
                         ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
