@@ -98,8 +98,23 @@ struct BatchDraftItem {
   uint64_t rng_seed = 0;
 };
 
+// Single-source TP=2/4 DFlash sharding eligibility check (pure host-safe, shared by planner/CLI/runtime/tests).
+inline bool can_shard_dflash_spec_tp(const DFlashSpec& s, int tp_world) noexcept {
+  if (tp_world != 2 && tp_world != 4) return false;
+  if (s.n_layer <= 0 || s.n_layer > 511) return false;
+  if (s.n_embd <= 0 || (s.n_embd % 128) != 0) return false;
+  if (s.n_head < tp_world || (s.n_head % tp_world) != 0) return false;
+  if (s.n_head_kv < tp_world || (s.n_head_kv % tp_world) != 0) return false;
+  if (((s.n_head / tp_world) * s.head_dim) % 128 != 0) return false;
+  if (s.n_ff < tp_world * 128 || (s.n_ff % 128) != 0) return false;
+  if (s.concat_tap_dim() < tp_world * 128 || (s.concat_tap_dim() % 128) != 0) return false;
+  return true;
+}
+
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
+bool is_dflash_tp1_forced();
 bool can_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world);
+bool should_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world, bool tp_p2p_active);
 bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf);
 uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1, int max_slots = 1);

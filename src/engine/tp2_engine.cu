@@ -840,6 +840,24 @@ struct HybridDenseEngine::Tp2Impl::State {
   void* h_bulk_sum_pin[2] = {nullptr, nullptr};
   HostBulkReducePool host_reduce_pool;
 
+  static_assert(sizeof(__half) == sizeof(uint16_t), "tp_bulk_row_bytes assumes 16-bit __half");
+  size_t row_bar_bytes() const noexcept {
+    return static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
+  }
+  size_t comm_data_bytes() const noexcept {
+    return static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
+  }
+  size_t comm_flag_bytes() const noexcept {
+    return tp_comm_flag_ring_bytes(comm_flag_slot_stride_u32);
+  }
+  size_t host_ll8_bytes() const noexcept {
+    return static_cast<size_t>(kern::tp2::kTp2Slots) * static_cast<size_t>(world) * ll8_slot_stride_u64 *
+           sizeof(uint64_t);
+  }
+  size_t host_flag_bytes() const noexcept {
+    return tp_comm_flag_ring_bytes(comm_flag_slot_stride_u32, static_cast<size_t>(world));
+  }
+
   int num_slots = 1;
   bool any_sliding_layers = false;
   std::vector<int> slot_seq_len;
@@ -1267,15 +1285,10 @@ struct HybridDenseEngine::Tp2Impl::State {
     const int host_bulk_tile = kern::tp2::tp_env_int("VXD_TP_HOST_BULK_TILE", def_host_tile, 32, kern::tp2::kTp2BulkTileRows);
     const int p2p_bulk_tile = kern::tp2::tp_env_int("VXD_TP_P2P_BULK_TILE", 256, 64, kern::tp2::kTp2BulkTileRows);
     bulk_tile_rows = std::min(max_batch, (transport == TpCommTransport::HostMailboxLl8) ? host_bulk_tile : p2p_bulk_tile);
-    const size_t bulk_fp32_bytes = static_cast<size_t>(bulk_tile_rows) * static_cast<size_t>(spec.n_embd) * sizeof(float);
-    const size_t bulk_fp16_bytes = static_cast<size_t>(bulk_tile_rows) *
-                                   (static_cast<size_t>(spec.n_embd) * sizeof(__half) + sizeof(float));
-    const size_t bulk_rsag_pad = 4ull * (static_cast<size_t>(spec.n_embd) * sizeof(float) + 64ull);
-    bulk_buf_bytes =
-        (cfg.exact_fp32_fitq
-             ? std::max(bulk_fp32_bytes, size_t(64))
-             : std::max(size_t(64), std::max(bulk_fp16_bytes, (bulk_fp32_bytes + size_t(1)) / size_t(2)))) +
-        bulk_rsag_pad;
+    const size_t bulk_fp32_bytes = tp_bulk_flat_bytes(bulk_tile_rows, spec.n_embd, /*peer_fp16=*/false);
+    const size_t bulk_fp16_bytes = tp_bulk_flat_bytes(bulk_tile_rows, spec.n_embd, /*peer_fp16=*/true);
+    const size_t bulk_tx_bytes = tp_bulk_tx_alloc_bytes(bulk_tile_rows, spec.n_embd);
+    bulk_buf_bytes = tp_bulk_rx_buf_bytes(bulk_tile_rows, spec.n_embd, cfg.exact_fp32_fitq);
 
     // Size per-slot communication rings (`NvLink-LL16/TORQ`, `PcieP2p-TORQ/LL8`, or `Host-TORQ/LL8`).
     const size_t max_ll_elems = static_cast<size_t>(kMaxSpecWindow) * static_cast<size_t>(spec.n_embd);
@@ -1287,15 +1300,11 @@ struct HybridDenseEngine::Tp2Impl::State {
     const size_t ll8_u64 = use_ll_f16 ? ((max_ll_elems + 1ull) / 2ull) : max_ll_elems;
     comm_data_slot_stride_u64 =
         (std::max({ll16_u64, ll8_u64, torq_u64}) + 31ull) & ~size_t(15);
-    comm_flag_slot_stride_u32 = (transport == TpCommTransport::NvLinkTorq)
-                                    ? kern::tp2::kTpTorqFlagsPerSlot
-                                    : kern::tp2::kTpCtaFlagsU32PerSlot;
+    comm_flag_slot_stride_u32 = tp_comm_flag_slot_stride_u32(transport);
     ll8_slot_stride_u64 = (ll8_u64 + 31ull) & ~size_t(15);
     if (transport == TpCommTransport::HostMailboxLl8) {
-      const size_t ll8_bytes =
-          static_cast<size_t>(kern::tp2::kTp2Slots) * static_cast<size_t>(world) * ll8_slot_stride_u64 * sizeof(uint64_t);
-      const size_t flag_bytes = static_cast<size_t>(kern::tp2::kTp2Slots) * static_cast<size_t>(world) *
-                                comm_flag_slot_stride_u32 * sizeof(uint32_t);
+      const size_t ll8_bytes = host_ll8_bytes();
+      const size_t flag_bytes = host_flag_bytes();
       const unsigned int host_map_flags =
           cudaHostAllocMapped | cudaHostAllocPortable |
           (kern::tp2::tp_env_flag("VXD_TP_HOST_WC") ? cudaHostAllocWriteCombined : 0u);
@@ -1721,15 +1730,13 @@ struct HybridDenseEngine::Tp2Impl::State {
       // Multi-GPU collective inboxes, deterministic row barriers (used by ALL 3 fused transports!),
       // and double-buffered bulk prefill staging buffers.
       {
-        const size_t bar_bytes = static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
+        const size_t bar_bytes = row_bar_bytes();
         AXD_TP2_CK(cudaMalloc(&rs.d_row_bars, bar_bytes));
         AXD_TP2_CK(cudaMemset(rs.d_row_bars, 0, bar_bytes));
       }
       if (transport != TpCommTransport::HostMailboxLl8) {
-        const size_t data_bytes =
-            static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
-        const size_t flag_bytes =
-            static_cast<size_t>(kern::tp2::kTp2Slots) * comm_flag_slot_stride_u32 * sizeof(uint32_t);
+        const size_t data_bytes = comm_data_bytes();
+        const size_t flag_bytes = comm_flag_bytes();
         for (int p = 0; p < n_peers; ++p) {
           AXD_TP2_CK(cudaMalloc(&rs.d_comm_data[p], data_bytes));
           AXD_TP2_CK(cudaMemset(rs.d_comm_data[p], 0, data_bytes));
@@ -1741,7 +1748,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         AXD_TP2_CK(cudaHostGetDevicePointer(&rs.d_torq_flag_host_mapped, h_torq_flag_shared, 0));
       }
       for (int b = 0; b < 2; ++b) {
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx[b], std::max(bulk_fp16_bytes, size_t(64)) + 64));
+        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx[b], bulk_tx_bytes));
         const int rx_cnt = (transport == TpCommTransport::HostMailboxLl8) ? 1 : n_peers;
         for (int p = 0; p < rx_cnt; ++p) {
           AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx[b][p], bulk_buf_bytes + 64));
@@ -2307,14 +2314,16 @@ struct HybridDenseEngine::Tp2Impl::State {
         AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[0][pr_stream_for_me], 0));
         peers_bulk.peer_bulk[p] = rs.d_bulk_rx[0][p];
       }
+      // Wait for OUR outbound peer pushes reading `d_buf + elem_off` to complete BEFORE any
+      // in-place reduction write (`d_res_x_opt == nullptr`) or subsequent caller reuse of `d_buf`.
+      for (int p = 0; p < n_peers; ++p) {
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[0][p], 0));
+      }
       kern::tp2::launch_tpn_vec_add_f32(
           rs.compute_stream, world, r, d_buf + elem_off, peers_bulk,
           d_res_x_opt ? (d_res_x_opt + elem_off) : nullptr, elems);
       AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[0], rs.compute_stream));
       rs.rx_busy[0] = true;
-      for (int p = 0; p < n_peers; ++p) {
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[0][p], 0));
-      }
       exec->host_barrier(r);
     }
   }
@@ -2666,20 +2675,12 @@ struct HybridDenseEngine::Tp2Impl::State {
         int q_off[5];
         for (int k = 0; k <= 4; ++k) q_off[k] = (k * n_rows) / 4;
         int q_len[4];
-        int max_ql = 0;
         for (int k = 0; k < 4; ++k) {
           q_len[k] = q_off[k + 1] - q_off[k];
-          max_ql = std::max(max_ql, q_len[k]);
         }
-        const size_t q_stride_bytes =
-            peer_fp16
-                ? (((static_cast<size_t>(max_ql) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float))) + 63ull) &
-                   ~size_t(63))
-                : (((static_cast<size_t>(max_ql) * static_cast<size_t>(D) * sizeof(float)) + 63ull) & ~size_t(63));
+        const size_t q_stride_bytes = tp4_bulk_quarter_stride_bytes(n_rows, D, peer_fp16);
         auto q_bytes_for = [&](int k) -> size_t {
-          return peer_fp16
-                     ? (static_cast<size_t>(q_len[k]) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
-                     : (static_cast<size_t>(q_len[k]) * static_cast<size_t>(D) * sizeof(float));
+          return tp_bulk_flat_bytes(q_len[k], D, peer_fp16);
         };
 
         const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
@@ -2789,6 +2790,11 @@ struct HybridDenseEngine::Tp2Impl::State {
         if (rs.tx_busy[pp]) {
           for (int p = 0; p < n_peers; ++p) {
             AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+          }
+        }
+        if (rs.tx2_busy[pp]) {
+          for (int p = 0; p < n_peers; ++p) {
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push2_done[pp][p], 0));
           }
         }
         __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
@@ -3725,49 +3731,62 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     if (!any_timeout) return;
     const int n_peers = world - 1;
+    std::array<cudaError_t, kMaxTpWorld> rank_err = {};
+    rank_err.fill(cudaSuccess);
+    auto record_err = [](cudaError_t& slot, cudaError_t e) {
+      if (e != cudaSuccess && slot == cudaSuccess) slot = e;
+    };
     exec->run_all([&](int r) {
-      if (rk[r].compute_stream) (void)cudaStreamSynchronize(rk[r].compute_stream);
+      if (rk[r].compute_stream) record_err(rank_err[r], cudaStreamSynchronize(rk[r].compute_stream));
       for (int p = 0; p < n_peers; ++p) {
-        if (rk[r].comm_streams[p]) (void)cudaStreamSynchronize(rk[r].comm_streams[p]);
+        if (rk[r].comm_streams[p]) record_err(rank_err[r], cudaStreamSynchronize(rk[r].comm_streams[p]));
       }
     });
     clear_decode_graphs();
     if (h_ll8_shared != nullptr) {
-      const size_t ll8_bytes =
-          static_cast<size_t>(kern::tp2::kTp2Slots) * static_cast<size_t>(world) * ll8_slot_stride_u64 * sizeof(uint64_t);
-      std::memset(h_ll8_shared, 0, ll8_bytes);
+      std::memset(h_ll8_shared, 0, host_ll8_bytes());
+    }
+    if (h_torq_flag_shared != nullptr) {
+      std::memset(h_torq_flag_shared, 0, host_flag_bytes());
     }
     exec->run_all([&](int r) {
       auto& rs = rk[r];
       if (rs.d_row_bars) {
-        const size_t bar_bytes = static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
-        (void)cudaMemsetAsync(rs.d_row_bars, 0, bar_bytes, rs.compute_stream);
+        record_err(rank_err[r], cudaMemsetAsync(rs.d_row_bars, 0, row_bar_bytes(), rs.compute_stream));
       }
       for (int p = 0; p < n_peers; ++p) {
         if (rs.d_comm_data[p]) {
-          const size_t data_bytes =
-              static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
-          (void)cudaMemsetAsync(rs.d_comm_data[p], 0, data_bytes, rs.compute_stream);
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_comm_data[p], 0, comm_data_bytes(), rs.compute_stream));
         }
         if (rs.d_comm_flag[p]) {
-          const size_t flag_bytes =
-              static_cast<size_t>(kern::tp2::kTp2Slots) * kern::tp2::kTpTorqFlagsPerSlot * sizeof(uint32_t);
-          (void)cudaMemsetAsync(rs.d_comm_flag[p], 0, flag_bytes, rs.compute_stream);
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_comm_flag[p], 0, comm_flag_bytes(), rs.compute_stream));
         }
       }
       if (rs.d_timeout_flag) {
-        (void)cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.compute_stream);
+        record_err(rank_err[r], cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.compute_stream));
       }
-      if (rs.compute_stream) (void)cudaStreamSynchronize(rs.compute_stream);
+      if (rs.compute_stream) record_err(rank_err[r], cudaStreamSynchronize(rs.compute_stream));
       if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
       rs.embd_raw_copy_pending = false;
     });
+    std::string cleanup_err;
+    for (int r = 0; r < world; ++r) {
+      if (rank_err[r] != cudaSuccess) {
+        if (!cleanup_err.empty()) cleanup_err += ", ";
+        cleanup_err += "r" + std::to_string(r) + "=" + cudaGetErrorString(rank_err[r]);
+      }
+    }
     std::fill(slot_seq_len.begin(), slot_seq_len.end(), 0);
     std::fill(slot_max_seq_since_reset.begin(), slot_max_seq_since_reset.end(), 0);
     std::fill(slot_swa_valid_from.begin(), slot_swa_valid_from.end(), 0);
     kv_pool.reset_all();
     page_table_dirty = true;
     last_tree_m = 0;
+    if (!cleanup_err.empty()) {
+      vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
+               "recovery CUDA error(s): {}",
+               caller, world, flags_str, cleanup_err);
+    }
     vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
              "row barriers, inboxes, KV state, and decode graphs reset",
              caller, world, flags_str);

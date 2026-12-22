@@ -32,25 +32,23 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "engine/tp2_engine.h"
 #include "kern/gpu_fitq_sm86.cuh"
 
 namespace axd::kern::tp2 {
 
-inline constexpr int kTp2Slots = 4;
+inline constexpr int kTp2Slots = engine::kTpCommSlots;
 inline constexpr int kMaxTpPeers = 3;
-inline constexpr int kTp2MaxLl16Rows = 32;
+inline constexpr int kTp2MaxLl16Rows = engine::kTpCommMaxLlRows;
 inline constexpr int kTp2BulkTileRows = 512;
 inline constexpr int kTp2MaxFusedSmemDim = 16384;
-inline constexpr int kTp2MaxRowCtas = 16;
+inline constexpr int kTp2MaxRowCtas = engine::kTpCommMaxRowCtas;
 inline constexpr int kTp2Ll16Fp32PktsPerBlk128 = 43;  // ceil(128 / 3)
 inline constexpr int kTp2Ll16Bf16PktsPerBlk128 = 22;  // ceil(128 / 6)
 inline constexpr int kTpMaxTorqElemGrid = 64;  // 64 * 256 = 16384 <= 32 * 16 * 128 = 65536 flags
-inline constexpr size_t kTpTorqFlagsPerSlot =
-    static_cast<size_t>(kTp2MaxLl16Rows) * static_cast<size_t>(kTp2MaxRowCtas) * 128ull;
-inline constexpr int kTpCtaFlagStride = 16;  // 64 B cacheline per CTA flag (zero false sharing across CTAs)
-inline constexpr size_t kTpCtaFlagsU32PerSlot =
-    static_cast<size_t>(kTp2MaxLl16Rows) * static_cast<size_t>(kTp2MaxRowCtas) *
-    static_cast<size_t>(kTpCtaFlagStride);
+inline constexpr size_t kTpTorqFlagsPerSlot = engine::kTpCommTorqFlagsPerSlot;
+inline constexpr int kTpCtaFlagStride = engine::kTpCommCtaFlagStride;  // 64 B cacheline per CTA flag (zero false sharing across CTAs)
+inline constexpr size_t kTpCtaFlagsU32PerSlot = engine::kTpCommCtaFlagsU32PerSlot;
 inline constexpr unsigned long long kTp2WaitNs = 20ull * 1000 * 1000 * 1000;
 
 struct alignas(16) Tp2RowBar {

@@ -197,12 +197,21 @@ struct ServingTopologyPlan {
 };
 
 enum class DrafterTopologyKind {
-  AutoLegacy = 0,  // Infers shardable DFlash when 0 < drafter_vram_tp2 < drafter_vram_tp1
+  AutoLegacy = 0,  // Infers TP=2/TP=4 shardable DFlash when 0 < drafter_vram_tpW < drafter_vram_tp1
   None = 1,
   Companion = 2,   // Rank-0 AR Companion drafter (never shards, never needs full Rank-0 target head)
-  DFlashTp1 = 3,   // Unshardable or VXD_DFLASH_TP1=1 DFlash (needs Rank-0 full head in TP=2)
-  DFlashTp2 = 4,   // Shardable DFlash (shards iff effective P2P is active; else Rank-0 full DFlash + full head)
+  DFlashTp1 = 3,   // Unshardable or VXD_DFLASH_TP1=1 DFlash (needs Rank-0 full head in TP=2/TP=4)
+  DFlashTp2 = 4,   // Shardable at TP=2 only (shards at TP=2 with P2P; needs Rank-0 full DFlash + full head at TP=4)
+  DFlashTp4 = 5,   // Shardable at TP=2 and TP=4 (shards iff effective P2P is active; else Rank-0 full DFlash + full head)
 };
+
+// Single-source classifier mapping DFlash TP=2 / TP=4 sharding eligibility into `DrafterTopologyKind`.
+inline constexpr DrafterTopologyKind classify_dflash_topology_kind(bool can_shard_tp2,
+                                                                   bool can_shard_tp4) noexcept {
+  if (can_shard_tp2 && can_shard_tp4) return DrafterTopologyKind::DFlashTp4;
+  if (can_shard_tp2) return DrafterTopologyKind::DFlashTp2;
+  return DrafterTopologyKind::DFlashTp1;
+}
 
 // Unified VRAM reservation for a co-resident Companion AR drafter (weights + baseline KV/M=512 workspace).
 // Used identically by `--devices auto` topology selection and final SplitPlan / engine creation.

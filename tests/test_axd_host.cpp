@@ -10,6 +10,7 @@
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "engine/paged_kv.h"
+#include "engine/tp2_engine.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/vtq_splitk_policy.h"
 #include "lora/lora_adapter.h"
@@ -20,6 +21,7 @@
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
 #include "spec/adaptive_relax.h"
+#include "spec/dflash_drafter.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
@@ -3323,6 +3325,158 @@ void test_vtq_splitk_wave_policy() {
   std::printf(" [PASS] Volta VTQ Split-K Wave Policy (Muse/Gemma-4/Qwen3-32B/Llama-70B + Bounds)\n");
 }
 
+void test_pr6_review_regressions() {
+  // 1) P1-1: Single-source TP=4 RS-AG 4-quarter stride & bulk TX/RX buffer sizing (incl. tiles 96 & 97!)
+  {
+    AXD_EXPECT(axd::engine::tp4_bulk_quarter_stride_bytes(96, 512, /*peer_fp16=*/true) == 24704ull,
+               "Tile=96 D=512 FP16 quarter stride aligns 24*(1028)=24672 to 24704 B");
+    AXD_EXPECT(axd::engine::tp_bulk_tx_alloc_bytes(96, 512) >= 4ull * 24704ull,
+               "Tile=96 D=512 d_bulk_tx covers all 4 64B-aligned quarters (>= 98816 B > 98784 B)");
+    AXD_EXPECT(axd::engine::tp4_bulk_quarter_stride_bytes(97, 512, /*peer_fp16=*/true) == 25728ull,
+               "Tile=97 D=512 FP16 quarter stride aligns 25*(1028)=25700 to 25728 B");
+    AXD_EXPECT(axd::engine::tp_bulk_tx_alloc_bytes(97, 512) >= 4ull * 25728ull,
+               "Tile=97 D=512 d_bulk_tx covers all 4 64B-aligned quarters (>= 102912 B)");
+
+    bool all_bounds_ok = true;
+    for (int tile_rows : {1, 4, 32, 64, 96, 97, 128, 255, 256, 512}) {
+      for (int D : {512, 1024, 4096, 5120, 6656, 8192}) {
+        const size_t tx_b = axd::engine::tp_bulk_tx_alloc_bytes(tile_rows, D);
+        const size_t rx_f16_b = axd::engine::tp_bulk_rx_buf_bytes(tile_rows, D, /*exact_fp32=*/false);
+        const size_t rx_f32_b = axd::engine::tp_bulk_rx_buf_bytes(tile_rows, D, /*exact_fp32=*/true);
+        for (int n_rows : {1, std::min(4, tile_rows), std::max(1, tile_rows - 1), tile_rows}) {
+          const size_t q_f16 = axd::engine::tp4_bulk_quarter_stride_bytes(n_rows, D, /*peer_fp16=*/true);
+          const size_t q_f32 = axd::engine::tp4_bulk_quarter_stride_bytes(n_rows, D, /*peer_fp16=*/false);
+          const size_t flat_f16 = axd::engine::tp_bulk_flat_bytes(n_rows, D, /*peer_fp16=*/true);
+          const size_t flat_f32 = axd::engine::tp_bulk_flat_bytes(n_rows, D, /*peer_fp16=*/false);
+          // Last quarter write end offset (`3 * q_stride + q_len[3] * row_b <= 4 * q_stride`) must fit inside `tx_b`!
+          const int q3_len = n_rows - (3 * n_rows) / 4;
+          const size_t rsag_end_f16 = 3ull * q_f16 + axd::engine::tp_bulk_flat_bytes(q3_len, D, /*peer_fp16=*/true);
+          if (tx_b < 4ull * q_f16 || tx_b < rsag_end_f16 || tx_b < flat_f16 || tx_b < q_f32) all_bounds_ok = false;
+          if (rx_f16_b < flat_f16 || rx_f16_b < q_f16 || rx_f16_b < q_f32) all_bounds_ok = false;
+          if (rx_f32_b < flat_f32 || rx_f32_b < q_f32) all_bounds_ok = false;
+        }
+      }
+    }
+    AXD_EXPECT(all_bounds_ok,
+               "Single-source tp_bulk_tx/rx_buf_bytes strictly cover flat & 4-quarter RS-AG layouts across all tiles/dims");
+  }
+
+  // 2) P1-2: Single-source comm flag ring stride & byte sizing across NvLinkTorq (1 MiB) vs PCIe/Host (128 KiB)
+  {
+    const size_t nv_stride = axd::engine::tp_comm_flag_slot_stride_u32(axd::engine::TpCommTransport::NvLinkTorq);
+    const size_t pc_stride = axd::engine::tp_comm_flag_slot_stride_u32(axd::engine::TpCommTransport::PcieP2pLl8);
+    const size_t hs_stride = axd::engine::tp_comm_flag_slot_stride_u32(axd::engine::TpCommTransport::HostMailboxLl8);
+    AXD_EXPECT(nv_stride == axd::engine::kTpCommTorqFlagsPerSlot &&
+                   axd::engine::tp_comm_flag_ring_bytes(nv_stride) == 1024ull * 1024,
+               "NvLinkTorq per-peer flag ring is exactly 1 MiB");
+    AXD_EXPECT(pc_stride == axd::engine::kTpCommCtaFlagsU32PerSlot &&
+                   axd::engine::tp_comm_flag_ring_bytes(pc_stride) == 128ull * 1024,
+               "PcieP2pLl8 per-peer flag ring is exactly 128 KiB (matches allocation & timeout recovery)");
+    AXD_EXPECT(hs_stride == axd::engine::kTpCommCtaFlagsU32PerSlot &&
+                   axd::engine::tp_comm_flag_ring_bytes(hs_stride, 4) == 512ull * 1024,
+               "HostMailboxLl8 4-GPU shared flag ring is exactly 512 KiB");
+  }
+
+  // 3) P1-4: DFlash TP=2-only (`n_head_kv=2`) vs TP=4-capable (`n_head_kv=8`) eligibility & auto-topology consistency
+  {
+    axd::spec::DFlashSpec df_kv2;
+    df_kv2.n_layer = 5;
+    df_kv2.n_embd = 4096;
+    df_kv2.n_ff = 12288;
+    df_kv2.n_head = 32;
+    df_kv2.n_head_kv = 2;
+    df_kv2.head_dim = 128;
+    df_kv2.target_layer_ids = {1, 9, 17, 25, 33};
+    const bool kv2_sh2 = axd::spec::can_shard_dflash_spec_tp(df_kv2, 2);
+    const bool kv2_sh4 = axd::spec::can_shard_dflash_spec_tp(df_kv2, 4);
+    AXD_EXPECT(kv2_sh2 && !kv2_sh4,
+               "DFlash with n_head=32, n_head_kv=2 is shardable at TP=2 only (NOT TP=4)");
+    const auto kind_kv2 = axd::plan::classify_dflash_topology_kind(kv2_sh2, kv2_sh4);
+    AXD_EXPECT(kind_kv2 == axd::plan::DrafterTopologyKind::DFlashTp2,
+               "classify_dflash_topology_kind maps (sh2=true, sh4=false) to DFlashTp2");
+
+    axd::spec::DFlashSpec df_kv8 = df_kv2;
+    df_kv8.n_head_kv = 8;
+    const bool kv8_sh2 = axd::spec::can_shard_dflash_spec_tp(df_kv8, 2);
+    const bool kv8_sh4 = axd::spec::can_shard_dflash_spec_tp(df_kv8, 4);
+    AXD_EXPECT(kv8_sh2 && kv8_sh4 &&
+                   axd::plan::classify_dflash_topology_kind(kv8_sh2, kv8_sh4) == axd::plan::DrafterTopologyKind::DFlashTp4,
+               "DFlash with n_head=32, n_head_kv=8 classifies as DFlashTp4");
+    AXD_EXPECT(axd::plan::classify_dflash_topology_kind(false, false) == axd::plan::DrafterTopologyKind::DFlashTp1,
+               "Unshardable DFlash classifies as DFlashTp1");
+
+    // Exact Codex P1-4 scenario: Muse-Glimmer-30B VTQ_T4, 8K ctx, 4x P2P GPUs with 4.75 GiB free + 1024 MiB DFlash.
+    //  - Under DFlashTp2 (TP=2 only): TP=4 MUST reserve unsharded DFlash + full Rank-0 LM head (~5.07 GiB > 4.75 GiB),
+    //    so auto-selector MUST reject infeasible TP=4 instead of selecting TP=4 and failing in final build_split_plan()!
+    //  - Under DFlashTp4 (TP=4 shardable): TP=4 shards DFlash + LM head (~4.59 GiB < 4.75 GiB), so auto-selector picks TP=4!
+    constexpr uint64_t kMiB = 1024ull * 1024;
+    const auto muse_vtq4 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 1;
+    po.kv_fp8_or_q8 = true;
+    po.vram_margin_mb_override = 256;
+
+    const uint64_t df_tp1 = 1024ull * kMiB;
+    const uint64_t df_tp2 = 640ull * kMiB;
+    const uint64_t df_tp4 = 480ull * kMiB;
+    const uint64_t budget_475 = static_cast<uint64_t>(4.75 * 1024.0 * 1024.0 * 1024.0);
+    const uint64_t free_475 = budget_475 + 256ull * kMiB;  // Usable budget after 256 MiB margin = 4.75 GiB!
+
+    std::vector<axd::plan::GpuCandidate> g4_tight = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * 1024ull * kMiB, free_475, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * 1024ull * kMiB, free_475, 830.0, false},
+        {2, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * 1024ull * kMiB, free_475, 830.0, false},
+        {3, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * 1024ull * kMiB, free_475, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> l4_p2p;
+    for (int i = 0; i < 4; ++i) {
+      for (int j = i + 1; j < 4; ++j) {
+        l4_p2p.push_back({i, j, true, true, false, 0, 20.0, vx::probe::PairTopo::Pix});
+      }
+    }
+
+    const auto sel_tp2_only = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, g4_tight, l4_p2p, po, df_tp1, df_tp2, /*allow_tp2=*/true, /*lora_vram_tp2=*/0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false, df_tp1, /*lora_vram_tp4=*/0);
+    AXD_EXPECT(sel_tp2_only.tp_world != 4,
+               "DFlashTp2 (n_head_kv=2) rejects infeasible TP=4 when 4.75 GiB cannot fit unsharded DFlash + full Rank-0 head");
+
+    const auto sel_tp4_cap = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, g4_tight, l4_p2p, po, df_tp1, df_tp2, /*allow_tp2=*/true, /*lora_vram_tp2=*/0,
+        axd::plan::DrafterTopologyKind::DFlashTp4, /*tp_link_force_p2p=*/false, df_tp4, /*lora_vram_tp4=*/0);
+    AXD_EXPECT(sel_tp4_cap.tp_world == 4 && sel_tp4_cap.tp_p2p,
+               "DFlashTp4 (n_head_kv=8) shards DFlash + head and selects TP=4 cleanly on the same 4.75 GiB budget");
+
+    // Verify that when enough VRAM IS available (~6.0 GiB), DFlashTp2 CAN pick TP=4 and final build_split_plan succeeds!
+    const uint64_t free_6g = 6ull * 1024ull * kMiB;
+    auto g4_roomy = g4_tight;
+    for (auto& g : g4_roomy) g.vram_free_bytes = free_6g;
+    const auto sel_tp2_roomy = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, g4_roomy, l4_p2p, po, df_tp1, df_tp2, /*allow_tp2=*/true, /*lora_vram_tp2=*/0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false, df_tp1, /*lora_vram_tp4=*/0);
+    AXD_EXPECT(sel_tp2_roomy.tp_world == 4,
+               "DFlashTp2 selects TP=4 when Rank-0 has sufficient VRAM for unsharded DFlash + full head");
+    axd::plan::HardwareEnvelope hw_roomy = axd::plan::make_preset_card("v100-16g");
+    hw_roomy.vram_free_bytes = free_6g;
+    axd::plan::PlanOptions po_fin = po;
+    po_fin.tp_world = 4;
+    po_fin.drafter_loaded = true;
+    po_fin.drafter_vram_bytes = df_tp1;
+    po_fin.tp_keep_full_head_on_rank0 = true;
+    const auto sp_fin = axd::plan::build_split_plan(muse_vtq4, hw_roomy, po_fin);
+    AXD_EXPECT(sp_fin.ffn_vram_ratio >= 0.999,
+               "Final build_split_plan with unsharded DFlash + full Rank-0 head matches auto-selected TP=4");
+  }
+
+  std::printf(" [PASS] PR #6 Review Regressions (TP=4 RS-AG Buffer, PCIe Flag Ring, DFlash TP=4 Auto-Topology)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3341,6 +3495,7 @@ int main() {
     test_gpu_topology_and_batched_spec_planner();
     test_pr3_review_regressions();
     test_vtq_splitk_wave_policy();
+    test_pr6_review_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

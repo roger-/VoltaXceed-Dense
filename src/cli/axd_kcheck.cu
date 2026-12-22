@@ -1643,6 +1643,17 @@ int run_gpu_kcheck(const std::vector<int>& devices_in, engine::TpLinkMode tp_lin
           if (a1 != a2) ++mm2;
           max_kl2 = std::max(max_kl2, kl_divergence_logits(d1.data(), d2.data(), V));
         }
+        // Also verify M=48 (> kMaxSpecWindow=32) bulk unfused P2P AllReduce with post_attn_norm + FFN LoRA!
+        std::vector<int32_t> toks_bulk(48);
+        for (int i = 0; i < 48; ++i) toks_bulk[static_cast<size_t>(i)] = static_cast<int32_t>((i * 17 + 9) % V);
+        std::vector<float> pf1_bulk(static_cast<size_t>(V)), pf2_bulk(static_cast<size_t>(V));
+        eng1.reset_kv();
+        eng2.reset_kv();
+        const int32_t b1 = eng1.prefill(toks_bulk, pf1_bulk.data());
+        const int32_t b2 = eng2.prefill(toks_bulk, pf2_bulk.data());
+        if (b1 != b2) ++mm2;
+        max_kl2 = std::max(max_kl2, kl_divergence_logits(pf1_bulk.data(), pf2_bulk.data(), V));
+
         const auto emb2_mean = eng2.extract_embeddings(toks, /*mean_pool=*/true, /*l2_normalize=*/true, 0);
         const auto emb2_last = eng2.extract_embeddings(toks, /*mean_pool=*/false, /*l2_normalize=*/true, 0);
         emb_cos = std::min(cosine_similarity(emb1_mean, emb2_mean), cosine_similarity(emb1_last, emb2_last));

@@ -960,25 +960,35 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   };
 
   bool is_dflash = false;
-  bool can_shard_dflash = false;
+  bool can_shard_dflash_tp2 = false;
+  bool can_shard_dflash_tp4 = false;
   switch (drafter_kind) {
     case DrafterTopologyKind::None:
     case DrafterTopologyKind::Companion:
       is_dflash = false;
-      can_shard_dflash = false;
+      can_shard_dflash_tp2 = false;
+      can_shard_dflash_tp4 = false;
       break;
     case DrafterTopologyKind::DFlashTp1:
       is_dflash = true;
-      can_shard_dflash = false;
+      can_shard_dflash_tp2 = false;
+      can_shard_dflash_tp4 = false;
       break;
     case DrafterTopologyKind::DFlashTp2:
       is_dflash = true;
-      can_shard_dflash = (drafter_vram_tp2 > 0);
+      can_shard_dflash_tp2 = (drafter_vram_tp2 > 0);
+      can_shard_dflash_tp4 = false;
+      break;
+    case DrafterTopologyKind::DFlashTp4:
+      is_dflash = true;
+      can_shard_dflash_tp2 = (drafter_vram_tp2 > 0);
+      can_shard_dflash_tp4 = (drafter_vram_tp4 > 0);
       break;
     case DrafterTopologyKind::AutoLegacy:
     default:
-      is_dflash = (drafter_vram_tp1 > 0 && drafter_vram_tp2 > 0 && drafter_vram_tp2 < drafter_vram_tp1);
-      can_shard_dflash = is_dflash;
+      can_shard_dflash_tp2 = (drafter_vram_tp1 > 0 && drafter_vram_tp2 > 0 && drafter_vram_tp2 < drafter_vram_tp1);
+      can_shard_dflash_tp4 = (drafter_vram_tp1 > 0 && drafter_vram_tp4 > 0 && drafter_vram_tp4 < drafter_vram_tp1);
+      is_dflash = can_shard_dflash_tp2 || can_shard_dflash_tp4;
       break;
   }
 
@@ -986,7 +996,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       (drafter_kind == DrafterTopologyKind::Companion ||
        drafter_kind == DrafterTopologyKind::DFlashTp1 ||
        drafter_kind == DrafterTopologyKind::DFlashTp2 ||
-       (drafter_kind == DrafterTopologyKind::AutoLegacy && (drafter_vram_tp1 > 0 || drafter_vram_tp2 > 0)));
+       drafter_kind == DrafterTopologyKind::DFlashTp4 ||
+       (drafter_kind == DrafterTopologyKind::AutoLegacy &&
+        (drafter_vram_tp1 > 0 || drafter_vram_tp2 > 0 || drafter_vram_tp4 > 0)));
 
   auto try_eval = [&](const HardwareEnvelope& env, int tp, bool nvlink, uint64_t df_vram,
                       bool keep_full_head_rank0,
@@ -1089,7 +1101,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       env.vram_free_bytes = std::min(env.vram_free_bytes, env_b.vram_free_bytes);
       env.gddr_bw_gbs = std::min(env.gddr_bw_gbs, env_b.gddr_bw_gbs);
 
-      const bool dflash_sharded = is_dflash && can_shard_dflash && eff_p2p;
+      const bool dflash_sharded = is_dflash && can_shard_dflash_tp2 && eff_p2p;
       const uint64_t df_vram = dflash_sharded ? drafter_vram_tp2 : drafter_vram_tp1;
       const bool need_full_head_rank0 = is_dflash && !dflash_sharded;
       bool full = false;
@@ -1162,9 +1174,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
               if (gpus[idx[k]].cc_major != gpus[a].cc_major) same_cc = false;
             }
 
-            const bool dflash_sharded4 = is_dflash && can_shard_dflash && all_p2p;
-            const uint64_t df_vram4 =
-                dflash_sharded4 ? ((drafter_vram_tp4 > 0) ? drafter_vram_tp4 : drafter_vram_tp2) : drafter_vram_tp1;
+            const bool dflash_sharded4 = is_dflash && can_shard_dflash_tp4 && all_p2p;
+            const uint64_t df_vram4 = dflash_sharded4 ? drafter_vram_tp4 : drafter_vram_tp1;
             const bool need_full_head_rank0_4 = is_dflash && !dflash_sharded4;
             bool full4 = false;
             double ffn_r4 = 0.0;

@@ -2124,17 +2124,19 @@ bool is_dflash_gguf(const vx::gguf::ModelFiles& mf) {
   return arch != nullptr && (arch->s == "dflash" || arch->s == "dflash2");
 }
 
+bool is_dflash_tp1_forced() {
+  const char* e = std::getenv("VXD_DFLASH_TP1");
+  return e && e[0] != '\0' && std::atoi(e) != 0;
+}
+
 bool can_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world) {
   if ((tp_world != 2 && tp_world != 4) || !is_dflash_gguf(mf)) return false;
-  const auto s = parse_dflash_spec(mf);
-  if (s.n_layer <= 0 || s.n_layer > 511) return false;
-  if (s.n_embd <= 0 || (s.n_embd % 128) != 0) return false;
-  if (s.n_head < tp_world || (s.n_head % tp_world) != 0) return false;
-  if (s.n_head_kv < tp_world || (s.n_head_kv % tp_world) != 0) return false;
-  if (((s.n_head / tp_world) * s.head_dim) % 128 != 0) return false;
-  if (s.n_ff < tp_world * 128 || (s.n_ff % 128) != 0) return false;
-  if (s.concat_tap_dim() < tp_world * 128 || (s.concat_tap_dim() % 128) != 0) return false;
-  return true;
+  return can_shard_dflash_spec_tp(parse_dflash_spec(mf), tp_world);
+}
+
+bool should_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world, bool tp_p2p_active) {
+  return !is_dflash_tp1_forced() && (tp_world == 2 || tp_world == 4) && tp_p2p_active &&
+         can_shard_dflash_tp(mf, tp_world);
 }
 
 bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf) {
@@ -3328,6 +3330,14 @@ struct DFlashDrafter::Tp2Impl {
   int common_sm_count = 80;
   uint32_t df_epoch = 0;
   size_t comm_data_slot_stride_u64 = 0;
+  size_t comm_flag_slot_stride_u32 = kern::tp2::kTpTorqFlagsPerSlot;
+
+  size_t comm_data_bytes() const noexcept {
+    return static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
+  }
+  size_t comm_flag_bytes() const noexcept {
+    return engine::tp_comm_flag_ring_bytes(comm_flag_slot_stride_u32);
+  }
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
@@ -3346,7 +3356,7 @@ struct DFlashDrafter::Tp2Impl {
     kern::tp2::TpPeerPtrs4 pp;
     const int n_peers = world - 1;
     const size_t data_off = static_cast<size_t>(slot) * comm_data_slot_stride_u64;
-    const size_t flag_off = static_cast<size_t>(slot) * kern::tp2::kTpTorqFlagsPerSlot;
+    const size_t flag_off = static_cast<size_t>(slot) * comm_flag_slot_stride_u32;
     for (int p = 0; p < n_peers; ++p) {
       const int pr = peer_global_rank(r, p);
       const int my_on_pr = slot_on_peer(r, pr);
@@ -3625,10 +3635,8 @@ struct DFlashDrafter::Tp2Impl {
         AXD_DF_CK(cudaMallocHost(&rs.h_batch_draft_pin, mw * sizeof(int32_t)));
       }
 
-      const size_t data_bytes =
-          static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
-      const size_t flag_bytes =
-          static_cast<size_t>(kern::tp2::kTp2Slots) * kern::tp2::kTpTorqFlagsPerSlot * sizeof(uint32_t);
+      const size_t data_bytes = comm_data_bytes();
+      const size_t flag_bytes = comm_flag_bytes();
       for (int p = 0; p < n_peers; ++p) {
         AXD_DF_CK(cudaMalloc(&rs.d_comm_data[p], data_bytes));
         AXD_DF_CK(cudaMemset(rs.d_comm_data[p], 0, data_bytes));
@@ -3902,36 +3910,48 @@ struct DFlashDrafter::Tp2Impl {
     }
     if (!any_timeout) return;
     const int n_peers = world - 1;
+    std::array<cudaError_t, engine::kMaxTpWorld> rank_err = {};
+    rank_err.fill(cudaSuccess);
+    auto record_err = [](cudaError_t& slot, cudaError_t e) {
+      if (e != cudaSuccess && slot == cudaSuccess) slot = e;
+    };
     exec->run_all([&](int r) {
-      if (rk[r].stream) (void)cudaStreamSynchronize(rk[r].stream);
+      if (rk[r].stream) record_err(rank_err[r], cudaStreamSynchronize(rk[r].stream));
     });
     clear_propose_graphs();
     exec->run_all([&](int r) {
       auto& rs = rk[r];
       for (int p = 0; p < n_peers; ++p) {
         if (rs.d_comm_data[p]) {
-          const size_t data_bytes =
-              static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
-          (void)cudaMemsetAsync(rs.d_comm_data[p], 0, data_bytes, rs.stream);
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_comm_data[p], 0, comm_data_bytes(), rs.stream));
         }
         if (rs.d_comm_flag[p]) {
-          const size_t flag_bytes =
-              static_cast<size_t>(kern::tp2::kTp2Slots) * kern::tp2::kTpTorqFlagsPerSlot * sizeof(uint32_t);
-          (void)cudaMemsetAsync(rs.d_comm_flag[p], 0, flag_bytes, rs.stream);
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_comm_flag[p], 0, comm_flag_bytes(), rs.stream));
         }
         if (rs.d_peer_topk_seq[p]) {
-          (void)cudaMemsetAsync(rs.d_peer_topk_seq[p], 0, sizeof(uint32_t), rs.stream);
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_peer_topk_seq[p], 0, sizeof(uint32_t), rs.stream));
         }
       }
       if (rs.d_timeout_flag) {
-        (void)cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.stream);
+        record_err(rank_err[r], cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.stream));
       }
-      if (rs.stream) (void)cudaStreamSynchronize(rs.stream);
+      if (rs.stream) record_err(rank_err[r], cudaStreamSynchronize(rs.stream));
       if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
       rs.row_idx_event_pending = false;
     });
+    std::string cleanup_err;
+    for (int r = 0; r < world; ++r) {
+      if (rank_err[r] != cudaSuccess) {
+        if (!cleanup_err.empty()) cleanup_err += ", ";
+        cleanup_err += "r" + std::to_string(r) + "=" + cudaGetErrorString(rank_err[r]);
+      }
+    }
     committed_len = 0;
     max_committed_since_reset = 0;
+    if (!cleanup_err.empty()) {
+      vx::fail("DFlashDrafter(TP={})::{}: peer wait timed out ({}); recovery CUDA error(s): {}",
+               world, caller, flags_str, cleanup_err);
+    }
     vx::fail("DFlashDrafter(TP={})::{}: peer wait timed out ({}); inboxes, graphs, and drafter KV reset",
              world, caller, flags_str);
   }
@@ -5211,16 +5231,9 @@ DFlashDrafter::DFlashDrafter(const vx::gguf::ModelFiles& mf,
                              int device,
                              int max_context,
                              int max_slots) {
-  const bool force_tp1 = []() {
-    const char* e = std::getenv("VXD_DFLASH_TP1");
-    return e && e[0] != '\0' && std::atoi(e) != 0;
-  }();
-  if (!force_tp1 &&
-      (target.tp_world() == 2 || target.tp_world() == 4) &&
-      target.tp_p2p_active() &&
+  if (should_shard_dflash_tp(mf, target.tp_world(), target.tp_p2p_active()) &&
       target.tp_peer_device() >= 0 &&
-      target.tp2_executor() != nullptr &&
-      can_shard_dflash_tp(mf, target.tp_world())) {
+      target.tp2_executor() != nullptr) {
     tp2_impl_ = std::make_unique<Tp2Impl>(mf, target, max_context, max_slots);
   } else {
     impl_ = std::make_unique<Impl>(mf, target, device, max_context, max_slots);

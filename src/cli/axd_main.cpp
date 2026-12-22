@@ -175,11 +175,6 @@ struct PreparedCompanionDrafter {
   uint64_t dflash_kv_per_slot_bytes = 0;
 };
 
-bool is_dflash_tp1_forced() {
-  const char* e = std::getenv("VXD_DFLASH_TP1");
-  return e && e[0] != '\0' && std::atoi(e) != 0;
-}
-
 // Shared TP=2/4 DFlash policy used identically by `vxd run`, `vxd serve`, and `vxd chat`:
 // aligns VRAM reservation, DFlash sharding, and Rank-0 full-head sizing with actual activated CUDA P2P state.
 PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_arg,
@@ -191,14 +186,12 @@ PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_ar
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
   if (!use_companion) return out;
 
-  const bool force_dflash_tp1 = is_dflash_tp1_forced();
   out.draft_mf = std::make_unique<vx::gguf::ModelFiles>(
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
   if (axd::spec::is_dflash_gguf(*out.draft_mf)) {
     out.use_dflash = true;
     const int w = static_cast<int>(devices.size());
-    const bool can_sh = (w == 2 || w == 4) && tp_p2p_active && !force_dflash_tp1 &&
-                        axd::spec::can_shard_dflash_tp(*out.draft_mf, w);
+    const bool can_sh = axd::spec::should_shard_dflash_tp(*out.draft_mf, w, tp_p2p_active);
     out.dflash_tp2_active = can_sh;
     out.dflash_tp_world = can_sh ? w : 1;
     out.dflash_kv_per_slot_bytes = axd::spec::estimate_dflash_kv_per_slot_bytes(*out.draft_mf, max_ctx, out.dflash_tp_world);
@@ -395,13 +388,12 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
     try {
       auto dmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg));
       if (axd::spec::is_dflash_gguf(dmf)) {
-        const bool can_sh2 = !is_dflash_tp1_forced() && axd::spec::can_shard_dflash_tp(dmf, 2);
-        const bool can_sh4 = !is_dflash_tp1_forced() && axd::spec::can_shard_dflash_tp(dmf, 4);
+        const bool can_sh2 = axd::spec::should_shard_dflash_tp(dmf, 2, /*tp_p2p_active=*/true);
+        const bool can_sh4 = axd::spec::should_shard_dflash_tp(dmf, 4, /*tp_p2p_active=*/true);
         df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 1, eff_df_slots);
         df_vram_tp2 = can_sh2 ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 2, eff_df_slots) : df_vram_tp1;
         df_vram_tp4 = can_sh4 ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 4, eff_df_slots) : df_vram_tp1;
-        drafter_kind = can_sh2 ? axd::plan::DrafterTopologyKind::DFlashTp2
-                               : axd::plan::DrafterTopologyKind::DFlashTp1;
+        drafter_kind = axd::plan::classify_dflash_topology_kind(can_sh2, can_sh4);
       } else {
         const auto db = axd::model::bind_dense_gguf(dmf);
         df_vram_tp1 = axd::plan::estimate_companion_drafter_vram_bytes(db.spec);
