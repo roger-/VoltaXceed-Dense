@@ -65,6 +65,7 @@ struct CanonicalChatOutcome {
   std::vector<OrderedOutputItem> ordered_items;  // Optional exact interleaved item order (`Text A -> Tool -> Text B`)
   std::string stop_reason;  // "stop", "length", "stop_sequence", "tool_calls"
   std::string matched_stop_seq;
+  bool hit_max_tokens = false;  // True whenever generation stopped at max_tokens/max_output_tokens (even after earlier tool calls)
   int prompt_tokens = 0;
   int cached_prompt_tokens = 0;
   int completion_tokens = 0;
@@ -110,7 +111,9 @@ class AnthropicSseFormatter {
   std::string emit_thinking_delta(std::string_view delta);
   std::string emit_text_delta(std::string_view delta);
   std::string emit_tool_call(const ToolCall& tc);
-  std::string emit_finish(std::string_view canonical_stop_reason, int output_tokens);
+  std::string emit_finish(std::string_view canonical_stop_reason,
+                          int output_tokens,
+                          std::string_view matched_stop_seq = "");
 
  private:
   std::string close_active_block();
@@ -198,5 +201,11 @@ std::string format_ollama_generate_chunk_ndjson(std::string_view model,
 std::string format_ollama_tags_json(const std::vector<ModelCatalogInfo>& models);
 std::string format_ollama_ps_json(const std::vector<ModelCatalogInfo>& models);
 std::string format_ollama_show_json(const ModelCatalogInfo& m);
+
+// Resolves `POST /api/show` target model strictly (P1-8):
+//   - when `want_name` is non-empty: matches ONLY exact catalog ID (returns nullptr -> HTTP 404 if missing)
+//   - when `want_name` is empty: returns the loaded model if any, else `cat.front()` if non-empty.
+const ModelCatalogInfo* resolve_ollama_show_model(const std::vector<ModelCatalogInfo>& catalog,
+                                                  std::string_view want_name);
 
 }  // namespace axd::server

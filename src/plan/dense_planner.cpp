@@ -559,8 +559,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t head_and_norms = eff_bytes_head + m.bytes_norms;
   if (consume_vram(head_and_norms)) {
     p.pinned_head_vram_bytes = head_and_norms;
+    p.head_in_vram = true;
   } else {
     p.pinned_head_vram_bytes = m.bytes_norms;
+    p.head_in_vram = (eff_bytes_head == 0);
     consume_vram(std::min(rem_vram, m.bytes_norms));
     p.host_avx2_ram_bytes += eff_bytes_head;
   }
@@ -958,6 +960,42 @@ uint64_t estimate_companion_drafter_vram_bytes(const model::DenseModelSpec& draf
   return drafter_spec.total_model_bytes() + kCompanionDrafterWorkspaceReserveBytes;
 }
 
+void validate_tensor_split_for_tp_world(int tp_world,
+                                        const std::vector<float>& tensor_split,
+                                        std::string_view cmd_name) {
+  if (tensor_split.empty()) return;
+  for (float w : tensor_split) {
+    if (!(w > 0.0f) || !std::isfinite(w)) {
+      vx::fail("{}: --tensor-split weights must be positive finite numbers", cmd_name);
+    }
+  }
+  if (tp_world <= 1) {
+    vx::fail("{}: --tensor-split requires multi-GPU TP=2 or TP=4 (got single-GPU TP=1)", cmd_name);
+  }
+  if (tp_world == 2) {
+    if (tensor_split.size() != 2) {
+      vx::fail("{}: TP=2 --tensor-split expects exactly 2 positive weights (got {})",
+               cmd_name, tensor_split.size());
+    }
+    return;
+  }
+  if (tp_world == 4) {
+    if (tensor_split.size() != 4) {
+      vx::fail("{}: TP=4 --tensor-split expects exactly 4 equal positive weights (got {})",
+               cmd_name, tensor_split.size());
+    }
+    const float w0 = tensor_split[0];
+    for (int r = 1; r < 4; ++r) {
+      if (std::abs(tensor_split[static_cast<size_t>(r)] - w0) > 1e-3f * std::max(1.0f, w0)) {
+        vx::fail("{}: asymmetric --tensor-split is supported only for TP=2; TP=4 requires 4 equal weights (e.g. 25,25,25,25)",
+                 cmd_name);
+      }
+    }
+    return;
+  }
+  vx::fail("{}: --tensor-split is supported only for TP=2 or TP=4 (got TP={})", cmd_name, tp_world);
+}
+
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
                                               const std::vector<GpuCandidate>& gpus,
                                               const std::vector<GpuPairLink>& links,
@@ -969,14 +1007,23 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               DrafterTopologyKind drafter_kind,
                                               bool tp_link_force_p2p,
                                               uint64_t drafter_vram_tp4,
-                                              uint64_t lora_vram_tp4) {
+                                              uint64_t lora_vram_tp4,
+                                              int required_tp_world) {
   TopologySelection sel;
   if (gpus.empty()) {
+    if (required_tp_world > 1) {
+      vx::fail("select_optimal_gpu_topology: --tensor-split requires {} GPUs, but 0 usable GPUs were found",
+               required_tp_world);
+    }
     sel.devices = {0};
     sel.tp_world = 1;
     sel.link_label = "single-gpu";
     sel.reason = "no probed GPUs; defaulting to device 0";
     return sel;
+  }
+  if (required_tp_world > 1 && static_cast<int>(gpus.size()) < required_tp_world) {
+    vx::fail("select_optimal_gpu_topology: --tensor-split with {} weights requires at least {} usable GPUs (found {})",
+             required_tp_world, required_tp_world, gpus.size());
   }
 
   auto make_env_single = [](const GpuCandidate& g) {
@@ -1049,7 +1096,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     o.tp_keep_full_head_on_rank0 = (tp > 1) && keep_full_head_rank0;
     try {
       const auto sp = build_split_plan(model, env, o);
-      out_full_vram = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer);
+      out_full_vram = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer && sp.head_in_vram);
       out_ffn_ratio = sp.ffn_vram_ratio;
       out_spare = (sp.usable_vram_budget > sp.total_vram_used_bytes)
                       ? (sp.usable_vram_budget - sp.total_vram_used_bytes)
@@ -1087,7 +1134,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     }
   }
 
-  if (gpus.size() < 2 || !allow_tp2) {
+  if ((gpus.size() < 2 || !allow_tp2) && required_tp_world <= 1) {
     const auto& g = gpus[best_single_idx];
     sel.devices = {g.device_id};
     sel.tp_world = 1;
@@ -1116,6 +1163,10 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   bool best_eff_nvlink = false;
   uint64_t best_pair_spare = 0;
   double best_pair_score = -1e18;
+  bool have_any_pair = false;
+  size_t best_any_a = 0, best_any_b = 1;
+  bool best_any_p2p = false, best_any_nvlink = false;
+  double best_any_pair_score = -1e18;
   for (size_t i = 0; i < gpus.size(); ++i) {
     for (size_t j = i + 1; j < gpus.size(); ++j) {
       const auto& ga = gpus[i];
@@ -1132,6 +1183,18 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       env.vram_total_bytes = std::min(env.vram_total_bytes, env_b.vram_total_bytes);
       env.vram_free_bytes = std::min(env.vram_free_bytes, env_b.vram_free_bytes);
       env.gddr_bw_gbs = std::min(env.gddr_bw_gbs, env_b.gddr_bw_gbs);
+
+      const double pair_tot_free_gib = static_cast<double>(ga.vram_free_bytes + gb.vram_free_bytes) / 1073741824.0;
+      const double any_link_bonus = eff_nvlink ? 1e6 : (eff_p2p ? (4e5 + lk.p2p_bi_gbs * 1000.0) : 0.0);
+      const double any_score = any_link_bonus + pair_tot_free_gib * 500.0 + (ga.cc_major == gb.cc_major ? 5e4 : 0.0);
+      if (!have_any_pair || any_score > best_any_pair_score) {
+        have_any_pair = true;
+        best_any_pair_score = any_score;
+        best_any_a = i;
+        best_any_b = j;
+        best_any_p2p = eff_p2p;
+        best_any_nvlink = eff_nvlink;
+      }
 
       const bool dflash_sharded = is_dflash && can_shard_dflash_tp2 && eff_p2p;
       const uint64_t df_vram = dflash_sharded ? drafter_vram_tp2 : drafter_vram_tp1;
@@ -1170,6 +1233,10 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   bool best_quad_eff_nvlink = false;
   uint64_t best_quad_spare = 0;
   double best_quad_score = -1e18;
+  bool have_any_quad = false;
+  std::array<size_t, 4> best_any_quad = {0, 1, 2, 3};
+  bool best_any_quad_p2p = false, best_any_quad_nvlink = false;
+  double best_any_quad_score = -1e18;
   if (gpus.size() >= 4) {
     const size_t n = gpus.size();
     for (size_t a = 0; a < n; ++a) {
@@ -1206,6 +1273,18 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
               if (gpus[idx[k]].cc_major != gpus[a].cc_major) same_cc = false;
             }
 
+            const double sym_free_gib = static_cast<double>(env4.vram_free_bytes) / 1073741824.0;
+            const double link_bonus = all_nvlink ? 1e6 : (all_p2p ? (4e5 + min_bi_gbs * 1000.0) : 0.0);
+            const double arch_bonus = same_cc ? 5e4 : 0.0;
+            const double any_q_score = link_bonus + arch_bonus + sym_free_gib * 500.0;
+            if (!have_any_quad || any_q_score > best_any_quad_score) {
+              have_any_quad = true;
+              best_any_quad_score = any_q_score;
+              best_any_quad = idx;
+              best_any_quad_p2p = all_p2p;
+              best_any_quad_nvlink = all_nvlink;
+            }
+
             const bool dflash_sharded4 = is_dflash && can_shard_dflash_tp4 && all_p2p;
             const uint64_t df_vram4 = dflash_sharded4 ? drafter_vram_tp4 : drafter_vram_tp1;
             const bool need_full_head_rank0_4 = is_dflash && !dflash_sharded4;
@@ -1216,9 +1295,6 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
               continue;
             }
 
-            const double sym_free_gib = static_cast<double>(env4.vram_free_bytes) / 1073741824.0;
-            const double link_bonus = all_nvlink ? 1e6 : (all_p2p ? (4e5 + min_bi_gbs * 1000.0) : 0.0);
-            const double arch_bonus = same_cc ? 5e4 : 0.0;
             const double sym_ratio = static_cast<double>(env4.vram_total_bytes) /
                                      static_cast<double>(std::max<uint64_t>(1ull, max_tot));
             const double score = link_bonus + arch_bonus + sym_free_gib * 500.0 + sym_ratio * 2e4 + env4.gddr_bw_gbs;
@@ -1234,6 +1310,37 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
         }
       }
     }
+  }
+
+  // P1-3: Honor explicit `--tensor-split` weight count during `--devices auto` selection!
+  if (required_tp_world == 2) {
+    const size_t ia = have_valid_pair ? best_a : best_any_a;
+    const size_t ib = have_valid_pair ? best_b : best_any_b;
+    const bool p2p = have_valid_pair ? best_eff_p2p : best_any_p2p;
+    const bool nvl = have_valid_pair ? best_eff_nvlink : best_any_nvlink;
+    const auto& ga = gpus[ia];
+    const auto& gb = gpus[ib];
+    sel.devices = {ga.device_id, gb.device_id};
+    sel.tp_world = 2;
+    sel.tp_p2p = p2p;
+    sel.tp_nvlink = nvl;
+    sel.link_label = nvl ? "NVLink-P2P" : (p2p ? "PCIe-P2P" : "PCIe-Host-LL8");
+    sel.reason = std::format("2x TP=2 ({},{}) via {} (--tensor-split 2-GPU constraint)",
+                             ga.device_id, gb.device_id, sel.link_label);
+    return sel;
+  }
+  if (required_tp_world == 4) {
+    const auto& q = have_valid_quad ? best_quad : best_any_quad;
+    const bool p2p = have_valid_quad ? best_quad_eff_p2p : best_any_quad_p2p;
+    const bool nvl = have_valid_quad ? best_quad_eff_nvlink : best_any_quad_nvlink;
+    sel.devices = {gpus[q[0]].device_id, gpus[q[1]].device_id, gpus[q[2]].device_id, gpus[q[3]].device_id};
+    sel.tp_world = 4;
+    sel.tp_p2p = p2p;
+    sel.tp_nvlink = nvl;
+    sel.link_label = nvl ? "NVLink-P2P" : (p2p ? "PCIe-P2P" : "PCIe-Host-LL8");
+    sel.reason = std::format("4x TP=4 ({},{},{},{}) via {} (--tensor-split 4-GPU constraint)",
+                             sel.devices[0], sel.devices[1], sel.devices[2], sel.devices[3], sel.link_label);
+    return sel;
   }
 
   // 3) Choose 4-GPU TP=4 vs 2-GPU TP=2 vs Best 1-GPU:
@@ -1321,14 +1428,14 @@ ServingTopologyPlan build_serving_topology_plan(
   o1.drafter_vram_bytes = has_dflash ? (dflash_base_vram_bytes + dflash_kv_per_slot_bytes) : base_opts.drafter_vram_bytes;
   o1.drafter_loaded = base_opts.drafter_loaded || has_dflash;
   const auto sp1 = build_split_plan(model, hw, o1);
-  const bool full_vram = (sp1.ffn_vram_ratio >= 0.999 && sp1.attn_layers_in_vram == model.n_layer);
+  const bool full_vram = (sp1.ffn_vram_ratio >= 0.999 && sp1.attn_layers_in_vram == model.n_layer && sp1.head_in_vram);
 
   // Batch verify M_cap:
   //  - Full-VRAM Volta sm_70 (`k_vtq_qp_tc_m32_sm70`) & Ampere+ sm_80+ (`IMMA`): M_cap = 32!
   //  - CPU/DMA Hybrid offload (PCIe-bound): M_cap = 16 (keeps hybrid step latency tight).
   tp_plan.batch_spec_m_cap = (full_vram && hw.cc_major >= 7) ? 32 : 16;
 
-  // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio` AND exact per-GPU TP=2/4 fit!):
+  // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio`, full attention+head residency, AND exact per-GPU TP=2/4 fit!):
   if (requested_max_slots > 0) {
     tp_plan.max_slots = std::clamp(requested_max_slots, 1, 32);
   } else {
@@ -1350,7 +1457,8 @@ ServingTopologyPlan build_serving_topology_plan(
       const uint64_t expected_df_vram = (oc.spec_window_m > 1 || oc.drafter_loaded) ? oc.drafter_vram_bytes : 0ull;
       try {
         const auto spc = build_split_plan(model, hw, oc);
-        if (spc.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
+        if (spc.attn_layers_in_vram == model.n_layer && spc.head_in_vram &&
+            spc.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
             spc.drafter_vram_bytes >= expected_df_vram) {
           tp_plan.max_slots = cand;
           break;
@@ -1373,7 +1481,8 @@ ServingTopologyPlan build_serving_topology_plan(
     const uint64_t expected_q4_df = (oq4.spec_window_m > 1 || oq4.drafter_loaded) ? oq4.drafter_vram_bytes : 0ull;
     try {
       const auto spq4 = build_split_plan(model, hw, oq4);
-      if (spq4.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
+      if (spq4.attn_layers_in_vram == model.n_layer && spq4.head_in_vram &&
+          spq4.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
           spq4.drafter_vram_bytes >= expected_q4_df) {
         tp_plan.prefer_q4_kv_hint = true;
       }
@@ -1401,7 +1510,8 @@ ServingTopologyPlan build_serving_topology_plan(
                                 kHeadroomGuardBytes;
         try {
           const auto spd = build_split_plan(model, hw, od);
-          if (spd.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 && spd.drafter_vram_bytes >= od.drafter_vram_bytes) {
+          if (spd.attn_layers_in_vram == model.n_layer && spd.head_in_vram &&
+              spd.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 && spd.drafter_vram_bytes >= od.drafter_vram_bytes) {
             tp_plan.dflash_slots = cand;
             break;
           }
@@ -1483,6 +1593,11 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
         po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
       }
       const SplitPlan sp = build_split_plan(m, hw, po);
+      // P1-1: Single-GPU HybridDenseEngine always uploads ALL attention layers + full output head to VRAM
+      // (only FFN can offload to PCIe/CPU). Never pick an auto-ctx plan that spills attention or output head!
+      if (sp.attn_layers_in_vram != m.n_layer || !sp.head_in_vram) {
+        return false;
+      }
       if ((po.spec_window_m > 1 || po.drafter_loaded) && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) {
         return false;
       }

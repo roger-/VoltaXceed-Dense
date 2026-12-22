@@ -72,6 +72,23 @@ std::string build_hf_metadata_url(const HfRepoSpec& spec);
 bool cached_bundle_matches_requested_revision(const DiscoveredBundle& bundle,
                                               std::string_view requested_rev);
 
+// Selects the exact revision identifier to verify during offline fallback:
+// when metadata lookup already resolved an immutable 40-hex commit SHA before tree-listing failed,
+// verify offline cache against that resolved commit SHA rather than a mutable tag string (P1-11).
+std::string resolve_offline_fallback_check_rev(std::string_view requested_rev,
+                                               std::string_view resolved_commit_sha,
+                                               bool has_immutable_rev);
+
+// Atomically records `(provenance_token, optional ref=<requested_ref>)` into `<file_path>.vxd_rev`,
+// preserving other existing `ref=` mappings that point to the same immutable `provenance_token` (P1-11).
+void record_file_rev_ref(const std::filesystem::path& file_path,
+                         std::string_view provenance_token,
+                         std::string_view requested_ref = "");
+
+// Formats the exact runnable `vxd serve ...` hint printed by `vxd pull`, quoting `b.main_path` (plus
+// explicit `--drafter` and `--mmproj` paths when present) so sibling larger quants are never picked (P1-12).
+std::string format_pull_run_command(const DiscoveredBundle& b);
+
 // Selects required companion support files (e.g., `tokenizer.json` for FITQ models) from `all_repo_files`
 // so they are downloaded and verified from the exact same pinned revision as the selected model weights.
 std::vector<std::string> select_hf_support_files(const std::vector<std::string>& all_repo_files,

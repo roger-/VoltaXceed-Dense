@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1135,6 +1136,120 @@ std::string build_hf_metadata_url(const HfRepoSpec& spec) {
   return "https://huggingface.co/api/models/" + spec.repo_id();
 }
 
+std::string resolve_offline_fallback_check_rev(std::string_view requested_rev,
+                                               std::string_view resolved_commit_sha,
+                                               bool has_immutable_rev) {
+  if (has_immutable_rev && !resolved_commit_sha.empty()) {
+    return to_lower_ascii(trim_ws(resolved_commit_sha));
+  }
+  return trim_ws(requested_rev);
+}
+
+namespace {
+
+std::string build_merged_rev_sidecar_content(const fs::path& prov_dst,
+                                             std::string_view provenance_token,
+                                             std::string_view requested_ref,
+                                             bool* out_already_up_to_date = nullptr) {
+  const std::string want_tok = trim_ws(provenance_token);
+  const std::string want_ref = trim_ws(requested_ref);
+  std::string existing_tok;
+  std::vector<std::string> existing_refs;
+  std::error_code ec;
+  if (fs::is_regular_file(prov_dst, ec)) {
+    std::ifstream mf(prov_dst);
+    std::string line;
+    if (std::getline(mf, line)) {
+      existing_tok = trim_ws(line);
+      while (std::getline(mf, line)) {
+        const std::string t = trim_ws(line);
+        if (t.starts_with("ref=") && t.size() > 4) {
+          const std::string r = t.substr(4);
+          if (std::find(existing_refs.begin(), existing_refs.end(), r) == existing_refs.end()) {
+            existing_refs.push_back(r);
+          }
+        }
+      }
+    }
+  }
+  const std::string final_tok = !want_tok.empty() ? want_tok : existing_tok;
+  if (final_tok.empty()) {
+    if (out_already_up_to_date) *out_already_up_to_date = true;
+    return {};
+  }
+  const bool same_tok = (!existing_tok.empty() && existing_tok == final_tok);
+  std::vector<std::string> final_refs;
+  if (same_tok) {
+    final_refs = existing_refs;
+  }
+  const bool has_want_ref =
+      want_ref.empty() ||
+      (std::find(final_refs.begin(), final_refs.end(), want_ref) != final_refs.end());
+  if (out_already_up_to_date) {
+    *out_already_up_to_date = same_tok && has_want_ref;
+  }
+  if (!want_ref.empty() && !has_want_ref) {
+    final_refs.push_back(want_ref);
+  }
+  std::string body = final_tok + "\n";
+  for (const auto& r : final_refs) {
+    body += "ref=" + r + "\n";
+  }
+  return body;
+}
+
+std::string shell_quote_cli_path(const fs::path& p) {
+  const std::string raw = vx::platform::path_to_utf8(p);
+  std::string out = "\"";
+  for (char c : raw) {
+    if (c == '"') out += "\\\"";
+    else out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+}  // namespace
+
+void record_file_rev_ref(const std::filesystem::path& file_path,
+                         std::string_view provenance_token,
+                         std::string_view requested_ref) {
+  if (file_path.empty()) return;
+  fs::path prov_dst = file_path;
+  prov_dst += ".vxd_rev";
+  bool up_to_date = false;
+  const std::string body = build_merged_rev_sidecar_content(prov_dst, provenance_token, requested_ref, &up_to_date);
+  if (up_to_date || body.empty()) return;
+  fs::path prov_tmp = prov_dst;
+  prov_tmp += ".vxd_dl";
+  {
+    std::ofstream out(prov_tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      vx::fail("record_file_rev_ref: failed creating '{}'", vx::platform::path_to_utf8(prov_tmp));
+    }
+    out.write(body.data(), static_cast<std::streamsize>(body.size()));
+    out.flush();
+    out.close();
+    if (!out) {
+      std::error_code rec;
+      fs::remove(prov_tmp, rec);
+      vx::fail("record_file_rev_ref: failed writing '{}'", vx::platform::path_to_utf8(prov_tmp));
+    }
+  }
+  commit_staged_files_atomic({{prov_tmp, prov_dst}});
+}
+
+std::string format_pull_run_command(const DiscoveredBundle& b) {
+  std::string cmd = "vxd serve " + shell_quote_cli_path(b.main_path);
+  if (!b.drafter_path.empty()) {
+    cmd += " --drafter " + shell_quote_cli_path(b.drafter_path);
+  }
+  if (!b.mmproj_path.empty()) {
+    cmd += " --mmproj " + shell_quote_cli_path(b.mmproj_path);
+  }
+  return cmd;
+}
+
 bool cached_bundle_matches_requested_revision(const DiscoveredBundle& bundle,
                                               std::string_view requested_rev) {
   const std::string want = trim_ws(requested_rev);
@@ -1904,9 +2019,13 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       const auto existing = scan_gguf_entries_in_dir(repo_dir);
       if (!existing.empty()) {
         const DiscoveredBundle cached = discover_model_bundle(repo_dir, 0, spec.filter);
-        if (!cached_bundle_matches_requested_revision(cached, spec.revision)) {
-          vx::fail("vxd pull: offline cache in '{}' does not match requested revision '@{}' (curl rc={})",
-                   vx::platform::path_to_utf8(repo_dir), spec.revision, rc);
+        // P1-11: If metadata lookup already resolved an immutable commit SHA before tree-listing failed,
+        // verify cached shards + companions against that resolved commit SHA rather than just the mutable tag!
+        const std::string check_rev = resolve_offline_fallback_check_rev(
+            spec.revision, pinned_rev, has_immutable_rev);
+        if (!cached_bundle_matches_requested_revision(cached, check_rev)) {
+          vx::fail("vxd pull: offline cache in '{}' does not match requested revision '{}' (curl rc={})",
+                   vx::platform::path_to_utf8(repo_dir), check_rev, rc);
         }
         if (!opts.quiet) {
           std::fprintf(stderr, "[HUB] Offline fallback: using cached bundle in '%s'\n",
@@ -2146,10 +2265,12 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     verified_selected_paths.push_back(repo_dir / vx::platform::utf8_path(rf.local_name));
   }
 
-  // Read-only fast path: if every selected file is ALREADY cryptographically/provenance-verified on disk,
+  // Read-only fast path: if every selected file is ALREADY cryptographically/provenance-verified on disk
+  // AND its `.vxd_rev` sidecar already records the current `(want_id, ref=<spec.revision>)` mapping,
   // build the bundle directly from `verified_selected_paths` WITHOUT creating lockfiles or writing to disk!
   if (fs::is_directory(repo_dir, ec)) {
     bool all_cached = true;
+    bool any_rev_needs_update = false;
     std::unordered_map<std::string, fs::path> cached_paths;
     for (const auto& rf : selected) {
       if (!is_live_file_valid(rf, /*announce=*/true)) {
@@ -2157,8 +2278,16 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         break;
       }
       cached_paths[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
+      const std::string exp_sha = expected_sha_for(rf);
+      const std::string want_id = provenance_token_for(rf, exp_sha);
+      if (!want_id.empty()) {
+        const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vxd_rev");
+        bool up_to_date = false;
+        (void)build_merged_rev_sidecar_content(prov_dst, want_id, spec.revision, &up_to_date);
+        if (!up_to_date) any_rev_needs_update = true;
+      }
     }
-    if (all_cached) {
+    if (all_cached && !any_rev_needs_update) {
       if (!check_filter_main_model(cached_paths)) {
         vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
                  spec.filter, spec.repo_id());
@@ -2278,6 +2407,20 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       if (!opts.quiet) {
         std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
       }
+      // P1-11: Even on SHA cache hit, persist verified `(want_id, ref=<spec.revision>)` into `.vxd_rev`
+      // atomically so subsequent offline `vxd serve hf:org/repo@tag` matches the verified revision!
+      const std::string want_id_cached = provenance_token_for(rf, exp_sha);
+      if (!want_id_cached.empty()) {
+        const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vxd_rev");
+        bool up_to_date = false;
+        const std::string prov_body =
+            build_merged_rev_sidecar_content(prov_dst, want_id_cached, spec.revision, &up_to_date);
+        if (!up_to_date && !prov_body.empty()) {
+          const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".vxd_rev.vxd_dl");
+          write_staged_text_strict(prov_tmp, prov_body, "provenance sidecar");
+          staged_swaps.emplace_back(prov_tmp, prov_dst);
+        }
+      }
       staged_or_live_path[rf.local_name] = dst;
       continue;
     }
@@ -2347,8 +2490,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vxd_rev");
     if (!want_id.empty()) {
       const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".vxd_rev.vxd_dl");
-      std::string prov_body = want_id + "\n";
-      if (!spec.revision.empty()) prov_body += "ref=" + spec.revision + "\n";
+      const std::string prov_body = build_merged_rev_sidecar_content(prov_dst, want_id, spec.revision);
       write_staged_text_strict(prov_tmp, prov_body, "provenance sidecar");
       staged_swaps.emplace_back(prov_tmp, prov_dst);
     } else {
@@ -2646,10 +2788,13 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       const fs::path osd = vx::platform::utf8_path(other.source_dir);
       const std::string odir = is_direct_child_of_canonical_root(osd, root) ? dir_label_for_model_id(osd) : std::string();
       const std::string ofn = vx::platform::path_to_utf8(other.main_path.filename());
-      bool collides = (to_lower_ascii(other.display_name) == q_low) || (to_lower_ascii(ofn) == q_low);
+      const std::string ostem = vx::platform::path_to_utf8(other.main_path.stem());
+      bool collides = (to_lower_ascii(other.display_name) == q_low) || (to_lower_ascii(ofn) == q_low) ||
+                      (other.num_shards == 1 && to_lower_ascii(ostem) == q_low);
       if (!collides && !odir.empty()) {
         collides = (to_lower_ascii(odir + "/" + other.display_name) == q_low) ||
-                   (to_lower_ascii(odir + "/" + ofn) == q_low);
+                   (to_lower_ascii(odir + "/" + ofn) == q_low) ||
+                   (other.num_shards == 1 && to_lower_ascii(odir + "/" + ostem) == q_low);
       }
       if (collides) conflicts.push_back(&other);
     }
@@ -2678,20 +2823,55 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     for (const auto& fp : files_to_delete) {
       assert_safe_delete_under_cache_root(fp, root, /*target_is_dir=*/false);
     }
-    bool removed_any = false;
-    for (const auto& fp : files_to_delete) {
+    // P1-13: Atomic/verified all-shards deletion!
+    // Phase 1: Stage EVERY shard by renaming to a unique temp name in the same directory; if ANY file
+    // is locked or cannot be moved, roll back ALL prior renames so the split group is NEVER half-deleted!
+    std::vector<std::pair<fs::path, fs::path>> staged_rm;
+    staged_rm.reserve(files_to_delete.size());
+    const uint64_t nonce = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    for (size_t i = 0; i < files_to_delete.size(); ++i) {
+      const fs::path& fp = files_to_delete[i];
+      fs::path tmp_rm = fp;
+      tmp_rm += ".vxd_rm_" + std::to_string(nonce) + "_" + std::to_string(i);
       std::error_code rec;
-      if (fs::remove(fp, rec) && !rec) {
-        removed_any = true;
-        remove_sidecar_revs_safe(fp, root);
+      fs::rename(fp, tmp_rm, rec);
+      if (rec) {
+        for (auto it = staged_rm.rbegin(); it != staged_rm.rend(); ++it) {
+          std::error_code rbk_ec;
+          fs::rename(it->second, it->first, rbk_ec);
+        }
+        vx::fail("vxd rm: failed to remove '{}' ({}); restored all {} file(s) untouched",
+                 vx::platform::path_to_utf8(fp), rec.message(), files_to_delete.size());
+      }
+      staged_rm.emplace_back(fp, tmp_rm);
+    }
+    // Phase 2: All shards were safely staged -> unlink every staged file and verify zero failures!
+    std::vector<std::string> unlink_errors;
+    for (const auto& [orig_fp, tmp_rm] : staged_rm) {
+      std::error_code rec;
+      const bool ok = fs::remove(tmp_rm, rec);
+      if (rec || !ok) {
+        unlink_errors.push_back(vx::platform::path_to_utf8(orig_fp) + " (" +
+                                (rec ? rec.message() : std::string("remove returned false")) + ")");
+      } else {
+        remove_sidecar_revs_safe(orig_fp, root);
       }
     }
-    if (removed_any && is_direct_child_of_canonical_root(sd, root)) {
+    if (!unlink_errors.empty()) {
+      std::string joined;
+      for (size_t i = 0; i < unlink_errors.size(); ++i) {
+        if (i > 0) joined += "; ";
+        joined += unlink_errors[i];
+      }
+      vx::fail("vxd rm: failed deleting staged shard file(s) for '{}': {}", target->id, joined);
+    }
+    if (is_direct_child_of_canonical_root(sd, root)) {
       assert_safe_delete_under_cache_root(sd, root, /*target_is_dir=*/true);
       std::error_code eec;
       if (fs::is_empty(sd, eec) && !eec) (void)fs::remove(sd, eec);
     }
-    return removed_any;
+    return true;
   }
 
   // Unambiguous `org/repo` or `org__repo` directory with ZERO colliding model IDs:

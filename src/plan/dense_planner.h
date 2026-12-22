@@ -119,6 +119,7 @@ struct SplitPlan {
   uint64_t host_embd_ple_bytes = 0;
 
   int attn_layers_in_vram = 0;
+  bool head_in_vram = true;
   double ffn_vram_ratio = 0.0;
   double ffn_dma_ratio = 0.0;
   double ffn_cpu_ratio = 0.0;
@@ -220,8 +221,28 @@ inline constexpr DrafterTopologyKind classify_dflash_topology_kind(bool can_shar
 inline constexpr uint64_t kCompanionDrafterWorkspaceReserveBytes = 256ull * 1024 * 1024;
 uint64_t estimate_companion_drafter_vram_bytes(const model::DenseModelSpec& drafter_spec);
 
+// Validates explicit `--tensor-split` weights uniformly across `plan`, `run`, `serve`, `chat`, and `tp2_engine.cu`:
+//   - empty split: always valid (auto/symmetric)
+//   - TP=1: rejects explicit `--tensor-split`
+//   - TP=2: requires 2 positive finite weights
+//   - TP=4: requires 4 equal positive finite weights (symmetric sharding)
+void validate_tensor_split_for_tp_world(int tp_world,
+                                        const std::vector<float>& tensor_split,
+                                        std::string_view cmd_name = "vxd");
+
+// Resolves effective DFlash slot count for auto-ctx & topology sizing identically across `run` and `serve`.
+inline int resolve_effective_dflash_slots(int requested_max_slots,
+                                          int requested_dflash_slots,
+                                          int concurrency = 1) {
+  if (requested_dflash_slots <= 0) return 1;
+  const int eff_slots = (requested_max_slots > 0) ? std::max(concurrency, requested_max_slots) : concurrency;
+  const int cap = (eff_slots > 1) ? std::min(eff_slots, 16) : 16;
+  return std::clamp(requested_dflash_slots, 1, cap);
+}
+
 // Automatically picks the optimal 1-GPU, 2-GPU, or 4-GPU subset from visible/candidate GPUs
 // based on model VRAM fit, symmetric VRAM capacity, and P2P/NVLink interconnect topology.
+// Optional `required_tp_world` (`0` = auto, `2` or `4` = constrained by explicit `--tensor-split` count).
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
                                               const std::vector<GpuCandidate>& gpus,
                                               const std::vector<GpuPairLink>& links,
@@ -233,7 +254,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
                                               bool tp_link_force_p2p = false,
                                               uint64_t drafter_vram_tp4 = 0,
-                                              uint64_t lora_vram_tp4 = 0);
+                                              uint64_t lora_vram_tp4 = 0,
+                                              int required_tp_world = 0);
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.

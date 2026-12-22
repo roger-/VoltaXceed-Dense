@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,15 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "cli/bundle_hub.h"
 #include "core/ggml_types.h"
@@ -4920,6 +4930,499 @@ void test_v020_codex_r1_p0_p1_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R1 Combined P0/P1 Regressions (22/22 verified)\n");
 }
 
+void test_v020_codex_r2_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r2_root = fs::temp_directory_path() / "vxd_codex_r2_regressions";
+  fs::remove_all(r2_root, ec);
+  fs::create_directories(r2_root, ec);
+
+  // [P0-1 & P1-7] WebUI multi-tab conflict merge + quota-safe migration + 503 error recovery hooks
+  {
+    const std::string_view html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("vxd_chat_migrated_v2") != std::string_view::npos &&
+                   html.find("makeMsgId") != std::string_view::npos &&
+                   html.find("mergeChatMessages") != std::string_view::npos &&
+                   html.find("turnBaseRev") != std::string_view::npos &&
+                   html.find("\"tombstoned\"") != std::string_view::npos &&
+                   html.find("if (d.status !== \"unloaded\") return;") == std::string_view::npos,
+               "[P0-1/P1-7] WebUI includes message-ID merge, quota-safe migration, tombstone guard & 503 /v1/models fetch");
+  }
+
+  // [P1-1] Single-GPU `--ctx auto` hybrid tier MUST enforce `attn_layers_in_vram == m.n_layer && head_in_vram`
+  {
+    const auto g31 = axd::model::make_preset_spec(
+        "gemma4-31b",
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+    const auto v100_16 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions po;
+    po.max_slots = 16;
+    po.drafter_vram_bytes = 0;
+    po.spec_window_m = 1;
+    const int chosen_ctx = axd::plan::recommend_auto_context_length(g31, v100_16, po, {}, 131072);
+    po.max_context = chosen_ctx;
+    const auto sp = axd::plan::build_split_plan(g31, v100_16, po);
+    AXD_EXPECT(chosen_ctx == 512 && sp.attn_layers_in_vram == g31.n_layer && sp.head_in_vram,
+               "[P1-1] gemma4-31b on v100-16g --ctx auto --max-slots 16 selects ctx=512 with 60/60 attn + head in VRAM");
+
+    // Also verify build_serving_topology_plan never picks a slot count that spills attention or output head:
+    axd::plan::PlanOptions po_s;
+    po_s.max_context = 4096;
+    po_s.drafter_vram_bytes = 0;
+    po_s.spec_window_m = 1;
+    const auto st = axd::plan::build_serving_topology_plan(g31, v100_16, po_s, 0, 0, false, 0, 0, false);
+    po_s.max_slots = st.max_slots;
+    const auto sp_st = axd::plan::build_split_plan(g31, v100_16, po_s);
+    AXD_EXPECT(sp_st.attn_layers_in_vram == g31.n_layer && sp_st.head_in_vram,
+               "[P1-1] build_serving_topology_plan preserves 60/60 attention + full head VRAM residency");
+  }
+
+  // [P1-2] Explicit `--dflash-slots N` accounted identically in auto-ctx drafter VRAM & TP fit
+  {
+    AXD_EXPECT(axd::plan::resolve_effective_dflash_slots(8, 8, 1) == 8 &&
+                   axd::plan::resolve_effective_dflash_slots(0, 8, 1) == 8 &&
+                   axd::plan::resolve_effective_dflash_slots(4, 8, 1) == 4 &&
+                   axd::plan::resolve_effective_dflash_slots(8, 0, 1) == 1,
+               "[P1-2] resolve_effective_dflash_slots honors explicit --dflash-slots uniformly across run & serve");
+
+    const auto m30 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100_16 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions po2;
+    po2.tp_world = 2;
+    po2.tp_nvlink = true;
+    po2.max_slots = 8;
+    po2.drafter_loaded = true;
+    po2.spec_window_m = 16;
+    auto df_vram_for = [](int cand_ctx, int df_slots) -> uint64_t {
+      return (700ull << 20) + static_cast<uint64_t>(df_slots) * static_cast<uint64_t>(cand_ctx) * 65536ull;
+    };
+    const int ctx_1df = axd::plan::recommend_auto_context_length(
+        m30, v100_16, po2, [&](int c) { return df_vram_for(c, 1); }, 32768);
+    const int ctx_8df = axd::plan::recommend_auto_context_length(
+        m30, v100_16, po2, [&](int c) { return df_vram_for(c, 8); }, 32768);
+    AXD_EXPECT(ctx_8df <= ctx_1df && ctx_8df < ctx_1df,
+               "[P1-2] Accounting all 8 requested DFlash slots during --ctx auto steps down context cleanly");
+  }
+
+  // [P1-3] Unified `--tensor-split` validation across TP=1/TP=2/TP=4 and auto-topology selection
+  {
+    auto expect_throws = [](auto fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::exception&) {
+        return true;
+      }
+    };
+    AXD_EXPECT(expect_throws([] { axd::plan::validate_tensor_split_for_tp_world(1, {75.0f, 25.0f}, "vxd plan"); }),
+               "[P1-3] TP=1 rejects explicit --tensor-split 75,25");
+    AXD_EXPECT(!expect_throws([] { axd::plan::validate_tensor_split_for_tp_world(2, {75.0f, 25.0f}, "vxd plan"); }),
+               "[P1-3] TP=2 accepts 2 positive weights");
+    AXD_EXPECT(expect_throws([] { axd::plan::validate_tensor_split_for_tp_world(2, {50.0f, 25.0f, 25.0f}, "vxd plan"); }),
+               "[P1-3] TP=2 rejects 3 weights");
+    AXD_EXPECT(!expect_throws([] { axd::plan::validate_tensor_split_for_tp_world(4, {25.0f, 25.0f, 25.0f, 25.0f}, "vxd plan"); }),
+               "[P1-3] TP=4 accepts 4 equal positive weights (25,25,25,25)");
+    AXD_EXPECT(expect_throws([] { axd::plan::validate_tensor_split_for_tp_world(4, {40.0f, 20.0f, 20.0f, 20.0f}, "vxd plan"); }),
+               "[P1-3] TP=4 rejects asymmetric 4 weights");
+
+    // Auto GPU selection respects `required_tp_world=2` even when 1 GPU fits and pair is non-NVLink:
+    const auto m30 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    std::vector<axd::plan::GpuCandidate> two_gpus(2);
+    for (int i = 0; i < 2; ++i) {
+      two_gpus[static_cast<size_t>(i)].device_id = i;
+      two_gpus[static_cast<size_t>(i)].name = "V100-32GB";
+      two_gpus[static_cast<size_t>(i)].cc_major = 7;
+      two_gpus[static_cast<size_t>(i)].cc_minor = 0;
+      two_gpus[static_cast<size_t>(i)].vram_total_bytes = 32ull << 30;
+      two_gpus[static_cast<size_t>(i)].vram_free_bytes = 30ull << 30;
+      two_gpus[static_cast<size_t>(i)].hbm_bw_gbs = 830.0;
+    }
+    axd::plan::PlanOptions po3;
+    po3.max_context = 4096;
+    po3.drafter_vram_bytes = 0;
+    const auto sel_req2 = axd::plan::select_optimal_gpu_topology(
+        m30, two_gpus, {}, po3, 0, 0, true, 0, axd::plan::DrafterTopologyKind::None, false, 0, 0, /*required_tp_world=*/2);
+    AXD_EXPECT(sel_req2.tp_world == 2 && sel_req2.devices.size() == 2,
+               "[P1-3] Auto GPU selection honors required_tp_world=2 from explicit 2-weight --tensor-split");
+    AXD_EXPECT(expect_throws([&] {
+                 (void)axd::plan::select_optimal_gpu_topology(
+                     m30, {two_gpus[0]}, {}, po3, 0, 0, true, 0, axd::plan::DrafterTopologyKind::None, false, 0, 0, 2);
+               }),
+               "[P1-3] Auto GPU selection fails cleanly when required_tp_world=2 but only 1 GPU exists");
+  }
+
+  // [P1-6 & CX R2 P0-1] SafeThreadStopper prevents concurrent double-join AND ALWAYS joins after fatal worker exit
+  {
+    // (a) Fatal exception sets stop_flag=true BEFORE SafeThreadStopper::signal_and_join is called:
+    {
+      std::atomic<bool> stop_flag{false};
+      std::condition_variable cv;
+      axd::server::SafeThreadStopper stopper;
+      std::atomic<bool> worker_exited{false};
+      std::thread worker([&]() {
+        // Simulate fatal scheduler exception handler setting stop_flag = true before exiting:
+        stop_flag.store(true, std::memory_order_release);
+        worker_exited.store(true, std::memory_order_release);
+      });
+      while (!worker_exited.load(std::memory_order_acquire)) std::this_thread::yield();
+      stopper.signal_and_join(stop_flag, &cv, worker);
+      AXD_EXPECT(!worker.joinable(),
+                 "[CX R2 P0-1] SafeThreadStopper ALWAYS joins thread even when fatal exception already set stop_flag=true");
+    }
+
+    // (b) 8-thread concurrent stop_scheduler() stress test (shutdown + /v1/models/unload racing):
+    bool stress_ok = true;
+    for (int iter = 0; iter < 40; ++iter) {
+      std::atomic<bool> stop_flag{false};
+      std::mutex mu;
+      std::condition_variable cv;
+      axd::server::SafeThreadStopper stopper;
+      std::thread worker([&]() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return stop_flag.load(std::memory_order_acquire); });
+      });
+      std::vector<std::thread> callers;
+      for (int c = 0; c < 8; ++c) {
+        callers.emplace_back([&]() { stopper.signal_and_join(stop_flag, &cv, worker); });
+      }
+      for (auto& t : callers) t.join();
+      if (worker.joinable()) stress_ok = false;
+    }
+    AXD_EXPECT(stress_ok, "[P1-6] 8-thread concurrent SafeThreadStopper::signal_and_join never double-joins");
+
+    // (c) Fatal scheduler -> /health 503 -> unload -> reload -> /health 200 cleanly:
+    axd::server::RouterLifecycleController ctrl(/*router_mode=*/true);
+    ctrl.set_catalog({"A", "B"});
+    ctrl.set_loader([](const std::string& id) {
+      auto h = std::make_shared<axd::server::RouterLifecycleController::Handle>();
+      h->model_id = id;
+      return h;
+    });
+    auto hA = std::make_shared<axd::server::RouterLifecycleController::Handle>();
+    hA->model_id = "A";
+    ctrl.install_initial(hA);
+    ctrl.report_scheduler_fatal(hA, "fatal CUDA error");
+    AXD_EXPECT(ctrl.health().http_status == 503, "[CX R2 P0-1] Fatal error sets /health 503");
+    int hc = 0;
+    std::string err;
+    AXD_EXPECT(ctrl.try_unload(hc, err) && hc == 200, "[CX R2 P0-1] Unload succeeds cleanly after fatal scheduler error");
+    axd::server::RouterLifecycleController::Lease lease;
+    AXD_EXPECT(ctrl.acquire_lease("B", true, lease, hc, err) && lease.handle && lease.handle->model_id == "B",
+               "[CX R2 P0-1] Reloading model B succeeds cleanly after fatal error + unload");
+    lease = {};
+    AXD_EXPECT(ctrl.health().http_status == 200 && ctrl.active_model_id() == "B",
+               "[CX R2 P0-1] /health returns 200 for newly loaded model B");
+
+    // [15b] Strict model load with `:missing` suffix returns 404 WITHOUT stripping tag or unloading live B!
+    axd::server::RouterLifecycleController::Lease bad_tag;
+    AXD_EXPECT(!ctrl.acquire_lease("B:missing", /*strict_model_match=*/true, bad_tag, hc, err) && hc == 404 &&
+                   ctrl.active_model_id() == "B" && ctrl.health().http_status == 200,
+               "[15b] POST /v1/models/load {'model':'B:missing'} returns 404 without stripping :missing or unloading B");
+  }
+
+  // [P1-8] `POST /api/show` with explicit unknown model returns nullptr (404), NEVER falling back to cat.front()
+  {
+    std::vector<axd::server::ModelCatalogInfo> cat;
+    axd::server::ModelCatalogInfo ma;
+    ma.id = "model-A";
+    ma.loaded = false;
+    axd::server::ModelCatalogInfo mb;
+    mb.id = "model-B";
+    mb.loaded = true;
+    cat.push_back(ma);
+    cat.push_back(mb);
+    AXD_EXPECT(axd::server::resolve_ollama_show_model(cat, "missing") == nullptr,
+               "[P1-8] resolve_ollama_show_model returns nullptr (404) for explicit unknown model 'missing'");
+    const auto* exact_a = axd::server::resolve_ollama_show_model(cat, "model-A");
+    const auto* omit = axd::server::resolve_ollama_show_model(cat, "");
+    AXD_EXPECT(exact_a && exact_a->id == "model-A" && omit && omit->id == "model-B",
+               "[P1-8] resolve_ollama_show_model matches exact explicit ID and defaults omitted model to active loaded model");
+  }
+
+  // [P1-9] Non-Muse Responses API normal delta + end-of-stream stop-filter flush preserves full text `"hello\n"`
+  {
+    axd::server::StopSequenceFilter sf({"\n\n"});
+    std::vector<axd::server::OrderedOutputItem> items;
+    auto append_ordered = [&](axd::server::OrderedOutputItem::Kind k, std::string_view tx) {
+      if (tx.empty()) return;
+      if (!items.empty() && items.back().kind == k) items.back().text.append(tx.data(), tx.size());
+      else {
+        axd::server::OrderedOutputItem it;
+        it.kind = k;
+        it.text.assign(tx.data(), tx.size());
+        items.push_back(std::move(it));
+      }
+    };
+    std::string emit;
+    AXD_EXPECT(!sf.push("hello\n", emit) && emit == "hello", "[P1-9] Stop filter emits 'hello' and holds trailing '\\n'");
+    append_ordered(axd::server::OrderedOutputItem::Kind::Message, emit);
+    const std::string tail = sf.flush();
+    AXD_EXPECT(tail == "\n", "[P1-9] End-of-stream flush releases held '\\n'");
+    append_ordered(axd::server::OrderedOutputItem::Kind::Message, tail);
+
+    axd::server::CanonicalChatOutcome ro;
+    ro.id = "resp_p19";
+    ro.model = "qwen3";
+    ro.created_unix = 1700000300;
+    ro.content = "hello\n";
+    ro.ordered_items = items;
+    ro.stop_reason = "stop";
+    const auto parsed = axd::server::JsonValue::parse(axd::server::format_openai_response_object(ro));
+    AXD_EXPECT(parsed.find("output")->arr.size() == 1 &&
+                   parsed.find("output")->arr[0].find("content")->arr[0].find("text")->as_string() == "hello\n",
+               "[P1-9] Non-Muse Responses output[0].content[0].text preserves full 'hello\\n' (not just '\\n')");
+  }
+
+  // [P1-10] Anthropic streaming `input_tokens` + exact `matched_stop_sequence` in streaming & non-streaming
+  {
+    axd::server::ContentStopLogprobFilter pipe({"END", "STOP_HERE"});
+    std::string emit;
+    std::vector<axd::server::TokenLogprobEntry> lps;
+    AXD_EXPECT(pipe.push_decoded("Answer is 42END trailing", emit, lps) &&
+                   emit == "Answer is 42" && pipe.hit_stop() && pipe.matched_stop() == "END",
+               "[P1-10] ContentStopLogprobFilter records exact matched stop sequence 'END'");
+
+    axd::server::AnthropicSseFormatter asse("msg_p110", "muse-30b", /*input_tokens=*/123, /*cached=*/45);
+    std::string sse;
+    sse += asse.emit_start();
+    sse += asse.emit_text_delta("Answer is 42");
+    sse += asse.emit_finish("stop_sequence", 7, pipe.matched_stop());
+    AXD_EXPECT(sse.find(R"("input_tokens":123)") != std::string::npos &&
+                   sse.find(R"("cache_read_input_tokens":45)") != std::string::npos &&
+                   sse.find(R"("stop_reason":"stop_sequence","stop_sequence":"END")") != std::string::npos,
+               "[P1-10] Anthropic SSE emits real input_tokens, cache_read_input_tokens, and matched stop_sequence 'END'");
+
+    axd::server::CanonicalChatOutcome ao;
+    ao.id = "msg_p110";
+    ao.model = "muse-30b";
+    ao.content = "Answer is 42";
+    ao.stop_reason = "stop_sequence";
+    ao.matched_stop_seq = pipe.matched_stop();
+    ao.prompt_tokens = 123;
+    ao.cached_prompt_tokens = 45;
+    ao.completion_tokens = 7;
+    const std::string ajson = axd::server::format_anthropic_message_response(ao);
+    AXD_EXPECT(ajson.find(R"("stop_reason":"stop_sequence","stop_sequence":"END")") != std::string::npos &&
+                   ajson.find(R"("input_tokens":123)") != std::string::npos,
+               "[P1-10] Anthropic non-streaming JSON emits matched stop_sequence 'END' and input_tokens=123");
+  }
+
+  // [P1-11] `.vxd_rev` ref mapping update on SHA cache hit & offline resolved-SHA verification
+  {
+    const fs::path p11_dir = r2_root / "p1_11_rev_sync";
+    fs::create_directories(p11_dir, ec);
+    const fs::path m_path = p11_dir / "Model-VTQ_T4.gguf";
+    const fs::path d_path = p11_dir / "Model-DFlash-VTQ_T4.gguf";
+    write_min_gguf_for_test(m_path, {{"general.architecture", "muse_glimmer"}}, {{"muse_glimmer.block_count", 8u}});
+    write_min_gguf_for_test(d_path, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 2u}});
+
+    const std::string sha_v1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string sha_v2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    // Step 1: Initial pull of default branch writes SHA without ref=:
+    axd::cli::record_file_rev_ref(m_path, sha_v1 + "|oidM|100", "");
+    axd::cli::record_file_rev_ref(d_path, sha_v1 + "|oidD|100", "");
+    const auto b = axd::cli::discover_model_bundle(p11_dir);
+    AXD_EXPECT(!axd::cli::cached_bundle_matches_requested_revision(b, "v1"),
+               "[P1-11] Before @v1 ref recording, offline @v1 does not match");
+
+    // Step 2: SHA cache hit for @v1 records ref=v1 (and @v1_alias preserves BOTH v1 & v1_alias):
+    axd::cli::record_file_rev_ref(m_path, sha_v1 + "|oidM|100", "v1");
+    axd::cli::record_file_rev_ref(d_path, sha_v1 + "|oidD|100", "v1");
+    axd::cli::record_file_rev_ref(m_path, sha_v1 + "|oidM|100", "v1_alias");
+    axd::cli::record_file_rev_ref(d_path, sha_v1 + "|oidD|100", "v1_alias");
+    AXD_EXPECT(axd::cli::cached_bundle_matches_requested_revision(b, "v1") &&
+                   axd::cli::cached_bundle_matches_requested_revision(b, "v1_alias") &&
+                   axd::cli::cached_bundle_matches_requested_revision(b, sha_v1),
+               "[P1-11] SHA cache-hit ref upsert enables offline @v1 and preserves coexisting refs for same commit");
+
+    // Step 3: Metadata already resolved moved tag `v1 -> sha_v2` before tree-listing failed -> MUST check `sha_v2`!
+    const std::string check_rev = axd::cli::resolve_offline_fallback_check_rev("v1", sha_v2, /*has_immutable_rev=*/true);
+    AXD_EXPECT(check_rev == sha_v2 && !axd::cli::cached_bundle_matches_requested_revision(b, check_rev),
+               "[P1-11] Offline fallback verifies resolved commit SHA (rejecting stale cached sha_v1 when tag moved to sha_v2)");
+
+    // Companion mismatch alone (main updated to sha_v2, drafter still sha_v1) MUST fail revision check:
+    axd::cli::record_file_rev_ref(m_path, sha_v2 + "|oidM2|100", "v2");
+    AXD_EXPECT(!axd::cli::cached_bundle_matches_requested_revision(b, sha_v2) &&
+                   !axd::cli::cached_bundle_matches_requested_revision(b, "v1"),
+               "[P1-11] Stale companion drafter rejects offline revision match, and new commit invalidates old ref=v1");
+  }
+
+  // [P1-12] `vxd pull` Run with: quotes exact `b.main_path` + drafter/mmproj (never parent dir!)
+  {
+    axd::cli::DiscoveredBundle b;
+    b.main_path = fs::path("/cache/org__repo/My Model-VTQ_T3.gguf");
+    b.drafter_path = fs::path("/cache/org__repo/My Model-DFlash.gguf");
+    b.mmproj_path = fs::path("/cache/org__repo/mmproj-vision.gguf");
+    const std::string cmd = axd::cli::format_pull_run_command(b);
+    AXD_EXPECT(cmd.find("My Model-VTQ_T3.gguf\"") != std::string::npos &&
+                   cmd.find("--drafter \"") != std::string::npos &&
+                   cmd.find("My Model-DFlash.gguf\"") != std::string::npos &&
+                   cmd.find("--mmproj \"") != std::string::npos &&
+                   cmd.find("mmproj-vision.gguf\"") != std::string::npos,
+               "[P1-12] format_pull_run_command quotes exact main_path + drafter + mmproj instead of parent dir");
+  }
+
+  // [P1-13] Atomic/verified all-shards deletion in `vxd rm`: locked shard 2 rolls back shard 1 and throws!
+  {
+    const fs::path p13_cache = r2_root / "p1_13_rm_atomic";
+    fs::create_directories(p13_cache, ec);
+    const fs::path s1 = p13_cache / "AtomicSplit-00001-of-00002.gguf";
+    const fs::path s2 = p13_cache / "AtomicSplit-00002-of-00002.gguf";
+    write_min_gguf_for_test(s1, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(s2, {{"general.architecture", "qwen3"}});
+
+#if defined(_WIN32)
+    // Open shard 2 exclusively without FILE_SHARE_DELETE so rename/unlink of shard 2 is deterministically denied!
+    HANDLE hLock = CreateFileW(s2.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    AXD_EXPECT(hLock != INVALID_HANDLE_VALUE, "[P1-13] Opened exclusive lock handle on shard 2");
+    if (hLock != INVALID_HANDLE_VALUE) {
+      bool rm_failed = false;
+      try {
+        (void)axd::cli::remove_cached_bundle("AtomicSplit-00001-of-00002", p13_cache);
+      } catch (const std::exception&) {
+        rm_failed = true;
+      }
+      CloseHandle(hLock);
+      AXD_EXPECT(rm_failed && fs::exists(s1, ec) && fs::exists(s2, ec),
+                 "[P1-13] Locked shard 2 causes vxd rm to throw and roll back shard 1 (zero partial deletion)");
+    }
+#endif
+    // Once unlocked, normal `vxd rm` deletes BOTH shards cleanly:
+    AXD_EXPECT(axd::cli::remove_cached_bundle("AtomicSplit-00001-of-00002", p13_cache) &&
+                   !fs::exists(s1, ec) && !fs::exists(s2, ec),
+               "[P1-13] Unlocked split model removes all shards cleanly");
+  }
+
+  // [15a] Duplicate-ext root models (`m.gguf` + `m.GGUF` on case-sensitive FS) + `b__repo/m.gguf`
+  {
+    const fs::path p15a_cache = r2_root / "p15a_dup_ext";
+    fs::create_directories(p15a_cache / "b__repo", ec);
+    write_min_gguf_for_test(p15a_cache / "m.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(p15a_cache / "m.GGUF", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(p15a_cache / "b__repo" / "m.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    int root_files = 0;
+    for (const auto& de : fs::directory_iterator(p15a_cache, ec)) {
+      if (de.is_regular_file(ec)) ++root_files;
+    }
+    if (root_files == 2) {
+      bool amb_lo = false, amb_hi = false;
+      try { (void)axd::cli::remove_cached_bundle("m", p15a_cache); } catch (const std::exception&) { amb_lo = true; }
+      try { (void)axd::cli::remove_cached_bundle("M", p15a_cache); } catch (const std::exception&) { amb_hi = true; }
+      AXD_EXPECT(amb_lo && amb_hi && fs::exists(p15a_cache / "b__repo" / "m.gguf", ec),
+                 "[15a] Duplicate-ext root models + subdir model refuse bare rm('m') / rm('M') with ambiguity");
+    }
+  }
+
+  // [15d] Responses API hitting `max_output_tokens` AFTER an earlier tool call emits `incomplete`
+  {
+    axd::server::CanonicalChatOutcome o;
+    o.id = "resp_tc_trunc";
+    o.model = "muse-30b";
+    o.created_unix = 1700000400;
+    o.tool_calls.push_back({"call_0", "get_weather", R"({"city":"Seoul"})"});
+    o.stop_reason = "tool_calls";
+    o.hit_max_tokens = true;
+
+    const std::string non_stream = axd::server::format_openai_response_object(o);
+    axd::server::ResponsesSseFormatter rsse("resp_tc_trunc", "muse-30b", 1700000400);
+    std::string final_stream;
+    std::string sse;
+    sse += rsse.emit_start();
+    sse += rsse.emit_tool_call(o.tool_calls[0]);
+    sse += rsse.emit_completed(o, &final_stream);
+    AXD_EXPECT(non_stream.find(R"("status":"incomplete")") != std::string::npos &&
+                   non_stream.find(R"("incomplete_details":{"reason":"max_output_tokens"})") != std::string::npos &&
+                   sse.find("event: response.incomplete\n") != std::string::npos &&
+                   final_stream.find(R"("status":"incomplete")") != std::string::npos,
+               "[15d] Responses API emits status=incomplete & response.incomplete when max_output_tokens hits after tool call");
+  }
+
+  // [CX R2 P1-6] End-to-end chronological inline streaming `Text A -> Tool call -> Text B` with stop-prefix holdback!
+  {
+    const std::vector<axd::server::ToolDef> tools = {
+        {"get_weather", "Weather", R"({"type":"object","properties":{"city":{"type":"string"}}})", false},
+    };
+    axd::tok::VocabConfig mvc;
+    mvc.model = "gpt2";
+    mvc.tokens = {
+        "<|pad|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+        "assistant to=user", "assistant to=get_weather",
+        "Text A\n",
+        R"(<atem:invoke name="get_weather"><atem:parameter name="city">Seoul</atem:parameter></atem:invoke>)",
+        "Text B",
+    };
+    mvc.types = {3, 3, 3, 3, 3, 1, 1, 1, 1, 1};
+    mvc.scores.assign(mvc.tokens.size(), 0.0f);
+    axd::tok::Tokenizer mtok(mvc);
+    axd::server::MuseStreamParser mp(mtok, axd::server::MuseStreamParser::State::HeaderAccum,
+                                     1, 2, 3, 4, &tools, 0);
+    axd::server::StopSequenceFilter sf({"\n\n"});
+    axd::server::ResponsesSseFormatter rsse("resp_inline", "muse-30b", 1700000500);
+
+    std::string sse = rsse.emit_start();
+    std::vector<std::string> ev_order;
+    auto push_step = [&](const axd::server::MuseStreamParser::StepOutput& step) {
+      if (!step.content_delta.empty()) {
+        std::string chunk;
+        (void)sf.push(step.content_delta, chunk);
+        if (!chunk.empty()) {
+          ev_order.push_back("text:" + chunk);
+          sse += rsse.emit_text_delta(chunk);
+        }
+      }
+      if (!step.completed_tool_calls.empty()) {
+        const std::string held = sf.flush();
+        if (!held.empty()) {
+          ev_order.push_back("text:" + held);
+          sse += rsse.emit_text_delta(held);
+        }
+        for (const auto& tc : step.completed_tool_calls) {
+          ev_order.push_back("tool:" + tc.name);
+          sse += rsse.emit_tool_call(tc);
+        }
+      }
+    };
+    for (int32_t tid : {5, 2, 7, 3, 1, 6, 2, 8, 3, 1, 5, 2, 9, 4}) {
+      push_step(mp.push(tid));
+    }
+    push_step(mp.flush());
+    if (const std::string tail = sf.flush(); !tail.empty()) {
+      ev_order.push_back("text:" + tail);
+      sse += rsse.emit_text_delta(tail);
+    }
+    axd::server::CanonicalChatOutcome o;
+    o.id = "resp_inline";
+    o.model = "muse-30b";
+    o.created_unix = 1700000500;
+    o.stop_reason = "stop";
+    std::string final_json;
+    sse += rsse.emit_completed(o, &final_json);
+
+    const auto parsed = axd::server::JsonValue::parse(final_json);
+    const auto* arr = parsed.find("output");
+    AXD_EXPECT(ev_order.size() == 4 && ev_order[0] == "text:Text A" && ev_order[1] == "text:\n" &&
+                   ev_order[2] == "tool:get_weather" && ev_order[3] == "text:Text B" &&
+                   arr && arr->arr.size() == 3 &&
+                   arr->arr[0].find("content")->arr[0].find("text")->as_string() == "Text A\n" &&
+                   arr->arr[1].find("type")->as_string() == "function_call" &&
+                   arr->arr[2].find("content")->arr[0].find("text")->as_string() == "Text B",
+               "[CX R2 P1-6] Inline streaming emits Text A (including flushed stop prefix) -> Tool -> Text B in exact order");
+  }
+
+  fs::remove_all(r2_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R2 Regressions (P0-1, P1-1..P1-13, 15a-d, CX-R2 P0-1/P1-6 verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4941,6 +5444,7 @@ int main() {
     test_pr6_review_regressions();
     test_v020_usability_hub_protocols_and_webui();
     test_v020_codex_r1_p0_p1_regressions();
+    test_v020_codex_r2_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

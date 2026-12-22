@@ -372,6 +372,16 @@ uint64_t hash_vision_result(const axd::vision::VisionEncodeResult& er) {
   return h ? h : 1ull;
 }
 
+uint64_t estimate_drafter_vram_for_ctx(const PreparedCompanionDrafter& comp,
+                                       int cand_ctx,
+                                       int dflash_slots) {
+  if (comp.use_dflash && comp.draft_mf) {
+    return axd::spec::estimate_dflash_vram_bytes(
+        *comp.draft_mf, cand_ctx, comp.dflash_tp_world, std::clamp(dflash_slots, 1, 16));
+  }
+  return comp.drafter_vram_reserve;
+}
+
 // Probes GPUs and resolves `--devices auto` (or multi-GPU candidate lists) using model VRAM fit + P2P/NVLink topology!
 // When user explicitly specifies 1, 2, or 4 GPUs (e.g. `0`, `2,3`, `2,3,4,5`), probes ONLY those GPUs (never touching busy peers).
 ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_devices,
@@ -383,9 +393,16 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
                                                    uint64_t lora_vram_tp2 = 0,
                                                    int req_dflash_slots = 1,
                                                    uint64_t lora_vram_tp4 = 0,
-                                                   const std::vector<float>& tensor_split = {}) {
+                                                   const std::vector<float>& tensor_split = {},
+                                                   std::string_view cmd_name = "vxd") {
+  // P1-3: Validate explicit `--tensor-split` weight shape upfront before probing GPUs!
+  if (!tensor_split.empty()) {
+    const int want_w = static_cast<int>(tensor_split.size());
+    axd::plan::validate_tensor_split_for_tp_world(want_w, tensor_split, cmd_name);
+  }
   ResolvedGpuTopology out;
   if (req_devices.size() == 1 || req_devices.size() == 2 || req_devices.size() == 4) {
+    axd::plan::validate_tensor_split_for_tp_world(static_cast<int>(req_devices.size()), tensor_split, cmd_name);
     out.devices = req_devices;
     vx::probe::Options po;
     po.devices = out.devices;
@@ -447,6 +464,7 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   }
 
   if (cands.empty()) {
+    axd::plan::validate_tensor_split_for_tp_world(1, tensor_split, cmd_name);
     out.devices = {0};
     out.hw = axd::plan::envelope_from_probe(out.pr, 0);
     out.sel.devices = {0};
@@ -523,11 +541,14 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   // Select optimal topology, then verify live CUDA P2P (`prepare_tp_p2p` + u64 stress probe) ONLY on the chosen subset.
   // If live P2P verification downgrades a TP=2/4 subset to Host-LL8 (changing unsharded DFlash + full Rank-0 head VRAM),
   // update `pair_links` with the observed ground truth and re-evaluate candidates cleanly.
+  const int required_tp_world = tensor_split.empty() ? 0 : static_cast<int>(tensor_split.size());
   while (true) {
     out.sel = axd::plan::select_optimal_gpu_topology(
         mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2,
-        /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p, df_vram_tp4, lora_vram_tp4);
+        /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p, df_vram_tp4, lora_vram_tp4,
+        required_tp_world);
     out.devices = out.sel.devices;
+    axd::plan::validate_tensor_split_for_tp_world(static_cast<int>(out.devices.size()), tensor_split, cmd_name);
 
     vx::probe::Options sel_po;
     sel_po.devices = out.devices;
@@ -792,7 +813,7 @@ int cmd_pull(int argc, char** argv) {
   if (!b.mmproj_path.empty()) {
     std::printf("       Vision : %s\n", vx::platform::path_to_utf8(b.mmproj_path).c_str());
   }
-  std::printf("       Run with: vxd serve %s\n", vx::platform::path_to_utf8(b.main_path.parent_path()).c_str());
+  std::printf("       Run with: %s\n", axd::cli::format_pull_run_command(b).c_str());
   return 0;
 }
 
@@ -972,18 +993,11 @@ int cmd_plan(int argc, char** argv) {
     }
   }
   (void)tensor_split_auto;
-  if (!tensor_split.empty()) {
-    if (popts.tp_world == 2) {
-      if (tensor_split.size() != 2) {
-        vx::fail("vxd plan: --tensor-split with --tp 2 requires exactly 2 positive weights (got {})",
-                 tensor_split.size());
-      }
-      const double r0 = static_cast<double>(tensor_split[0]) /
-                        (static_cast<double>(tensor_split[0]) + static_cast<double>(tensor_split[1]));
-      popts.tp_rank_share = std::clamp(std::max(r0, 1.0 - r0), 0.50, 0.90);
-    } else if (popts.tp_world == 4) {
-      vx::fail("vxd plan: asymmetric --tensor-split is supported only with --tp 2 (TP=4 uses uniform 25/25/25/25)");
-    }
+  axd::plan::validate_tensor_split_for_tp_world(popts.tp_world, tensor_split, "vxd plan");
+  if (popts.tp_world == 2 && tensor_split.size() == 2) {
+    const double r0 = static_cast<double>(tensor_split[0]) /
+                      (static_cast<double>(tensor_split[0]) + static_cast<double>(tensor_split[1]));
+    popts.tp_rank_share = std::clamp(std::max(r0, 1.0 - r0), 0.50, 0.90);
   }
 
   axd::model::DenseModelSpec mspec;
@@ -2037,7 +2051,9 @@ int cmd_run(int argc, char** argv) {
   if (temps.empty()) temps.push_back(0.0f);
   int min_pf_ctx = 0;
   for (int pf_len : prefill_only_lens) {
-    if (pf_len > 0) min_pf_ctx = std::max(min_pf_ctx, pf_len + 64);
+    // P1-4: Pure `--prefill-only N` resets KV every rep and engines check `needed_end_seq > max_context`,
+    // so exact-length benchmarks (`--ctx 4096 --prefill-only 4096`) require `min_pf_ctx == pf_len`, NOT `pf_len + 64`!
+    if (pf_len > 0) min_pf_ctx = std::max(min_pf_ctx, pf_len);
   }
   if (!auto_ctx && explicit_ctx && min_pf_ctx > max_ctx) {
     vx::fail("vxd run: --prefill-only requires context >= {} tokens, which exceeds explicit --ctx {}",
@@ -2086,11 +2102,12 @@ int cmd_run(int argc, char** argv) {
   const int req_slots_run = (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency;
   const int eff_req_slots_run = (concurrency > 1 || max_slots_req > 0) ? std::clamp(req_slots_run, 1, 32) : 1;
   const int eff_req_dflash_slots_run =
-      (concurrency > 1 && dflash_slots_req > 0) ? std::clamp(dflash_slots_req, 1, std::min(eff_req_slots_run, 16)) : 1;
+      axd::plan::resolve_effective_dflash_slots(max_slots_req, dflash_slots_req, concurrency);
   base_popts.max_slots = eff_req_slots_run;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, init_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_run, lora_vram_tp4, tensor_split);
+      devices, bound.spec, base_popts, drafter_arg, init_ctx, tp_link_mode, lora_vram_tp2,
+      eff_req_dflash_slots_run, lora_vram_tp4, tensor_split, "vxd run");
   devices = gtopo.devices;
   const auto& pr = gtopo.pr;
   const auto& hw = gtopo.hw;
@@ -2118,7 +2135,7 @@ int cmd_run(int argc, char** argv) {
   std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
 
-  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, init_ctx, 1);
+  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, init_ctx, eff_req_dflash_slots_run);
   auto& draft_mf = comp.draft_mf;
   auto& draft_rw = comp.draft_rw;
   const bool use_dflash = comp.use_dflash;
@@ -2136,13 +2153,11 @@ int cmd_run(int argc, char** argv) {
 
   if (auto_ctx) {
     auto drafter_for_ctx = [&](int cand_ctx) -> uint64_t {
-      if (use_dflash && draft_mf) {
-        return axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, comp.dflash_tp_world, 1);
-      }
-      return comp.drafter_vram_reserve;
+      return estimate_drafter_vram_for_ctx(comp, cand_ctx, eff_req_dflash_slots_run);
     };
     const int tp2_probe_slots = std::max(1, (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency);
     auto tp2_ctx_fits = [&](int cand_ctx) -> bool {
+      if (min_pf_ctx > 0 && cand_ctx < min_pf_ctx) return false;
       if (devices.size() != 2 || devices[0] == devices[1]) return true;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
       const uint64_t g0_ex = df_v + std::max(mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve) + popts.lora_vram_bytes;
@@ -2153,7 +2168,6 @@ int cmd_run(int argc, char** argv) {
           .fits_both_gpus;
     };
     max_ctx = axd::plan::recommend_auto_context_length(bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits);
-    if (min_pf_ctx > max_ctx) max_ctx = min_pf_ctx;
     popts.max_context = max_ctx;
     if (use_dflash && draft_mf) {
       comp.dflash_kv_per_slot_bytes = axd::spec::estimate_dflash_kv_per_slot_bytes(*draft_mf, max_ctx, comp.dflash_tp_world);
@@ -2161,8 +2175,8 @@ int cmd_run(int argc, char** argv) {
       comp.dflash_base_vram_bytes = (vram_1 > comp.dflash_kv_per_slot_bytes)
                                         ? (vram_1 - comp.dflash_kv_per_slot_bytes)
                                         : 0ull;
-      comp.drafter_vram_reserve = vram_1;
-      popts.drafter_vram_bytes = vram_1;
+      comp.drafter_vram_reserve = estimate_drafter_vram_for_ctx(comp, max_ctx, eff_req_dflash_slots_run);
+      popts.drafter_vram_bytes = comp.drafter_vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d on %s\n", max_ctx, hw.gpu_name.c_str());
   }
@@ -2182,7 +2196,7 @@ int cmd_run(int argc, char** argv) {
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts,
       (concurrency > 1 || max_slots_req > 0) ? req_slots_run : 1,
-      (concurrency > 1) ? dflash_slots_req : 1,
+      (concurrency > 1 || max_slots_req > 0 || dflash_slots_req != 0) ? dflash_slots_req : 1,
       use_dflash, comp.dflash_base_vram_bytes, comp.dflash_kv_per_slot_bytes, tp_p2p_active,
       tp_slot_fit_check_run);
   const int eff_slots = std::max(concurrency, srv_topo.max_slots);
@@ -3057,19 +3071,19 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   base_popts.cpu_geglu_skip_ratio = lp.geglu_skip;
   const int eff_req_slots_srv = (lp.max_slots_req > 0) ? std::clamp(lp.max_slots_req, 1, 32) : 1;
   const int eff_req_dflash_slots_srv =
-      (lp.max_slots_req > 0 && lp.dflash_slots_req > 0) ? std::clamp(lp.dflash_slots_req, 1, std::min(eff_req_slots_srv, 16)) : 1;
+      axd::plan::resolve_effective_dflash_slots(lp.max_slots_req, lp.dflash_slots_req, 1);
   base_popts.max_slots = eff_req_slots_srv;
 
   const auto gtopo = resolve_gpu_topology_for_model(
       lp.devices, bound.spec, base_popts, drafter_arg, max_ctx, lp.tp_link_mode,
-      lora_vram_tp2, eff_req_dflash_slots_srv, lora_vram_tp4, lp.tensor_split);
+      lora_vram_tp2, eff_req_dflash_slots_srv, lora_vram_tp4, lp.tensor_split, "vxd serve");
   const auto& devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;
   const bool tp_nvlink = gtopo.tp_nvlink;
   const int device = devices[0];
 
-  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, max_ctx, 1);
+  auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, max_ctx, eff_req_dflash_slots_srv);
   auto& draft_mf = comp.draft_mf;
   auto& draft_rw = comp.draft_rw;
   const bool use_dflash = comp.use_dflash;
@@ -3087,10 +3101,7 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
 
   if (lp.auto_ctx) {
     auto drafter_for_ctx = [&](int cand_ctx) -> uint64_t {
-      if (use_dflash && draft_mf) {
-        return axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, comp.dflash_tp_world, 1);
-      }
-      return comp.drafter_vram_reserve;
+      return estimate_drafter_vram_for_ctx(comp, cand_ctx, eff_req_dflash_slots_srv);
     };
     const int tp2_probe_slots = (lp.max_slots_req > 0) ? lp.max_slots_req : 1;
     auto tp2_ctx_fits = [&](int cand_ctx) -> bool {
@@ -3111,8 +3122,8 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
       comp.dflash_base_vram_bytes = (vram_1 > comp.dflash_kv_per_slot_bytes)
                                         ? (vram_1 - comp.dflash_kv_per_slot_bytes)
                                         : 0ull;
-      comp.drafter_vram_reserve = vram_1;
-      popts.drafter_vram_bytes = vram_1;
+      comp.drafter_vram_reserve = estimate_drafter_vram_for_ctx(comp, max_ctx, eff_req_dflash_slots_srv);
+      popts.drafter_vram_bytes = comp.drafter_vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for '%s' on %s (kv=%s)\n",
                 max_ctx, model_id.c_str(), hw.gpu_name.c_str(),
@@ -3785,7 +3796,8 @@ int cmd_chat(int argc, char** argv) {
   base_popts.max_slots = 1;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, init_ctx, tp_link_mode, lora_vram_tp2, 1, lora_vram_tp4, tensor_split);
+      devices, bound.spec, base_popts, drafter_arg, init_ctx, tp_link_mode, lora_vram_tp2, 1, lora_vram_tp4,
+      tensor_split, "vxd chat");
   devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;

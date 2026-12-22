@@ -1094,20 +1094,7 @@ struct HybridDenseEngine::Tp2Impl::State {
       } else {
         use_tp4_bulk_rsag = (transport == TpCommTransport::PcieP2pLl8);
       }
-      if (!cfg.tensor_split.empty()) {
-        if (cfg.tensor_split.size() != 4) {
-          vx::fail("Tp2Impl: TP=4 --tensor-split expects 4 weights (got {})", cfg.tensor_split.size());
-        }
-        const float w0 = cfg.tensor_split[0];
-        for (int r = 0; r < 4; ++r) {
-          if (!(cfg.tensor_split[r] > 0.0f) || !std::isfinite(cfg.tensor_split[r])) {
-            vx::fail("Tp2Impl: TP=4 --tensor-split weights must be positive finite numbers");
-          }
-          if (std::abs(cfg.tensor_split[r] - w0) > 1e-3f * std::max(1.0f, w0)) {
-            vx::fail("Tp2Impl: asymmetric --tensor-split is currently supported for TP=2; TP=4 uses symmetric sharding");
-          }
-        }
-      }
+      plan::validate_tensor_split_for_tp_world(world, cfg.tensor_split, "Tp2Impl");
     }
 
     // Resolve symmetric or heterogeneous asymmetric TP=2 split ratio `split_r0` via shared `resolve_tp2_asymmetric_split`:

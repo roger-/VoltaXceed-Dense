@@ -353,10 +353,12 @@ class StopSequenceFilter {
   std::string flush();
 
   bool hit_stop() const { return hit_; }
+  const std::string& matched_stop() const { return matched_stop_; }
 
  private:
   std::vector<std::string> stops_;
   std::string pending_;
+  std::string matched_stop_;
   bool hit_ = false;
 };
 
@@ -376,6 +378,7 @@ class ContentStopLogprobFilter {
              std::vector<TokenLogprobEntry>& released_lps_out);
 
   bool hit_stop() const { return stop_filter_.hit_stop(); }
+  const std::string& matched_stop() const { return stop_filter_.matched_stop(); }
 
  private:
   struct HeldLogprob {
@@ -417,6 +420,26 @@ inline bool can_admit_with_kv_reservation(int available_blocks,
                                           int candidate_needed_blocks) {
   return available_blocks >= active_reserved_blocks + candidate_needed_blocks;
 }
+
+// Reusable thread-safe one-shot worker join guard shared by `ActiveRuntime::stop_scheduler()` and
+// host unit tests (P1-6 + CX R2 P0-1): NEVER skips `join()` when `stop_requested_` was already set
+// by a fatal worker exception, and serializes concurrent callers so `join()` runs at most once.
+class SafeThreadStopper {
+ public:
+  void signal_and_join(std::atomic<bool>& stop_flag,
+                       std::condition_variable* cv,
+                       std::thread& th) {
+    stop_flag.store(true, std::memory_order_release);
+    if (cv) cv->notify_all();
+    std::lock_guard<std::mutex> lk(join_mu_);
+    if (th.joinable()) {
+      th.join();
+    }
+  }
+
+ private:
+  std::mutex join_mu_;
+};
 
 // Host-testable Router Mode & Single-Model lifecycle / health state machine mirroring `OpenAIServer`'s
 // exact locking & validation invariants (P1-9 unload guard, P1-10 unknown-model 404 before unload,
@@ -614,6 +637,7 @@ class OpenAIServer {
 
   using CanonicalDeltaCallback =
       std::function<bool(std::string_view content_delta, std::string_view reasoning_delta, const ToolCall* tool_opt)>;
+  using CanonicalStartCallback = std::function<bool(int prompt_tokens, int cached_prompt_tokens)>;
   bool run_canonical_chat(ActiveRuntime& ar,
                           const CanonicalChatInput& in,
                           uintptr_t sock_handle,
@@ -622,7 +646,8 @@ class OpenAIServer {
                           const CanonicalDeltaCallback& on_delta,
                           CanonicalChatOutcome& out,
                           int& err_http,
-                          std::string& err_msg);
+                          std::string& err_msg,
+                          const CanonicalStartCallback& on_start = {});
 
   ServerConfig cfg_;
   int64_t server_start_unix_ = 0;

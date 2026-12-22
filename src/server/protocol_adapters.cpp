@@ -543,7 +543,9 @@ std::string AnthropicSseFormatter::emit_tool_call(const ToolCall& tc) {
   return out;
 }
 
-std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_reason, int output_tokens) {
+std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_reason,
+                                               int output_tokens,
+                                               std::string_view matched_stop_seq) {
   if (finished_) return {};
   finished_ = true;
   std::string out;
@@ -555,7 +557,11 @@ std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_r
     jw.key("type").value("message_delta");
     jw.key("delta").begin_object();
     jw.key("stop_reason").value(map_canonical_stop_to_anthropic(canonical_stop_reason));
-    jw.key("stop_sequence").null();
+    if (canonical_stop_reason == "stop_sequence" && !matched_stop_seq.empty()) {
+      jw.key("stop_sequence").value(matched_stop_seq);
+    } else {
+      jw.key("stop_sequence").null();
+    }
     jw.end_object();
     jw.key("usage").begin_object();
     jw.key("output_tokens").value(output_tokens);
@@ -782,7 +788,7 @@ namespace {
 
 std::string format_openai_response_object_impl(const CanonicalChatOutcome& o,
                                                const std::vector<OrderedOutputItem>* explicit_items) {
-  const bool is_incomplete = (o.stop_reason == "length");
+  const bool is_incomplete = (o.stop_reason == "length" || o.hit_max_tokens);
   const std::string_view status = is_incomplete ? "incomplete" : "completed";
   vx::JsonWriter jw;
   jw.begin_object();
@@ -1230,7 +1236,7 @@ std::string ResponsesSseFormatter::emit_completed(const CanonicalChatOutcome& fi
   const std::string resp_json =
       format_openai_response_object_impl(final_outcome, closed_items_.empty() ? nullptr : &closed_items_);
   if (out_final_response_json) *out_final_response_json = resp_json;
-  const bool is_incomplete = (final_outcome.stop_reason == "length");
+  const bool is_incomplete = (final_outcome.stop_reason == "length" || final_outcome.hit_max_tokens);
   const std::string_view ev_type = is_incomplete ? "response.incomplete" : "response.completed";
   vx::JsonWriter jw;
   jw.begin_object();
@@ -1545,6 +1551,20 @@ std::string format_ollama_show_json(const ModelCatalogInfo& m) {
   jw.end_array();
   jw.end_object();
   return jw.str();
+}
+
+const ModelCatalogInfo* resolve_ollama_show_model(const std::vector<ModelCatalogInfo>& catalog,
+                                                  std::string_view want_name) {
+  if (!want_name.empty()) {
+    for (const auto& m : catalog) {
+      if (m.id == want_name) return &m;
+    }
+    return nullptr;
+  }
+  for (const auto& m : catalog) {
+    if (m.loaded) return &m;
+  }
+  return catalog.empty() ? nullptr : &catalog.front();
 }
 
 }  // namespace axd::server

@@ -2224,15 +2224,18 @@ bool StopSequenceFilter::push(std::string_view chunk, std::string& emit_out) {
   pending_.append(chunk);
 
   size_t best_pos = std::string::npos;
+  const std::string* best_stop = nullptr;
   for (const auto& st : stops_) {
     const size_t p = pending_.find(st);
     if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
       best_pos = p;
+      best_stop = &st;
     }
   }
   if (best_pos != std::string::npos) {
     emit_out = pending_.substr(0, best_pos);
     pending_.clear();
+    if (best_stop) matched_stop_ = *best_stop;
     hit_ = true;
     return true;
   }
@@ -3352,10 +3355,12 @@ struct OpenAIServer::BatchRequest {
 
   // Optional canonical-adapter mode (used by Anthropic / Responses / Ollama handlers):
   struct CanonicalEvent {
-    enum class Kind : uint8_t { Content = 0, Reasoning = 1, Tool = 2 };
+    enum class Kind : uint8_t { Start = 0, Content = 1, Reasoning = 2, Tool = 3 };
     Kind kind = Kind::Content;
     std::string text;
     ToolCall tool;
+    int prompt_tokens = 0;
+    int cached_prompt_tokens = 0;
   };
   bool canonical_mode = false;
   std::deque<CanonicalEvent> canonical_events;
@@ -3364,6 +3369,8 @@ struct OpenAIServer::BatchRequest {
   std::vector<ToolCall> canonical_tool_calls;
   std::vector<OrderedOutputItem> canonical_ordered_items;
   std::string canonical_stop_reason;
+  std::string canonical_matched_stop_seq;
+  bool canonical_hit_max_tokens = false;
 
   // Scheduler -> HTTP worker thread outbound queue (keeps socket I/O off GPU thread!):
   std::mutex mu;
@@ -3401,6 +3408,7 @@ struct RequestStreamState {
   bool role_chunk_pushed = false;
   bool hit_foreign_turn = false;
   bool stopped_single_tool_call = false;
+  bool canonical_started = false;
   bool in_thinking = false;
   bool sse_released = true;
   std::vector<BufferedSseDelta> buffered_sse;
@@ -3428,6 +3436,29 @@ struct RequestStreamState {
     it.kind = OrderedOutputItem::Kind::FunctionCall;
     it.tool_call = tc;
     ordered_items.push_back(std::move(it));
+  }
+  // P1-9: Unified canonical text/reasoning accumulator shared across Muse & non-Muse deltas and end-of-stream flushes.
+  void emit_canonical_text(OrderedOutputItem::Kind kind, std::string_view delta) {
+    if (delta.empty() || !req->canonical_mode) return;
+    append_ordered_text(kind, delta);
+    if (req->stream) {
+      OpenAIServer::BatchRequest::CanonicalEvent ev;
+      ev.kind = (kind == OrderedOutputItem::Kind::Reasoning)
+                    ? OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning
+                    : OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
+      ev.text.assign(delta.data(), delta.size());
+      push_canonical_event(std::move(ev));
+    }
+  }
+  // P1-10: Deliver exact prompt + cached prefix token counts to streaming adapters BEFORE first delta!
+  void notify_canonical_start(int prompt_tokens, int cached_prompt_tokens) {
+    if (!req->canonical_mode || !req->stream || canonical_started) return;
+    canonical_started = true;
+    OpenAIServer::BatchRequest::CanonicalEvent ev;
+    ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Start;
+    ev.prompt_tokens = prompt_tokens;
+    ev.cached_prompt_tokens = cached_prompt_tokens;
+    push_canonical_event(std::move(ev));
   }
 
   tok::StreamDecoder content_dec;
@@ -3834,13 +3865,7 @@ struct RequestStreamState {
     if (!step.reasoning_delta.empty()) {
       acc_reasoning += step.reasoning_delta;
       if (req->canonical_mode) {
-        append_ordered_text(OrderedOutputItem::Kind::Reasoning, step.reasoning_delta);
-        if (req->stream) {
-          OpenAIServer::BatchRequest::CanonicalEvent ev;
-          ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
-          ev.text = step.reasoning_delta;
-          push_canonical_event(std::move(ev));
-        }
+        emit_canonical_text(OrderedOutputItem::Kind::Reasoning, step.reasoning_delta);
       } else if (req->stream && !send_chat_sse_delta("reasoning_content", step.reasoning_delta)) {
         return false;
       }
@@ -3858,18 +3883,30 @@ struct RequestStreamState {
       if (!emit_chunk.empty()) {
         acc_content += emit_chunk;
         if (req->canonical_mode) {
-          append_ordered_text(OrderedOutputItem::Kind::Message, emit_chunk);
-          if (req->stream) {
-            OpenAIServer::BatchRequest::CanonicalEvent ev;
-            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
-            ev.text = emit_chunk;
-            push_canonical_event(std::move(ev));
-          }
+          emit_canonical_text(OrderedOutputItem::Kind::Message, emit_chunk);
         } else if (req->stream && !send_chat_sse_delta("content", emit_chunk, released_lps)) {
           return false;
         }
       }
       if (matched_stop) return false;
+    }
+    if (!step.completed_tool_calls.empty()) {
+      // CX R2 P1-6: Flush any held partial stop-prefix text BEFORE emitting inline tool call so
+      // `Text A -> Tool -> Text B` stays strictly chronological even when stop sequences are configured!
+      std::string held_before_tool;
+      std::vector<TokenLogprobEntry> held_lps;
+      content_pipe.flush("", held_before_tool, held_lps);
+      if (!held_lps.empty()) {
+        token_logprobs.insert(token_logprobs.end(), held_lps.begin(), held_lps.end());
+      }
+      if (!held_before_tool.empty()) {
+        acc_content += held_before_tool;
+        if (req->canonical_mode) {
+          emit_canonical_text(OrderedOutputItem::Kind::Message, held_before_tool);
+        } else if (req->stream && !send_chat_sse_delta("content", held_before_tool, held_lps)) {
+          return false;
+        }
+      }
     }
     for (const auto& tc : step.completed_tool_calls) {
       if (!req->tool_policy.is_tool_allowed(tc.name)) continue;
@@ -3938,12 +3975,7 @@ struct RequestStreamState {
         if (!tail.empty()) {
           acc_reasoning += tail;
           if (req->canonical_mode) {
-            if (req->stream) {
-              OpenAIServer::BatchRequest::CanonicalEvent ev;
-              ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
-              ev.text = tail;
-              push_canonical_event(std::move(ev));
-            }
+            emit_canonical_text(OrderedOutputItem::Kind::Reasoning, tail);
           } else if (req->stream && !send_chat_sse_delta("reasoning_content", tail)) {
             return false;
           }
@@ -3955,12 +3987,7 @@ struct RequestStreamState {
       if (!piece.empty()) {
         acc_reasoning += piece;
         if (req->canonical_mode) {
-          if (req->stream) {
-            OpenAIServer::BatchRequest::CanonicalEvent ev;
-            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
-            ev.text = piece;
-            push_canonical_event(std::move(ev));
-          }
+          emit_canonical_text(OrderedOutputItem::Kind::Reasoning, piece);
         } else if (req->stream && !send_chat_sse_delta("reasoning_content", piece)) {
           return false;
         }
@@ -3982,12 +4009,7 @@ struct RequestStreamState {
     if (!emit_chunk.empty()) {
       acc_content += emit_chunk;
       if (req->canonical_mode) {
-        if (req->stream) {
-          OpenAIServer::BatchRequest::CanonicalEvent ev;
-          ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
-          ev.text = emit_chunk;
-          push_canonical_event(std::move(ev));
-        }
+        emit_canonical_text(OrderedOutputItem::Kind::Message, emit_chunk);
       } else if (req->stream && !send_chat_sse_delta("content", emit_chunk, released_lps)) {
         return false;
       }
@@ -4108,13 +4130,7 @@ struct RequestStreamState {
       if (!held_tail.empty()) {
         acc_content += held_tail;
         if (req->canonical_mode) {
-          append_ordered_text(OrderedOutputItem::Kind::Message, held_tail);
-          if (req->stream) {
-            OpenAIServer::BatchRequest::CanonicalEvent ev;
-            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
-            ev.text = held_tail;
-            push_canonical_event(std::move(ev));
-          }
+          emit_canonical_text(OrderedOutputItem::Kind::Message, held_tail);
         } else if (req->stream) {
           (void)send_chat_sse_delta("content", held_tail, tail_lps);
         }
@@ -4124,13 +4140,7 @@ struct RequestStreamState {
       if (!rtail.empty()) {
         acc_reasoning += rtail;
         if (req->canonical_mode) {
-          append_ordered_text(OrderedOutputItem::Kind::Reasoning, rtail);
-          if (req->stream) {
-            OpenAIServer::BatchRequest::CanonicalEvent ev;
-            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
-            ev.text = rtail;
-            push_canonical_event(std::move(ev));
-          }
+          emit_canonical_text(OrderedOutputItem::Kind::Reasoning, rtail);
         } else if (req->stream) {
           (void)send_chat_sse_delta("reasoning_content", rtail);
         }
@@ -4146,13 +4156,7 @@ struct RequestStreamState {
       if (!final_tail.empty()) {
         acc_content += final_tail;
         if (req->canonical_mode) {
-          append_ordered_text(OrderedOutputItem::Kind::Message, final_tail);
-          if (req->stream) {
-            OpenAIServer::BatchRequest::CanonicalEvent ev;
-            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
-            ev.text = final_tail;
-            push_canonical_event(std::move(ev));
-          }
+          emit_canonical_text(OrderedOutputItem::Kind::Message, final_tail);
         } else if (req->stream) {
           (void)send_chat_sse_delta("content", final_tail, tail_lps);
         }
@@ -4176,6 +4180,7 @@ struct RequestStreamState {
             : (!all_tool_calls.empty() ? "tool_calls" : (content_pipe.hit_stop() ? "stop_sequence" : "stop"));
 
     if (req->canonical_mode) {
+      notify_canonical_start(prompt_len, res.reused_prefix_tokens);
       std::printf("[REQ #%llu slot=%d%s] prompt=%d (reused=%d, prefill=%d in %.1f ms) | gen=%d tok in %.1f ms (%.2f tok/s, E[tau]=%.2f) | stream=%s [canonical]%s%s\n",
                   static_cast<unsigned long long>(req->req_num),
                   slot_id,
@@ -4198,6 +4203,8 @@ struct RequestStreamState {
         req->canonical_tool_calls = std::move(all_tool_calls);
         req->canonical_ordered_items = std::move(ordered_items);
         req->canonical_stop_reason = std::string(finish_reason);
+        req->canonical_matched_stop_seq = content_pipe.matched_stop();
+        req->canonical_hit_max_tokens = hit_length;
         req->reported_prompt_tokens = prompt_len;
         req->reported_completion_tokens = reported_completion_tokens;
         req->final_res = res;
@@ -4422,6 +4429,7 @@ struct OpenAIServer::ActiveRuntime {
   std::vector<SlotSnapshot> slots_snap_;
   engine::KvPoolStats kv_pool_snap_;
 
+  SafeThreadStopper sched_stopper_;
   std::thread scheduler_thread_;
 
   ActiveRuntime(LoadedModelRuntime loaded,
@@ -4501,11 +4509,7 @@ struct OpenAIServer::ActiveRuntime {
   ~ActiveRuntime() { stop_scheduler(); }
 
   void stop_scheduler() {
-    stop_requested_.store(true, std::memory_order_release);
-    sched_cv_.notify_all();
-    if (scheduler_thread_.joinable()) {
-      scheduler_thread_.join();
-    }
+    sched_stopper_.signal_and_join(stop_requested_, &sched_cv_, scheduler_thread_);
   }
 
   bool is_stop_tok(int32_t tok_id) const {
@@ -4986,7 +4990,8 @@ void OpenAIServer::bind_listening_socket() {
 
 void OpenAIServer::serve_forever() {
   bind_listening_socket();
-  stop_requested_.store(false, std::memory_order_release);
+  // P1-5: Do NOT reset `stop_requested_` here — it initializes to `false` on construction,
+  // and resetting here would discard an early `request_stop()` from a failing async loader or signal handler!
 
   NativeSock lsock = kInvalidSock;
   {
@@ -5209,7 +5214,8 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& ar,
                                       const CanonicalDeltaCallback& on_delta,
                                       CanonicalChatOutcome& out,
                                       int& err_http,
-                                      std::string& err_msg) {
+                                      std::string& err_msg,
+                                      const CanonicalStartCallback& on_start) {
   const NativeSock csock = static_cast<NativeSock>(sock_handle);
   out = CanonicalChatOutcome{};
   out.id = req_id;
@@ -5347,15 +5353,19 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& ar,
       events.swap(breq->canonical_events);
       done = breq->finished;
     }
-    if (on_delta) {
+    if (on_delta || on_start) {
       for (const auto& ev : events) {
         bool ok = true;
-        if (ev.kind == BatchRequest::CanonicalEvent::Kind::Content) {
-          ok = on_delta(ev.text, {}, nullptr);
-        } else if (ev.kind == BatchRequest::CanonicalEvent::Kind::Reasoning) {
-          ok = on_delta({}, ev.text, nullptr);
-        } else if (ev.kind == BatchRequest::CanonicalEvent::Kind::Tool) {
-          ok = on_delta({}, {}, &ev.tool);
+        if (ev.kind == BatchRequest::CanonicalEvent::Kind::Start) {
+          if (on_start) ok = on_start(ev.prompt_tokens, ev.cached_prompt_tokens);
+        } else if (on_delta) {
+          if (ev.kind == BatchRequest::CanonicalEvent::Kind::Content) {
+            ok = on_delta(ev.text, {}, nullptr);
+          } else if (ev.kind == BatchRequest::CanonicalEvent::Kind::Reasoning) {
+            ok = on_delta({}, ev.text, nullptr);
+          } else if (ev.kind == BatchRequest::CanonicalEvent::Kind::Tool) {
+            ok = on_delta({}, {}, &ev.tool);
+          }
         }
         if (!ok) {
           breq->cancelled.store(true, std::memory_order_release);
@@ -5379,6 +5389,8 @@ bool OpenAIServer::run_canonical_chat(ActiveRuntime& ar,
   out.tool_calls = std::move(breq->canonical_tool_calls);
   out.ordered_items = std::move(breq->canonical_ordered_items);
   out.stop_reason = std::move(breq->canonical_stop_reason);
+  out.matched_stop_seq = std::move(breq->canonical_matched_stop_seq);
+  out.hit_max_tokens = breq->canonical_hit_max_tokens;
   out.prompt_tokens = breq->reported_prompt_tokens;
   out.cached_prompt_tokens = breq->final_res.reused_prefix_tokens;
   out.completion_tokens = breq->reported_completion_tokens;
@@ -5453,6 +5465,7 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
   std::vector<int> slot_df_valid_len(static_cast<size_t>(num_slots), 0);
   std::vector<ActiveBatchSlot> active;
   active.reserve(static_cast<size_t>(num_slots));
+  std::shared_ptr<BatchRequest> active_solo_req;
   std::shared_ptr<EmbeddingRequest> active_embed;
   std::string fatal_err;
 
@@ -5963,6 +5976,7 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
       as.dflash_synced = (as.df_valid_len == target_.seq_len_slot(as.slot_id));
     }
 
+    as.st->notify_canonical_start(prompt_len, as.res.reused_prefix_tokens);
     bool done_now = false;
     if (!as.st->emit_echo_if_needed()) {
       as.res.stopped_by_callback = true;
@@ -6343,6 +6357,16 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
       if (solo_eligible) {
         auto req = std::move(pending_queue_.front());
         pending_queue_.pop_front();
+        active_solo_req = req;
+        struct SoloCleanupGuard {
+          std::shared_ptr<BatchRequest>& slot_ref;
+          ~SoloCleanupGuard() {
+            if (slot_ref) {
+              std::lock_guard<std::mutex> glk(slot_ref->mu);
+              if (slot_ref->finished) slot_ref.reset();
+            }
+          }
+        } solo_guard{active_solo_req};
         pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
                                  std::memory_order_release);
         lk.unlock();
@@ -6450,6 +6474,7 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
           if (stop_requested_.load(std::memory_order_acquire)) return false;
           return st->on_token(tok_id);
         };
+        st->notify_canonical_start(static_cast<int>(prompt_ids.size()), static_cast<int>(lcp));
         if (num_slots > 1) {
           scfg.should_yield = [&]() -> bool {
             return pending_req_count_.load(std::memory_order_acquire) > 0;
@@ -6530,6 +6555,7 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
         slot0.res = std::move(res);
         slot0.gen_start = std::chrono::steady_clock::now();
         active.push_back(std::move(slot0));
+        active_solo_req.reset();
       }
     }
 
@@ -7098,6 +7124,19 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
       fatal_err.empty() ? std::string("Server shutting down") : ("Scheduler fatal error: " + fatal_err);
 
   // Shutdown/fatal cleanup: wake all active & queued clients cleanly so worker threads never hang.
+  if (active_solo_req) {
+    bool already_done = false;
+    {
+      std::lock_guard<std::mutex> slk(active_solo_req->mu);
+      already_done = active_solo_req->finished;
+    }
+    if (!already_done) {
+      RequestStreamState tmp_st(active_solo_req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
+                                thought_end_tok_id_, muse_eot_tok_id_);
+      tmp_st.fail(term_status, term_text, term_msg);
+    }
+    active_solo_req.reset();
+  }
   for (auto& as : active) {
     as.st->fail(term_status, term_text, term_msg);
     slot_in_use[static_cast<size_t>(as.slot_id)] = 0;
@@ -7576,14 +7615,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
         cat = snapshot_catalog_unlocked();
       }
-      const ModelCatalogInfo* found = nullptr;
-      for (const auto& m : cat) {
-        if (want_name.empty() || m.id == want_name) {
-          found = &m;
-          break;
-        }
-      }
-      if (!found && !cat.empty()) found = &cat.front();
+      const ModelCatalogInfo* found = resolve_ollama_show_model(cat, want_name);
       if (!found) {
         send_json_error(csock, 404, "Not Found", "Model not found: " + want_name, cors_origin, ka);
         return ka;
@@ -7732,11 +7764,14 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
 
       if (cin.stream) {
         bool hdrs_sent = false;
+        int stream_input_tokens = 0;
+        int stream_cached_tokens = 0;
         std::unique_ptr<AnthropicSseFormatter> fmt;
         auto ensure_started = [&]() -> bool {
           if (!hdrs_sent) {
             hdrs_sent = true;
-            fmt = std::make_unique<AnthropicSseFormatter>(msg_id, ar.cfg_.model_id, 0, 0);
+            fmt = std::make_unique<AnthropicSseFormatter>(
+                msg_id, ar.cfg_.model_id, stream_input_tokens, stream_cached_tokens);
             if (!send_all(csock, build_sse_http_headers(cors_origin, fmt->emit_start()))) return false;
           }
           return true;
@@ -7754,7 +7789,12 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
               if (tc_opt) chunk += fmt->emit_tool_call(*tc_opt);
               return chunk.empty() || send_all(csock, chunk);
             },
-            outcome, err_http, err_msg);
+            outcome, err_http, err_msg,
+            [&](int prompt_tokens, int cached_prompt_tokens) -> bool {
+              stream_input_tokens = prompt_tokens;
+              stream_cached_tokens = cached_prompt_tokens;
+              return ensure_started();
+            });
         if (!ok) {
           if (!hdrs_sent && err_http != 499) {
             send_json_error(csock, err_http > 0 ? err_http : 500,
@@ -7762,8 +7802,13 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
           }
           return false;
         }
+        if (!hdrs_sent) {
+          stream_input_tokens = outcome.prompt_tokens;
+          stream_cached_tokens = outcome.cached_prompt_tokens;
+        }
         if (ensure_started()) {
-          (void)send_all(csock, fmt->emit_finish(outcome.stop_reason, outcome.completion_tokens));
+          (void)send_all(csock, fmt->emit_finish(outcome.stop_reason, outcome.completion_tokens,
+                                                 outcome.matched_stop_seq));
         }
         return false;
       }
