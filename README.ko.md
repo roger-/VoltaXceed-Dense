@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/release-v0.1.3-2563EB.svg" alt="Release v0.1.3" /></a>
+  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/release-v0.1.4-2563EB.svg" alt="Release v0.1.4" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
   <a href="#냉각-유지-2-v100-16gb-nvlink-tp2-실측-벤치마크"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20482%20Solo%20%C2%B7%20962%20Batch%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
   <a href="#허깅페이스-vtq-모델-다운로드"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#멀티모달-비전-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-12%2F12%20Host%20%7C%2050%2F50%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-13%2F13%20Host%20%7C%2050%2F50%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
 **VoltaXceed-Dense (`vxd`)**는 단일 **16 GB NVIDIA Tesla V100 (`sm_70`)** 또는 **2× V100-16GB NVLink (`TP=2`)** 환경에서 **30B급 Dense VLM + `DFlash-2` 투기 디코딩 + 50레이어 비전 + 다중요청 연속 배칭 + Paged KV 프리픽스 공유 + 4-bit FWHT KV**를 구동하는 C++20/CUDA 추론·서빙 엔진입니다.
@@ -38,6 +38,7 @@ Volta 네이티브 **`VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** 및 **`F
 | **`All-VTQ_T4` (`4.125 bpw`)** ⭐ | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) | **`13.39 GiB`** | **`22.33 dB`** | **V100 16GB 최적 권장** — `14.87 / 15.21 GiB` (`30B + DF2 + 32K KV`, 오프로딩 `0%`, **`362.9 tok/s`**) |
 | **`All-VTQ_T3P5` (`3.625 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw) | **`11.77 GiB`** | **`18.93 dB`** | **V100 16GB 풀-VRAM + 비전** — `30B + DF2 + 50L 비전 VTQ_T5` (`651 MiB` 여유, **`146.9 tok/s`** VLM) |
 | **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **2× V100-16GB NVLink (`11.1 GiB/GPU`, 오프로드 `0%`, `349.0 tok/s`)** & V100 32GB — 준무손실 품질 |
+| **무검열 통합 (`T3P5` / `T4` / `T5`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ) | **`11.77` / `13.39` / `16.64 GiB`** | **`18.93` / `22.31` / `28.37 dB`** | **Abliterated 통합 레포** (`+ DFlash-2` + `50L 비전 mmproj` + `SHA256SUMS.txt` · `1× V100`: **`288.1 tok/s`** · `2× NVLink TP=2`: **`478.2` (`T4`) / `382.1 tok/s` (`T5`)** 무손실) |
 
 ### 멀티 모델 Dense `VTQ` 스위트 (공식 원본 & 비검열)
 
@@ -58,12 +59,12 @@ Volta 네이티브 **`VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** 및 **`F
 
 ## 빠른 시작
 
-### 1. 프리빌드 릴리즈 (`v0.1.3` Linux `sm_70`) 또는 소스 빌드
+### 1. 프리빌드 릴리즈 (`v0.1.4` Linux `sm_70`) 또는 소스 빌드
 
 ```bash
 # 방법 A: Linux x86_64 Volta sm_70 프리빌드 바이너리 (CUDA 12.x)
-curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.3/voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
+curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.4/voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
 export VXD=./vxd
 
 # 방법 B: 소스 빌드 (CUDA 12.8 / 12.9, -Werror 경고 0)
@@ -71,7 +72,7 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# 무결성 검증 (호스트 테스트 12/12 & 단일/TP=2 GPU 커널 검증 50/50 — M=32 VTQ-QP·멀티슬롯 배치 스펙·Paged KV·Q4-FWHT·PLE·LoRA·Embeddings 포함)
+# 무결성 검증 (호스트 테스트 13/13 & 단일/TP=2 GPU 커널 검증 50/50 — M=32 VTQ-QP·멀티슬롯 배치 스펙·Paged KV·Q4-FWHT·PLE·LoRA·Embeddings 포함)
 ./build-sm70/vxd-host-tests
 "$VXD" kcheck --device 0          # 단일 GPU
 "$VXD" kcheck --devices 0,1       # 듀얼 GPU NVLink TP=2 (50/50)

@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/release-v0.1.3-2563EB.svg" alt="Release v0.1.3" /></a>
+  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/release-v0.1.4-2563EB.svg" alt="Release v0.1.4" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
   <a href="#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20482%20Solo%20%C2%B7%20962%20Batch%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
   <a href="#pre-quantized-vtq-models-on-huggingface"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#multimodal-vision-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-12%2F12%20Host%20%7C%2050%2F50%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-13%2F13%20Host%20%7C%2050%2F50%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
 **VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference and continuous-batching serving engine built to run **30B-class Dense VLMs + `DFlash-2` Speculative Decoding + 50-layer Vision + Paged KV Prefix Sharing + 4-bit FWHT KV** on a **single 16 GB NVIDIA Tesla V100 (`sm_70`)** or across **2× V100-16GB NVLink (`TP=2`)** using **Native Volta `VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
@@ -37,6 +37,7 @@ Each repository includes the `Muse-Glimmer-1.5-30B` **`VTQ`** main GGUF, the off
 | **`All-VTQ_T4` (`4.125 bpw`)** ⭐ | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) | **`13.39 GiB`** | **`22.33 dB`** | **V100 16GB Sweet Spot** — `14.87 / 15.21 GiB` (`30B + DF2 + 32K KV`, `0%` offload, **`362.9 tok/s`**) |
 | **`All-VTQ_T3P5` (`3.625 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-3.6bpw) | **`11.77 GiB`** | **`18.93 dB`** | **V100 16GB Full-VRAM + Vision** — `30B + DF2 + 50L Vision VTQ_T5` (`651 MiB` free, **`146.9 tok/s`** VLM) |
 | **`All-VTQ_T5` (`5.125 bpw`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-5.1bpw) | **`16.64 GiB`** | **`28.37 dB`** | **2× V100-16GB NVLink (`11.1 GiB/GPU`, `0%` offload, `349.0 tok/s`)** & V100 32GB — Near-FP16 fidelity |
+| **Uncensored Bundle (`T3P5` / `T4` / `T5`)** | [`karwin7664/VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ) | **`11.77` / `13.39` / `16.64 GiB`** | **`18.93` / `22.31` / `28.37 dB`** | **Abliterated Unified Repo** (`+ DFlash-2` + `50L Vision mmproj` + `SHA256SUMS.txt` · `1× V100`: **`288.1 tok/s`** · `2× NVLink TP=2`: **`478.2` (`T4`) / `382.1 tok/s` (`T5`)** lossless) |
 
 ### Multi-Model Dense `VTQ` Suite (Official Original & Uncensored)
 
@@ -57,12 +58,12 @@ All repositories include bundled `VTQ_T4` `DFlash` / `Companion` speculative dra
 
 ## Quick Start
 
-### 1. Download Prebuilt Release (`v0.1.3` Linux `sm_70`) or Build from Source
+### 1. Download Prebuilt Release (`v0.1.4` Linux `sm_70`) or Build from Source
 
 ```bash
 # Option A: Prebuilt Linux x86_64 Volta sm_70 binaries (CUDA 12.x)
-curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.3/voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.3-linux-x86_64-sm70.tar.gz
+curl -LO https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.4/voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
 export VXD=./vxd
 
 # Option B: Build from source (CUDA 12.8 / 12.9, -Werror clean)
@@ -70,7 +71,7 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# Verify (12/12 Host Tests & 50/50 Single/TP=2 GPU Kernel Checks incl. M=32 VTQ-QP, Multi-Slot Batched Spec, Paged KV, Q4-FWHT, PLE, LoRA, Embeddings)
+# Verify (13/13 Host Tests & 50/50 Single/TP=2 GPU Kernel Checks incl. M=32 VTQ-QP, Multi-Slot Batched Spec, Paged KV, Q4-FWHT, PLE, LoRA, Embeddings)
 ./build-sm70/vxd-host-tests
 "$VXD" kcheck --device 0          # Single GPU
 "$VXD" kcheck --devices 0,1       # Dual-GPU NVLink TP=2 (50/50)
