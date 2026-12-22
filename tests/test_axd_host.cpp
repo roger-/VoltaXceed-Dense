@@ -2320,6 +2320,59 @@ void test_tp2_nvlink_planner_sharding() {
     const auto sp_32 = axd::plan::build_split_plan(l70_t4, v100_32, po_over);
     AXD_EXPECT(sp_32.ffn_vram_ratio > 0.999 && sp_32.host_pinned_dma_bytes == 0 && sp_32.host_avx2_ram_bytes == 0,
                "Llama-3.3-70B VTQ_T4 TP=2 fits 100% Full-VRAM on 2x V100-32G");
+
+    // TP=4: Llama-3.3-70B VTQ_T4 + 1B Companion + 8K Q8 KV fits 100% Full-VRAM on 4x V100-16G!
+    axd::plan::PlanOptions po4 = po_over;
+    po4.tp_world = 4;
+    po4.max_context = 8192;
+    po4.drafter_vram_bytes = 900ull * 1024 * 1024;
+    po4.drafter_loaded = true;
+    const auto sp4 = axd::plan::build_split_plan(l70_t4, v100, po4);
+    AXD_EXPECT(sp4.tp_world == 4 && sp4.tp_nvlink && sp4.ffn_vram_ratio > 0.999 &&
+                   sp4.host_pinned_dma_bytes == 0 && sp4.host_avx2_ram_bytes == 0,
+               "Llama-3.3-70B VTQ_T4 + Companion + 8K KV fits 100% Full-VRAM on 4x V100-16G NVLink TP=4");
+    const std::string txt4 = axd::plan::format_split_plan(l70_t4, sp4);
+    AXD_EXPECT(txt4.find("[TP=4 NVLink P2P]") != std::string::npos,
+               "format_split_plan displays TP=4 NVLink P2P banner");
+    const auto srv4 = axd::plan::build_serving_topology_plan(l70_t4, v100, po4, 0, 0, false, 0, 0, true);
+    AXD_EXPECT(srv4.tp_world == 4 && srv4.summary.find("4x-NVLink-P2P") != std::string::npos,
+               "build_serving_topology_plan reports 4x-NVLink-P2P for TP=4");
+
+    // Auto-topology 4-GPU clique selection for Llama-3.3-70B VTQ_T4 on 6x V100-16G (GPUs 2..5 full NVLink mesh!):
+    constexpr uint64_t kG = 1024ull * 1024 * 1024;
+    constexpr uint64_t kM = 1024ull * 1024;
+    std::vector<axd::plan::GpuCandidate> g6 = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kG, 15800 * kM, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kG, 15800 * kM, 830.0, false},
+        {2, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kG, 15800 * kM, 830.0, false},
+        {3, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kG, 15800 * kM, 830.0, false},
+        {4, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kG, 15800 * kM, 830.0, false},
+        {5, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kG, 15800 * kM, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> l6 = {
+        {0, 1, true, false, false, 0, 18.0, vx::probe::PairTopo::Pix},
+        {2, 3, true, true, true, 2, 75.0, vx::probe::PairTopo::NvLink},
+        {2, 4, true, true, true, 2, 75.0, vx::probe::PairTopo::NvLink},
+        {2, 5, true, true, true, 2, 75.0, vx::probe::PairTopo::NvLink},
+        {3, 4, true, true, true, 2, 75.0, vx::probe::PairTopo::NvLink},
+        {3, 5, true, true, true, 2, 75.0, vx::probe::PairTopo::NvLink},
+        {4, 5, true, true, true, 2, 75.0, vx::probe::PairTopo::NvLink},
+    };
+    axd::plan::PlanOptions base70 = po_over;
+    base70.tp_world = 1;
+    const auto sel70_nv = axd::plan::select_optimal_gpu_topology(l70_t4, g6, l6, base70, 0, 0, true);
+    AXD_EXPECT(sel70_nv.tp_world == 4 && sel70_nv.tp_nvlink && sel70_nv.devices == std::vector<int>({2, 3, 4, 5}),
+               "6x V100-16G auto-selector picks 4x NVLink mesh {2,3,4,5} for Llama-3.3-70B VTQ_T4");
+
+    // 4x PCIe-only (no NVLink) still selects TP=4 Host-LL8 for 70B when 1x & 2x cannot fit Full-VRAM:
+    std::vector<axd::plan::GpuCandidate> g4_pcie(g6.begin(), g6.begin() + 4);
+    std::vector<axd::plan::GpuPairLink> l4_pcie = {
+        {0, 1, true, false, false, 0, 18.0, vx::probe::PairTopo::Pix},
+        {2, 3, true, false, false, 0, 18.0, vx::probe::PairTopo::Pix},
+    };
+    const auto sel70_pcie = axd::plan::select_optimal_gpu_topology(l70_t4, g4_pcie, l4_pcie, base70, 0, 0, true);
+    AXD_EXPECT(sel70_pcie.tp_world == 4 && !sel70_pcie.tp_nvlink && sel70_pcie.devices.size() == 4,
+               "4x PCIe V100-16G auto-selector falls back to TP=4 Host-LL8 when 70B exceeds 2x 16GB");
   }
 
 #if defined(AXD_HAVE_CUDA)
@@ -2356,6 +2409,28 @@ void test_tp2_nvlink_planner_sharding() {
         if (r == 1) sum += 20;
       });
       AXD_EXPECT(sum == 30, "DualRankExecutor barrier generation stays aligned after an aborted run_both()");
+
+      // Verify 4-rank (`W = 4`) lockstep barrier & rank-2 exception abort + clean recovery!
+      const std::array<int, 4> devs4 = {0, 0, 0, 0};
+      axd::engine::DualRankExecutor ex4(devs4);
+      bool b4_aborted = false;
+      try {
+        ex4.run_all([&](int r) {
+          if (r == 2) throw std::runtime_error("simulated rank-2 failure");
+          ex4.host_barrier(r);
+        });
+      } catch (const std::exception& e) {
+        b4_aborted = (std::string(e.what()).find("simulated rank-2 failure") != std::string::npos ||
+                      std::string(e.what()).find("aborted") != std::string::npos);
+      }
+      AXD_EXPECT(b4_aborted, "DualRankExecutor(W=4) aborts all 3 peer barriers when rank 2 throws");
+      std::atomic<int> sum4{0};
+      ex4.run_all([&](int r) {
+        ex4.host_barrier(r);
+        sum4.fetch_add(1 << r, std::memory_order_relaxed);
+        ex4.host_barrier(r);
+      });
+      AXD_EXPECT(sum4.load() == 15, "DualRankExecutor(W=4) barrier stays aligned after an aborted run_all()");
     }
   }
 #endif

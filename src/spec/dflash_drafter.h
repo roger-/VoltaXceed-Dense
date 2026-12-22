@@ -99,6 +99,7 @@ struct BatchDraftItem {
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
+bool can_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world);
 bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf);
 uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1, int max_slots = 1);

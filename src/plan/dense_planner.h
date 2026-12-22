@@ -52,9 +52,9 @@ struct PlanOptions {
   bool enable_cpu_avx2_overlap = true;
   // Runtime GeGLU Gate-Driven Sparsity on CPU-spilled FFN neurons (`0.0` = 100% dense lossless; e.g. `0.60` = skip 60% near-zero GeGLU channels -> keep top 40% active!):
   double cpu_geglu_skip_ratio = 0.0;
-  int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 = 2-GPU NVLink/P2P TP=2)
+  int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 or 4 = multi-GPU TP)
   bool tp_nvlink = true;      // True when TP peers communicate over NVLink P2P
-  bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP=2 target)
+  bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP>1 target)
   int max_slots = 1;          // Concurrent KV cache slots for multi-request continuous batching (1..32)
   int kv_pool_tokens = 0;     // Optional dynamic Global Paged KV pool token budget (0 = max_slots * max_context)
   uint64_t lora_vram_bytes = 0;  // Per-GPU FP32 VRAM bytes for loaded LoRA adapters + scratch
@@ -176,7 +176,7 @@ struct GpuPairLink {
 };
 
 struct TopologySelection {
-  std::vector<int> devices;                // 1 or 2 selected CUDA device indices
+  std::vector<int> devices;                // 1, 2, or 4 selected CUDA device indices
   int tp_world = 1;
   bool tp_p2p = false;
   bool tp_nvlink = false;
@@ -209,7 +209,7 @@ enum class DrafterTopologyKind {
 inline constexpr uint64_t kCompanionDrafterWorkspaceReserveBytes = 256ull * 1024 * 1024;
 uint64_t estimate_companion_drafter_vram_bytes(const model::DenseModelSpec& drafter_spec);
 
-// Automatically picks the optimal 1-GPU or 2-GPU subset from visible/candidate GPUs
+// Automatically picks the optimal 1-GPU, 2-GPU, or 4-GPU subset from visible/candidate GPUs
 // based on model VRAM fit, symmetric VRAM capacity, and P2P/NVLink interconnect topology.
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
                                               const std::vector<GpuCandidate>& gpus,
@@ -220,7 +220,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               bool allow_tp2 = true,
                                               uint64_t lora_vram_tp2 = 0,
                                               DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
-                                              bool tp_link_force_p2p = false);
+                                              bool tp_link_force_p2p = false,
+                                              uint64_t drafter_vram_tp4 = 0,
+                                              uint64_t lora_vram_tp4 = 0);
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.

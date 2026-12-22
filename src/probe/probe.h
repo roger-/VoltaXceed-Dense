@@ -112,6 +112,8 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
                                    const std::vector<double>& solo_h2d_gbs);
 // True iff devs.size() >= 2 and every unordered pair has active direct NVLink + bidirectional native atomic P2P.
 bool all_pairs_nvlink(const std::vector<int>& devs);
+// True iff devs.size() >= 2 and every unordered pair shares a PCIe switch (PIX/PXB) with bidirectional P2P support.
+bool all_pairs_pix_switch(const std::vector<int>& devs);
 std::string fingerprint(const Result& r);
 std::string to_json(const Result& r);
 bool from_json(std::string_view json, Result& out);

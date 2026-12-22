@@ -1336,4 +1336,41 @@ bool all_pairs_nvlink(const std::vector<int>& devs) {
   return true;
 }
 
+bool all_pairs_pix_switch(const std::vector<int>& devs) {
+  const size_t n = devs.size();
+  if (n < 2) return false;
+  Nvml nvml;
+  const bool have_nvml = nvml.load() && nvml.by_pci && nvml.common_ancestor;
+  std::vector<nvmlDevice_t> handles(n, nullptr);
+  if (have_nvml) {
+    for (size_t i = 0; i < n; ++i) {
+      char bus_buf[64] = {};
+      if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), devs[i]) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (nvml.by_pci(bus_buf, &handles[i]) != 0 || !handles[i]) return false;
+    }
+  } else {
+    return false;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      const int da = devs[i], db = devs[j];
+      if (da == db) continue;
+      int ok_ab = 0, ok_ba = 0;
+      if (cudaDeviceCanAccessPeer(&ok_ab, da, db) != cudaSuccess || !ok_ab ||
+          cudaDeviceCanAccessPeer(&ok_ba, db, da) != cudaSuccess || !ok_ba) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      int anc = 99;
+      if (nvml.common_ancestor(handles[i], handles[j], &anc) != 0 || anc > 20) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace vx::probe

@@ -1027,8 +1027,15 @@ static __global__ void __launch_bounds__(256) k_topk_stage2(
   }
 }
 
-// Zero-Fence NVLink Direct-Push of Rank 1's `[n_draft, top_k]` Top-K + `shard_lse` (~2 KB) into Rank 0 (CUDA Graph safe!).
-static __global__ void __launch_bounds__(256) k_tp2_push_topk_shard(
+struct TpTopKPeers4 {
+  const float* unary[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+  const int32_t* ids[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+  const float* lse[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+  const uint32_t* seq[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+};
+
+// PTX Release-Acquire Direct-Push of a non-zero rank's `[n_draft, top_k]` Top-K + `shard_lse` (~2 KB) into Rank 0.
+static __global__ void __launch_bounds__(256) k_tpn_push_topk_shard(
     const float* __restrict__ my_cand_unary,
     const int32_t* __restrict__ my_cand_ids,
     const float* __restrict__ my_lse,
@@ -1042,82 +1049,109 @@ static __global__ void __launch_bounds__(256) k_tp2_push_topk_shard(
   const int tid = static_cast<int>(threadIdx.x);
   const int tot = n_draft * top_k;
   for (int i = tid; i < tot; i += 256) {
-    peer_cand_unary[i] = my_cand_unary[i];
-    peer_cand_ids[i] = my_cand_ids[i];
+    kern::tp2::tp2_st_u32_rlx_sys(reinterpret_cast<uint32_t*>(peer_cand_unary + i), __float_as_uint(my_cand_unary[i]));
+    kern::tp2::tp2_st_u32_rlx_sys(reinterpret_cast<uint32_t*>(peer_cand_ids + i), static_cast<uint32_t>(my_cand_ids[i]));
   }
-  if (tid < n_draft) peer_lse[tid] = my_lse[tid];
+  if (tid < n_draft) {
+    kern::tp2::tp2_st_u32_rlx_sys(reinterpret_cast<uint32_t*>(peer_lse + tid), __float_as_uint(my_lse[tid]));
+  }
+  __threadfence_system();
   __syncthreads();
   if (tid == 0) {
-    __threadfence_system();
     const uint32_t seq = kern::tp2::tp2_make_seq(*d_epoch_ptr, sync_id);
-    kern::tp2::tp2_st_u32_vol(peer_seq_ptr, seq);
+    kern::tp2::tp2_st_u32_rel_sys(peer_seq_ptr, seq);
   }
 }
 
-// Rank 0 Exact Top-K + Full-Vocab LSE Merge (`n_draft` blocks x 32 threads, L1-bypass volatile loads, bit-exact with 1-GPU!).
-static __global__ void __launch_bounds__(32) k_tp2_merge_topk_and_mass(
+// Rank 0 Exact Multi-Rank (`W in {2, 4}`) Top-K + Full-Vocab LSE Merge (`n_draft` blocks x 32 threads, bit-exact with 1-GPU!).
+template <int N_PEERS>
+static __global__ void __launch_bounds__(32) k_tpn_merge_topk_and_mass(
     float* __restrict__ cand_unary,
     int32_t* __restrict__ cand_ids,
     const float* __restrict__ my_lse,
-    const float* __restrict__ peer_cand_unary,
-    const int32_t* __restrict__ peer_cand_ids,
-    const float* __restrict__ peer_lse,
-    const uint32_t* __restrict__ my_seq_ptr,
+    TpTopKPeers4 peers,
     const uint32_t* __restrict__ d_epoch_ptr,
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag,
     int top_k,
     float* __restrict__ out_row_mass) {
-  __shared__ float s_u0[kMaxSelTopK];
-  __shared__ int32_t s_i0[kMaxSelTopK];
-  __shared__ float s_u1[kMaxSelTopK];
-  __shared__ int32_t s_i1[kMaxSelTopK];
+  constexpr int kWorld = N_PEERS + 1;
+  __shared__ float s_u[kWorld][kMaxSelTopK];
+  __shared__ int32_t s_i[kWorld][kMaxSelTopK];
 
   const int pos = static_cast<int>(blockIdx.x);
   const int lane = static_cast<int>(threadIdx.x);
   const uint32_t seq = kern::tp2::tp2_make_seq(*d_epoch_ptr, sync_id);
 
+  int timed_out = 0;
   if (lane == 0) {
     unsigned long long t_end = 0ull;
-    uint32_t spins = 0;
-    while (kern::tp2::tp2_ld_u32_vol(my_seq_ptr) != seq) {
-      if ((++spins & 16383u) == 0u) {
-        if (t_end == 0ull) t_end = kern::tp2::tp2_gtime() + kern::tp2::kTp2WaitNs;
-        else if (kern::tp2::tp2_gtime() > t_end) {
-          if (d_timeout_flag) *d_timeout_flag = 1u;
-          break;
+#pragma unroll
+    for (int p = 0; p < N_PEERS; ++p) {
+      uint32_t spins = 0;
+      while (kern::tp2::tp2_ld_u32_acq_sys(peers.seq[p]) != seq) {
+        if ((++spins & 16383u) == 0u) {
+          if (d_timeout_flag && kern::tp2::tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) {
+            timed_out = 1;
+            break;
+          }
+          if (t_end == 0ull) t_end = kern::tp2::tp2_gtime() + kern::tp2::kTp2WaitNs;
+          else if (kern::tp2::tp2_gtime() > t_end) {
+            if (d_timeout_flag) kern::tp2::tp2_st_u32_rlx_sys(d_timeout_flag, 1u);
+            timed_out = 1;
+            break;
+          }
         }
       }
+      if (timed_out) break;
     }
+  }
+  if (__shfl_sync(0xFFFFFFFFu, timed_out, 0) != 0) return;
+  // Establish a formal PTX release-acquire synchronizes-with edge on every lane in the warp (1 cached L2 hit).
+#pragma unroll
+  for (int p = 0; p < N_PEERS; ++p) {
+    (void)kern::tp2::tp2_ld_u32_acq_sys(peers.seq[p]);
   }
   __syncwarp();
 
   const size_t base = static_cast<size_t>(pos) * top_k;
   if (lane < top_k) {
-    s_u0[lane] = cand_unary[base + lane];
-    s_i0[lane] = cand_ids[base + lane];
-    s_u1[lane] = kern::tp2::tp2_ld_f32_vol(peer_cand_unary + base + lane);
-    s_i1[lane] = static_cast<int32_t>(kern::tp2::tp2_ld_u32_vol(
-        reinterpret_cast<const uint32_t*>(peer_cand_ids + base + lane)));
+    s_u[0][lane] = cand_unary[base + lane];
+    s_i[0][lane] = cand_ids[base + lane];
+#pragma unroll
+    for (int p = 0; p < N_PEERS; ++p) {
+      s_u[p + 1][lane] = __uint_as_float(
+          kern::tp2::tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.unary[p] + base + lane)));
+      s_i[p + 1][lane] = static_cast<int32_t>(
+          kern::tp2::tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.ids[p] + base + lane)));
+    }
   }
   __syncwarp();
 
   if (lane == 0) {
-    int p0 = 0, p1 = 0;
+    int ptr[kWorld];
+#pragma unroll
+    for (int r = 0; r < kWorld; ++r) ptr[r] = 0;
     for (int k = 0; k < top_k; ++k) {
-      const float v0 = (p0 < top_k) ? s_u0[p0] : -1e38f;
-      const int32_t i0 = (p0 < top_k) ? s_i0[p0] : 0x7FFFFFFF;
-      const float v1 = (p1 < top_k) ? s_u1[p1] : -1e38f;
-      const int32_t i1 = (p1 < top_k) ? s_i1[p1] : 0x7FFFFFFF;
-      if (v0 > v1 || (v0 == v1 && i0 <= i1)) {
-        cand_unary[base + k] = v0;
-        cand_ids[base + k] = i0;
-        ++p0;
-      } else {
-        cand_unary[base + k] = v1;
-        cand_ids[base + k] = i1;
-        ++p1;
+      int best_r = 0;
+      float best_v = -1e38f;
+      int32_t best_id = 0x7FFFFFFF;
+      bool have = false;
+#pragma unroll
+      for (int r = 0; r < kWorld; ++r) {
+        if (ptr[r] >= top_k) continue;
+        const float vr = s_u[r][ptr[r]];
+        const int32_t ir = s_i[r][ptr[r]];
+        if (!have || vr > best_v || (vr == best_v && ir < best_id)) {
+          best_r = r;
+          best_v = vr;
+          best_id = ir;
+          have = true;
+        }
       }
+      cand_unary[base + k] = best_v;
+      cand_ids[base + k] = best_id;
+      if (have) ++ptr[best_r];
     }
   }
   __syncwarp();
@@ -1126,16 +1160,17 @@ static __global__ void __launch_bounds__(32) k_tp2_merge_topk_and_mass(
   float top_e = (lane < top_k && top0 > -1e30f) ? __expf(cand_unary[base + lane] - top0) : 0.0f;
   top_e = kern::gpu::warp_reduce_sum(top_e);
   if (lane == 0 && out_row_mass) {
-    const float lse0 = my_lse[pos];
-    const float lse1 = kern::tp2::tp2_ld_f32_vol(peer_lse + pos);
-    float l_full = -1e38f;
-    if (lse0 > -1e30f && lse1 > -1e30f) {
-      const float mx = fmaxf(lse0, lse1);
-      l_full = mx + log1pf(__expf(-fabsf(lse0 - lse1)));
-    } else if (lse0 > -1e30f) {
-      l_full = lse0;
-    } else if (lse1 > -1e30f) {
-      l_full = lse1;
+    float l_full = my_lse[pos];
+#pragma unroll
+    for (int p = 0; p < N_PEERS; ++p) {
+      const float lp = __uint_as_float(
+          kern::tp2::tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.lse[p] + pos)));
+      if (l_full > -1e30f && lp > -1e30f) {
+        const float mx = fmaxf(l_full, lp);
+        l_full = mx + log1pf(__expf(-fabsf(l_full - lp)));
+      } else if (lp > -1e30f) {
+        l_full = lp;
+      }
     }
     const float l_top = (top0 > -1e30f && top_e > 0.0f) ? (top0 + __logf(top_e)) : -1e38f;
     out_row_mass[pos] = (l_full > -1e30f && l_top > -1e30f)
@@ -1144,7 +1179,7 @@ static __global__ void __launch_bounds__(32) k_tp2_merge_topk_and_mass(
   }
 }
 
-static __global__ void __launch_bounds__(32) k_tp2_push_argmax_shard(
+static __global__ void __launch_bounds__(32) k_tpn_push_argmax_shard(
     const float* __restrict__ my_val,
     const int32_t* __restrict__ my_idx,
     int vocab_off, int n_draft,
@@ -1155,50 +1190,74 @@ static __global__ void __launch_bounds__(32) k_tp2_push_argmax_shard(
     int sync_id) {
   const int lane = static_cast<int>(threadIdx.x);
   if (lane < n_draft) {
-    peer_val[lane] = my_val[lane];
-    peer_idx[lane] = vocab_off + my_idx[lane];
+    kern::tp2::tp2_st_u32_rlx_sys(reinterpret_cast<uint32_t*>(peer_val + lane), __float_as_uint(my_val[lane]));
+    kern::tp2::tp2_st_u32_rlx_sys(reinterpret_cast<uint32_t*>(peer_idx + lane),
+                                  static_cast<uint32_t>(vocab_off + my_idx[lane]));
   }
+  __threadfence_system();
   __syncwarp();
   if (lane == 0) {
-    __threadfence_system();
     const uint32_t seq = kern::tp2::tp2_make_seq(*d_epoch_ptr, sync_id);
-    kern::tp2::tp2_st_u32_vol(peer_seq_ptr, seq);
+    kern::tp2::tp2_st_u32_rel_sys(peer_seq_ptr, seq);
   }
 }
 
-static __global__ void __launch_bounds__(32) k_tp2_merge_argmax_shard(
+template <int N_PEERS>
+static __global__ void __launch_bounds__(32) k_tpn_merge_argmax_shard(
     const float* __restrict__ my_val,
     int32_t* __restrict__ my_idx,
-    const float* __restrict__ peer_val,
-    const int32_t* __restrict__ peer_idx,
-    const uint32_t* __restrict__ my_seq_ptr,
+    TpTopKPeers4 peers,
     const uint32_t* __restrict__ d_epoch_ptr,
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag,
     int n_draft) {
   const int lane = static_cast<int>(threadIdx.x);
   const uint32_t seq = kern::tp2::tp2_make_seq(*d_epoch_ptr, sync_id);
+  int timed_out = 0;
   if (lane == 0) {
     unsigned long long t_end = 0ull;
-    uint32_t spins = 0;
-    while (kern::tp2::tp2_ld_u32_vol(my_seq_ptr) != seq) {
-      if ((++spins & 16383u) == 0u) {
-        if (t_end == 0ull) t_end = kern::tp2::tp2_gtime() + kern::tp2::kTp2WaitNs;
-        else if (kern::tp2::tp2_gtime() > t_end) {
-          if (d_timeout_flag) *d_timeout_flag = 1u;
-          break;
+#pragma unroll
+    for (int p = 0; p < N_PEERS; ++p) {
+      uint32_t spins = 0;
+      while (kern::tp2::tp2_ld_u32_acq_sys(peers.seq[p]) != seq) {
+        if ((++spins & 16383u) == 0u) {
+          if (d_timeout_flag && kern::tp2::tp2_ld_u32_rlx_sys(d_timeout_flag) != 0u) {
+            timed_out = 1;
+            break;
+          }
+          if (t_end == 0ull) t_end = kern::tp2::tp2_gtime() + kern::tp2::kTp2WaitNs;
+          else if (kern::tp2::tp2_gtime() > t_end) {
+            if (d_timeout_flag) kern::tp2::tp2_st_u32_rlx_sys(d_timeout_flag, 1u);
+            timed_out = 1;
+            break;
+          }
         }
       }
+      if (timed_out) break;
     }
+  }
+  if (__shfl_sync(0xFFFFFFFFu, timed_out, 0) != 0) return;
+  // Establish a formal PTX release-acquire synchronizes-with edge on every lane in the warp.
+#pragma unroll
+  for (int p = 0; p < N_PEERS; ++p) {
+    (void)kern::tp2::tp2_ld_u32_acq_sys(peers.seq[p]);
   }
   __syncwarp();
   if (lane < n_draft) {
-    const float v0 = my_val[lane];
-    const float v1 = kern::tp2::tp2_ld_f32_vol(peer_val + lane);
-    if (v1 > v0) {
-      my_idx[lane] = static_cast<int32_t>(kern::tp2::tp2_ld_u32_vol(
-          reinterpret_cast<const uint32_t*>(peer_idx + lane)));
+    float best_v = my_val[lane];
+    int32_t best_id = my_idx[lane];
+#pragma unroll
+    for (int p = 0; p < N_PEERS; ++p) {
+      const float vp = __uint_as_float(
+          kern::tp2::tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.lse[p] + lane)));
+      const int32_t idp = static_cast<int32_t>(
+          kern::tp2::tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.ids[p] + lane)));
+      if (vp > best_v || (vp == best_v && idp < best_id)) {
+        best_v = vp;
+        best_id = idp;
+      }
     }
+    my_idx[lane] = best_id;
   }
 }
 
@@ -2065,22 +2124,26 @@ bool is_dflash_gguf(const vx::gguf::ModelFiles& mf) {
   return arch != nullptr && (arch->s == "dflash" || arch->s == "dflash2");
 }
 
-bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf) {
-  if (!is_dflash_gguf(mf)) return false;
+bool can_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world) {
+  if ((tp_world != 2 && tp_world != 4) || !is_dflash_gguf(mf)) return false;
   const auto s = parse_dflash_spec(mf);
   if (s.n_layer <= 0 || s.n_layer > 511) return false;
   if (s.n_embd <= 0 || (s.n_embd % 128) != 0) return false;
-  if (s.n_head < 2 || (s.n_head % 2) != 0) return false;
-  if (s.n_head_kv < 2 || (s.n_head_kv % 2) != 0) return false;
-  if (((s.n_head / 2) * s.head_dim) % 128 != 0) return false;
-  if (s.n_ff < 256 || (s.n_ff % 128) != 0) return false;
-  if (s.concat_tap_dim() < 256 || (s.concat_tap_dim() % 128) != 0) return false;
+  if (s.n_head < tp_world || (s.n_head % tp_world) != 0) return false;
+  if (s.n_head_kv < tp_world || (s.n_head_kv % tp_world) != 0) return false;
+  if (((s.n_head / tp_world) * s.head_dim) % 128 != 0) return false;
+  if (s.n_ff < tp_world * 128 || (s.n_ff % 128) != 0) return false;
+  if (s.concat_tap_dim() < tp_world * 128 || (s.concat_tap_dim() % 128) != 0) return false;
   return true;
+}
+
+bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf) {
+  return can_shard_dflash_tp(mf, 2);
 }
 
 uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world) {
   const auto s = parse_dflash_spec(mf);
-  const int tp = (tp_world >= 2) ? 2 : 1;
+  const int tp = (tp_world == 4) ? 4 : ((tp_world >= 2) ? 2 : 1);
   uint64_t kv_b = 0;
   for (int l = 0; l < s.n_layer; ++l) {
     const bool swa = s.layer_is_sliding[static_cast<size_t>(l)] && s.sliding_window > 0;
@@ -2093,20 +2156,20 @@ uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int m
 
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world, int max_slots) {
   const auto s = parse_dflash_spec(mf);
-  const int tp = (tp_world >= 2) ? 2 : 1;
+  const int tp = (tp_world == 4) ? 4 : ((tp_world >= 2) ? 2 : 1);
   const int slots = std::clamp(max_slots, 1, engine::kMaxBatchSlots);
   uint64_t weight_b = 0;
   for (const auto* ti : mf.tensors()) {
     uint64_t tb = ti->nbytes + 64;
-    if (tp == 2 && (ti->name == "fc.weight" ||
-                    ti->name.find(".attn_q.weight") != std::string::npos ||
-                    ti->name.find(".attn_k.weight") != std::string::npos ||
-                    ti->name.find(".attn_v.weight") != std::string::npos ||
-                    ti->name.find(".attn_output.weight") != std::string::npos ||
-                    ti->name.find(".ffn_gate.weight") != std::string::npos ||
-                    ti->name.find(".ffn_up.weight") != std::string::npos ||
-                    ti->name.find(".ffn_down.weight") != std::string::npos)) {
-      tb = (tb + 1) / 2;
+    if (tp > 1 && (ti->name == "fc.weight" ||
+                   ti->name.find(".attn_q.weight") != std::string::npos ||
+                   ti->name.find(".attn_k.weight") != std::string::npos ||
+                   ti->name.find(".attn_v.weight") != std::string::npos ||
+                   ti->name.find(".attn_output.weight") != std::string::npos ||
+                   ti->name.find(".ffn_gate.weight") != std::string::npos ||
+                   ti->name.find(".ffn_up.weight") != std::string::npos ||
+                   ti->name.find(".ffn_down.weight") != std::string::npos)) {
+      tb = (tb + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp);
     }
     weight_b += tb;
   }
@@ -3131,7 +3194,7 @@ struct DFlashDrafter::Tp2Impl {
 
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_row_idx_done = nullptr;
-    cudaEvent_t ev_bulk_push = nullptr;
+    cudaEvent_t ev_bulk_push[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
     cudaEvent_t ev_bulk_rx_free = nullptr;
     bool row_idx_event_pending = false;
     bool bulk_rx_busy = false;
@@ -3186,23 +3249,24 @@ struct DFlashDrafter::Tp2Impl {
     void* d_w_unpack_scratch = nullptr;
     size_t unpack_scratch_bytes = 0;
 
-    // NVLink LL16 + bulk prefill ingest P2P receive buffers
-    uint4* d_ll16_inbox = nullptr;
-    float* d_bulk_peer_rx = nullptr;
+    // NVLink TORQ / PCIe P2P LL8 + bulk prefill ingest P2P receive buffers (`W in {2, 4}`)
+    uint64_t* d_comm_data[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+    uint32_t* d_comm_flag[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+    float* d_bulk_peer_rx[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
     uint32_t* d_timeout_flag = nullptr;
     uint32_t* h_timeout_pin = nullptr;
 
-    // Sharded Top-K + LSE + Peer Push Buffers (Rank 0 receives Rank 1's ~2 KB Top-K/argmax directly over NVLink!)
+    // Sharded Top-K + LSE + Peer Push Buffers (Rank 0 receives all `W-1` peers' ~2 KB Top-K/argmax directly over P2P!)
     float* d_topk_s1_val = nullptr;
     int32_t* d_topk_s1_idx = nullptr;
     float* d_topk_s1_lse = nullptr;
     float* d_cand_unary = nullptr;
     int32_t* d_cand_ids = nullptr;
     float* d_shard_lse = nullptr;
-    float* d_peer_cand_unary = nullptr;
-    int32_t* d_peer_cand_ids = nullptr;
-    float* d_peer_lse = nullptr;
-    uint32_t* d_peer_topk_seq = nullptr;
+    float* d_peer_cand_unary[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+    int32_t* d_peer_cand_ids[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+    float* d_peer_lse[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+    uint32_t* d_peer_topk_seq[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
     float* d_row_mass = nullptr;
     float* d_cand_probs = nullptr;
     float* d_sel_hidden = nullptr;
@@ -3247,6 +3311,8 @@ struct DFlashDrafter::Tp2Impl {
   DFlashSpec spec;
   engine::HybridDenseEngine& target;
   engine::DualRankExecutor* exec = nullptr;
+  int world = 2;
+  engine::TpCommTransport transport = engine::TpCommTransport::NvLinkTorq;
   int max_context = 4096;
   int num_slots = 1;
   int committed_len = 0;
@@ -3261,17 +3327,54 @@ struct DFlashDrafter::Tp2Impl {
   bool ll16_fp32 = false;
   int common_sm_count = 80;
   uint32_t df_epoch = 0;
-  size_t ll16_slot_stride_u4 = 0;
+  size_t comm_data_slot_stride_u64 = 0;
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
   uint64_t calls = 0;
 
-  RankState rk[2];
+  RankState rk[engine::kMaxTpWorld];
+
+  inline int peer_global_rank(int r, int peer_idx) const {
+    return (peer_idx < r) ? peer_idx : (peer_idx + 1);
+  }
+  inline int slot_on_peer(int sender_r, int receiver_r) const {
+    return (sender_r < receiver_r) ? sender_r : (sender_r - 1);
+  }
+
+  kern::tp2::TpPeerPtrs4 build_ll_peers(int r, int slot) const {
+    kern::tp2::TpPeerPtrs4 pp;
+    const int n_peers = world - 1;
+    const size_t data_off = static_cast<size_t>(slot) * comm_data_slot_stride_u64;
+    const size_t flag_off = static_cast<size_t>(slot) * kern::tp2::kTpTorqFlagsPerSlot;
+    for (int p = 0; p < n_peers; ++p) {
+      const int pr = peer_global_rank(r, p);
+      const int my_on_pr = slot_on_peer(r, pr);
+      pp.peer_data[p] = rk[pr].d_comm_data[my_on_pr] + data_off;
+      pp.my_data[p] = rk[r].d_comm_data[p] + data_off;
+      if (rk[r].d_comm_flag[p] != nullptr && rk[pr].d_comm_flag[my_on_pr] != nullptr) {
+        pp.peer_flag[p] = rk[pr].d_comm_flag[my_on_pr] + flag_off;
+        pp.my_flag[p] = rk[r].d_comm_flag[p] + flag_off;
+      }
+    }
+    return pp;
+  }
+
+  TpTopKPeers4 build_topk_peers_r0() const {
+    TpTopKPeers4 tp;
+    const int n_peers = world - 1;
+    for (int p = 0; p < n_peers; ++p) {
+      tp.unary[p] = rk[0].d_peer_cand_unary[p];
+      tp.ids[p] = rk[0].d_peer_cand_ids[p];
+      tp.lse[p] = rk[0].d_peer_lse[p];
+      tp.seq[p] = rk[0].d_peer_topk_seq[p];
+    }
+    return tp;
+  }
 
   void validate_slot_id(int slot_id, const char* fn) const {
     if (slot_id < 0 || slot_id >= num_slots) {
-      vx::fail("DFlashDrafter(TP=2)::{}: invalid slot_id {} (valid [0, {}))", fn, slot_id, num_slots);
+      vx::fail("DFlashDrafter(TP={})::{}: invalid slot_id {} (valid [0, {}))", world, fn, slot_id, num_slots);
     }
   }
 
@@ -3279,22 +3382,27 @@ struct DFlashDrafter::Tp2Impl {
       : spec(parse_dflash_spec(mf)),
         target(tgt),
         exec(tgt.tp2_executor()),
+        world(tgt.tp_world()),
+        transport(tgt.tp_transport()),
         max_context(max_ctx),
         num_slots(std::clamp(slots, 1, engine::kMaxBatchSlots)),
         slot_committed_len(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0),
         slot_max_committed(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0) {
+    if (world != 2 && world != 4) {
+      vx::fail("DFlash(TP): unsupported tp_world={} (expected 2 or 4)", world);
+    }
     if (spec.n_embd != target.spec().n_embd) {
-      vx::fail("DFlash(TP=2) n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
+      vx::fail("DFlash(TP={}) n_embd ({}) != target n_embd ({})", world, spec.n_embd, target.spec().n_embd);
     }
     if (spec.head_dim > 256 || (spec.head_dim % 32) != 0) {
-      vx::fail("DFlash(TP=2) head_dim {} unsupported (expected multiple of 32 <= 256)", spec.head_dim);
+      vx::fail("DFlash(TP={}) head_dim {} unsupported (expected multiple of 32 <= 256)", world, spec.head_dim);
     }
-    if (!exec) vx::fail("DFlash(TP=2): target engine missing DualRankExecutor");
+    if (!exec) vx::fail("DFlash(TP={}): target engine missing DualRankExecutor", world);
 
-    rk[0].rank = 0;
-    rk[0].dev = target.device_id();
-    rk[1].rank = 1;
-    rk[1].dev = target.tp_peer_device();
+    for (int r = 0; r < world; ++r) {
+      rk[r].rank = r;
+      rk[r].dev = target.tp_device(r);
+    }
 
     eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : 1.0f;
     if (const char* env_sc = std::getenv("AXD_DFLASH_EMBD_SCALE"); env_sc && env_sc[0] != '\0') {
@@ -3329,34 +3437,40 @@ struct DFlashDrafter::Tp2Impl {
       }
     }
 
-    const size_t ll16_pkts_per_row = static_cast<size_t>((spec.n_embd + 2) / 3);
-    ll16_slot_stride_u4 = (static_cast<size_t>(engine::kMaxSpecWindow) * ll16_pkts_per_row + 15ull) & ~size_t(15);
+    const size_t max_ll_elems = static_cast<size_t>(engine::kMaxSpecWindow) * static_cast<size_t>(spec.n_embd);
+    const size_t ll16_u64 = (ll16_fp32 ? ((max_ll_elems + 2ull) / 3ull) : ((max_ll_elems + 5ull) / 6ull)) * 2ull;
+    const size_t torq_u64 = ll16_fp32 ? ((max_ll_elems + 1ull) / 2ull) : ((max_ll_elems + 3ull) / 4ull);
+    const size_t ll8_u64 = ll16_fp32 ? max_ll_elems : ((max_ll_elems + 1ull) / 2ull);
+    comm_data_slot_stride_u64 = (std::max({ll16_u64, ll8_u64, torq_u64}) + 31ull) & ~size_t(15);
 
     std::vector<float> h_mask_embd(static_cast<size_t>(spec.n_embd));
     target.dequant_token_embedding(spec.mask_token_id, h_mask_embd.data(), eff_embd_scale);
 
-    // Compute exact 128-block-aligned sharding splits for `w_fc` and `FFN`
+    // Compute exact 128-block-aligned sharding splits for `w_fc` and `FFN` across `world` ranks
     const auto* fc_ti = mf.tensor("fc.weight");
-    if (!fc_ti) vx::fail("DFlash(TP=2) GGUF missing 'fc.weight'");
+    if (!fc_ti) vx::fail("DFlash(TP={}) GGUF missing 'fc.weight'", world);
     const int fc_unit = df_is_trellis128(fc_ti->type) ? 128 : 32;
     const int fc_tot_blks = spec.concat_tap_dim() / fc_unit;
-    const int fc_blk0 = (fc_tot_blks + 1) / 2;
-    const int fc_blk1 = fc_tot_blks - fc_blk0;
+    const int n_peers = world - 1;
 
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       AXD_DF_CK(cudaDeviceGetAttribute(&rs.sm_count, cudaDevAttrMultiProcessorCount, rs.dev));
       if (rs.sm_count <= 0) rs.sm_count = 80;
       AXD_DF_CK(cudaStreamCreateWithFlags(&rs.stream, cudaStreamNonBlocking));
       AXD_DF_CK(cudaEventCreateWithFlags(&rs.ev_row_idx_done, cudaEventDisableTiming));
-      AXD_DF_CK(cudaEventCreateWithFlags(&rs.ev_bulk_push, cudaEventDisableTiming));
+      for (int p = 0; p < n_peers; ++p) {
+        AXD_DF_CK(cudaEventCreateWithFlags(&rs.ev_bulk_push[p], cudaEventDisableTiming));
+      }
       AXD_DF_CK(cudaEventCreateWithFlags(&rs.ev_bulk_rx_free, cudaEventDisableTiming));
       rs.use_wmma_fp16 = kern::gpu::device_prefers_wmma_fp16();
 
-      rs.fc_col_off = (r == 0) ? 0 : (fc_blk0 * fc_unit);
-      rs.fc_cols_local = (r == 0) ? (fc_blk0 * fc_unit) : (fc_blk1 * fc_unit);
-      rs.n_head_local = spec.n_head / 2;
-      rs.n_head_kv_local = spec.n_head_kv / 2;
+      const int fc_b0 = (r * fc_tot_blks) / world;
+      const int fc_b1 = ((r + 1) * fc_tot_blks) / world;
+      rs.fc_col_off = fc_b0 * fc_unit;
+      rs.fc_cols_local = (fc_b1 - fc_b0) * fc_unit;
+      rs.n_head_local = spec.n_head / world;
+      rs.n_head_kv_local = spec.n_head_kv / world;
       rs.q_local = rs.n_head_local * spec.head_dim;
       rs.kv_local = rs.n_head_kv_local * spec.head_dim;
 
@@ -3406,13 +3520,13 @@ struct DFlashDrafter::Tp2Impl {
         lg.wo = df_upload_2d_cols_slice(mf, p + "attn_output.weight", spec.n_embd, q_off, lg.q_local, spec.q_dim());
 
         const auto* dn_ti = mf.tensor(p + "ffn_down.weight");
-        if (!dn_ti) vx::fail("DFlash(TP=2) missing '{}ffn_down.weight'", p);
+        if (!dn_ti) vx::fail("DFlash(TP={}) missing '{}ffn_down.weight'", world, p);
         const int ffn_unit = df_is_trellis128(dn_ti->type) ? 128 : 32;
         const int tot_fb = spec.n_ff / ffn_unit;
-        const int fb0 = (tot_fb + 1) / 2;
-        const int fb1 = tot_fb - fb0;
-        const int ff_off = (r == 0) ? 0 : (fb0 * ffn_unit);
-        lg.ff_local = (r == 0) ? (fb0 * ffn_unit) : (fb1 * ffn_unit);
+        const int fb0 = (r * tot_fb) / world;
+        const int fb1 = ((r + 1) * tot_fb) / world;
+        const int ff_off = fb0 * ffn_unit;
+        lg.ff_local = (fb1 - fb0) * ffn_unit;
         rs.ff_local = std::max(rs.ff_local, lg.ff_local);
 
         if (!df_try_upload_concat2_slice_fitq_sp(mf,
@@ -3511,10 +3625,17 @@ struct DFlashDrafter::Tp2Impl {
         AXD_DF_CK(cudaMallocHost(&rs.h_batch_draft_pin, mw * sizeof(int32_t)));
       }
 
-      const size_t ll16_bytes = static_cast<size_t>(kern::tp2::kTp2Slots) * ll16_slot_stride_u4 * sizeof(uint4);
-      AXD_DF_CK(cudaMalloc(&rs.d_ll16_inbox, ll16_bytes));
-      AXD_DF_CK(cudaMemset(rs.d_ll16_inbox, 0, ll16_bytes));
-      AXD_DF_CK(cudaMalloc(&rs.d_bulk_peer_rx, ic * spec.n_embd * sizeof(float)));
+      const size_t data_bytes =
+          static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
+      const size_t flag_bytes =
+          static_cast<size_t>(kern::tp2::kTp2Slots) * kern::tp2::kTpTorqFlagsPerSlot * sizeof(uint32_t);
+      for (int p = 0; p < n_peers; ++p) {
+        AXD_DF_CK(cudaMalloc(&rs.d_comm_data[p], data_bytes));
+        AXD_DF_CK(cudaMemset(rs.d_comm_data[p], 0, data_bytes));
+        AXD_DF_CK(cudaMalloc(&rs.d_comm_flag[p], flag_bytes));
+        AXD_DF_CK(cudaMemset(rs.d_comm_flag[p], 0, flag_bytes));
+        AXD_DF_CK(cudaMalloc(&rs.d_bulk_peer_rx[p], ic * spec.n_embd * sizeof(float)));
+      }
       AXD_DF_CK(cudaMalloc(&rs.d_timeout_flag, sizeof(uint32_t)));
       AXD_DF_CK(cudaMemset(rs.d_timeout_flag, 0, sizeof(uint32_t)));
       AXD_DF_CK(cudaMallocHost(&rs.h_timeout_pin, sizeof(uint32_t)));
@@ -3531,11 +3652,13 @@ struct DFlashDrafter::Tp2Impl {
         AXD_DF_CK(cudaMalloc(&rs.d_shard_lse, mw * sizeof(float)));
       }
       if (r == 0) {
-        AXD_DF_CK(cudaMalloc(&rs.d_peer_cand_unary, ck_elems * sizeof(float)));
-        AXD_DF_CK(cudaMalloc(&rs.d_peer_cand_ids, ck_elems * sizeof(int32_t)));
-        AXD_DF_CK(cudaMalloc(&rs.d_peer_lse, mw * sizeof(float)));
-        AXD_DF_CK(cudaMalloc(&rs.d_peer_topk_seq, sizeof(uint32_t)));
-        AXD_DF_CK(cudaMemset(rs.d_peer_topk_seq, 0, sizeof(uint32_t)));
+        for (int p = 0; p < n_peers; ++p) {
+          AXD_DF_CK(cudaMalloc(&rs.d_peer_cand_unary[p], ck_elems * sizeof(float)));
+          AXD_DF_CK(cudaMalloc(&rs.d_peer_cand_ids[p], ck_elems * sizeof(int32_t)));
+          AXD_DF_CK(cudaMalloc(&rs.d_peer_lse[p], mw * sizeof(float)));
+          AXD_DF_CK(cudaMalloc(&rs.d_peer_topk_seq[p], sizeof(uint32_t)));
+          AXD_DF_CK(cudaMemset(rs.d_peer_topk_seq[p], 0, sizeof(uint32_t)));
+        }
         if (use_sparse_prop) {
           AXD_DF_CK(cudaMalloc(&rs.d_row_mass, mw * sizeof(float)));
           AXD_DF_CK(cudaMalloc(&rs.d_cand_probs, ck_elems * sizeof(float)));
@@ -3569,13 +3692,15 @@ struct DFlashDrafter::Tp2Impl {
         }
       }
     });
-    common_sm_count = std::max(1, std::min(rk[0].sm_count, rk[1].sm_count));
+    common_sm_count = rk[0].sm_count;
+    for (int r = 1; r < world; ++r) common_sm_count = std::min(common_sm_count, rk[r].sm_count);
+    common_sm_count = std::max(1, common_sm_count);
   }
 
   ~Tp2Impl() {
-    // Clean up both devices directly without touching `target`'s `DualRankExecutor`, so destruction
+    // Clean up all devices directly without touching `target`'s `DualRankExecutor`, so destruction
     // stays 100% safe regardless of member/local teardown order between `DFlashDrafter` and `HybridDenseEngine`.
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < world; ++r) {
       auto& rs = rk[r];
       (void)cudaSetDevice(rs.dev);
       if (rs.stream) (void)cudaStreamSynchronize(rs.stream);
@@ -3607,10 +3732,18 @@ struct DFlashDrafter::Tp2Impl {
       cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
       cf(rs.d_row_idx); cf(rs.d_positions); cf(rs.d_slots_swa); cf(rs.d_bidir_mask);
       cf(rs.d_step_meta); cf(rs.d_ingest_epoch);
-      cf(rs.d_ll16_inbox); cf(rs.d_bulk_peer_rx); cf(rs.d_timeout_flag);
+      for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
+        cf(rs.d_comm_data[p]);
+        cf(rs.d_comm_flag[p]);
+        cf(rs.d_bulk_peer_rx[p]);
+        cf(rs.d_peer_cand_unary[p]);
+        cf(rs.d_peer_cand_ids[p]);
+        cf(rs.d_peer_lse[p]);
+        cf(rs.d_peer_topk_seq[p]);
+      }
+      cf(rs.d_timeout_flag);
       cf(rs.d_topk_s1_val); cf(rs.d_topk_s1_idx); cf(rs.d_topk_s1_lse);
       cf(rs.d_cand_unary); cf(rs.d_cand_ids); cf(rs.d_shard_lse);
-      cf(rs.d_peer_cand_unary); cf(rs.d_peer_cand_ids); cf(rs.d_peer_lse); cf(rs.d_peer_topk_seq);
       cf(rs.d_row_mass); cf(rs.d_cand_probs); cf(rs.d_sel_hidden); cf(rs.d_proposal);
       cf(rs.d_xq); cf(rs.d_x_rot_f16); cf(rs.d_w_unpack_scratch);
       cf(rs.d_root_embds_batch);
@@ -3623,7 +3756,9 @@ struct DFlashDrafter::Tp2Impl {
       chf(rs.h_batch_row_root_idx_pin); chf(rs.h_batch_draft_src_rows_pin);
       chf(rs.h_ingest_slots_pin); chf(rs.h_ingest_pos_pin); chf(rs.h_batch_sel_pin); chf(rs.h_batch_draft_pin);
       if (rs.ev_row_idx_done) (void)cudaEventDestroy(rs.ev_row_idx_done);
-      if (rs.ev_bulk_push) (void)cudaEventDestroy(rs.ev_bulk_push);
+      for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
+        if (rs.ev_bulk_push[p]) (void)cudaEventDestroy(rs.ev_bulk_push[p]);
+      }
       if (rs.ev_bulk_rx_free) (void)cudaEventDestroy(rs.ev_bulk_rx_free);
       if (rs.stream) (void)cudaStreamDestroy(rs.stream);
     }
@@ -3699,49 +3834,94 @@ struct DFlashDrafter::Tp2Impl {
 
   void allreduce_ll16(int r, float* d_buf, float* d_res_x_opt, int M, const uint32_t* d_epoch_ptr, int sync_id) {
     auto& rs = rk[r];
-    auto& pr = rk[1 - r];
     const int total = M * spec.n_embd;
-    if (ll16_fp32) {
-      kern::tp2::launch_tp2_ll16_allreduce(
-          rs.stream, d_buf, d_res_x_opt, total,
-          pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
-          d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
+    const int slot = sync_id & (kern::tp2::kTp2Slots - 1);
+    const auto peers = build_ll_peers(r, slot);
+    const bool use_f16 = !ll16_fp32;
+    if (transport == engine::TpCommTransport::NvLinkTorq) {
+      if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_CTA_TORQ")) {
+        kern::tp2::launch_tpn_cta_torq_allreduce(
+            rs.stream, use_f16, /*is_host=*/false, world, r,
+            d_buf, d_res_x_opt, total, nullptr, nullptr, peers,
+            d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag, /*is_nvlink=*/true);
+      } else if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_THREAD_TORQ")) {
+        kern::tp2::launch_tpn_torq_allreduce(
+            rs.stream, use_f16, world, r,
+            d_buf, d_res_x_opt, total, peers,
+            d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
+      } else {
+        kern::tp2::launch_tpn_ll16_allreduce(
+            rs.stream, use_f16, world, r,
+            d_buf, d_res_x_opt, total, peers,
+            d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
+      }
+    } else if (!kern::tp2::tp_env_flag("VXD_TP_PCIE_LL8")) {
+      const char* rsag_env = std::getenv("VXD_TP4_RSAG");
+      const bool allow_rsag = (!rsag_env || rsag_env[0] == '\0' || rsag_env[0] == '1');
+      if (world == 4 && allow_rsag && total >= 4096) {
+        kern::tp2::launch_tp4_rsag_cta_torq_allreduce(
+            rs.stream, use_f16, r, d_buf, d_res_x_opt, total, peers,
+            d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
+      } else {
+        kern::tp2::launch_tpn_cta_torq_allreduce(
+            rs.stream, use_f16, /*is_host=*/false, world, r,
+            d_buf, d_res_x_opt, total, nullptr, nullptr, peers,
+            d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag, /*is_nvlink=*/false);
+      }
     } else {
-      kern::tp2::launch_tp2_ll16_allreduce_bf16(
-          rs.stream, d_buf, d_res_x_opt, total,
-          pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
+      kern::tp2::launch_tpn_ll8_allreduce(
+          rs.stream, use_f16, /*is_host=*/false, world, r,
+          d_buf, d_res_x_opt, total, nullptr, peers,
           d_epoch_ptr, sync_id, common_sm_count, rs.d_timeout_flag);
     }
   }
 
   void clear_propose_graphs() {
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < world; ++r) {
       (void)cudaSetDevice(rk[r].dev);
       for (auto& g : rk[r].propose_graphs) {
         if (g.exec) (void)cudaGraphExecDestroy(g.exec);
       }
       rk[r].propose_graphs.clear();
+      for (auto& g : rk[r].batch_propose_graphs) {
+        if (g.exec) (void)cudaGraphExecDestroy(g.exec);
+      }
+      rk[r].batch_propose_graphs.clear();
     }
     (void)cudaSetDevice(rk[0].dev);
   }
 
   void check_and_handle_timeout(const char* caller) {
-    const uint32_t t0 = rk[0].h_timeout_pin ? *rk[0].h_timeout_pin : 0u;
-    const uint32_t t1 = rk[1].h_timeout_pin ? *rk[1].h_timeout_pin : 0u;
-    if (t0 == 0u && t1 == 0u) return;
-    exec->run_both([&](int r) {
+    bool any_timeout = false;
+    std::string flags_str;
+    for (int r = 0; r < world; ++r) {
+      const uint32_t tr = rk[r].h_timeout_pin ? *rk[r].h_timeout_pin : 0u;
+      if (tr != 0u) any_timeout = true;
+      if (r > 0) flags_str += ", ";
+      flags_str += "r" + std::to_string(r) + "=" + std::to_string(tr);
+    }
+    if (!any_timeout) return;
+    const int n_peers = world - 1;
+    exec->run_all([&](int r) {
       if (rk[r].stream) (void)cudaStreamSynchronize(rk[r].stream);
     });
     clear_propose_graphs();
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
-      if (rs.d_ll16_inbox) {
-        const size_t ll16_bytes =
-            static_cast<size_t>(kern::tp2::kTp2Slots) * ll16_slot_stride_u4 * sizeof(uint4);
-        (void)cudaMemsetAsync(rs.d_ll16_inbox, 0, ll16_bytes, rs.stream);
-      }
-      if (rs.d_peer_topk_seq) {
-        (void)cudaMemsetAsync(rs.d_peer_topk_seq, 0, sizeof(uint32_t), rs.stream);
+      for (int p = 0; p < n_peers; ++p) {
+        if (rs.d_comm_data[p]) {
+          const size_t data_bytes =
+              static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
+          (void)cudaMemsetAsync(rs.d_comm_data[p], 0, data_bytes, rs.stream);
+        }
+        if (rs.d_comm_flag[p]) {
+          const size_t flag_bytes =
+              static_cast<size_t>(kern::tp2::kTp2Slots) * kern::tp2::kTpTorqFlagsPerSlot * sizeof(uint32_t);
+          (void)cudaMemsetAsync(rs.d_comm_flag[p], 0, flag_bytes, rs.stream);
+        }
+        if (rs.d_peer_topk_seq[p]) {
+          (void)cudaMemsetAsync(rs.d_peer_topk_seq[p], 0, sizeof(uint32_t), rs.stream);
+        }
       }
       if (rs.d_timeout_flag) {
         (void)cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.stream);
@@ -3752,13 +3932,12 @@ struct DFlashDrafter::Tp2Impl {
     });
     committed_len = 0;
     max_committed_since_reset = 0;
-    vx::fail("DFlashDrafter(TP=2)::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); "
-             "inboxes, graphs, and drafter KV reset",
-             caller, t0, t1);
+    vx::fail("DFlashDrafter(TP={})::{}: peer wait timed out ({}); inboxes, graphs, and drafter KV reset",
+             world, caller, flags_str);
   }
 
   void sync_stream_and_check_timeout(const char* caller) {
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       if (rs.d_timeout_flag && rs.h_timeout_pin) {
         AXD_DF_CK(cudaMemcpyAsync(rs.h_timeout_pin, rs.d_timeout_flag, sizeof(uint32_t),
@@ -3770,15 +3949,16 @@ struct DFlashDrafter::Tp2Impl {
     check_and_handle_timeout(caller);
   }
 
-  void resolve_rank_taps(const uint16_t* d_taps_bf16_rank0, const uint16_t* out_taps[2]) const {
+  void resolve_rank_taps(const uint16_t* d_taps_bf16_rank0, const uint16_t* out_taps[engine::kMaxTpWorld]) const {
     const uint16_t* base0 = target.tap_buffer_bf16_rank(0);
-    const uint16_t* base1 = target.tap_buffer_bf16_rank(1);
-    if (!base0 || !base1) {
-      vx::fail("DFlash(TP=2): target engine missing dual-rank tap buffers");
-    }
+    if (!base0) vx::fail("DFlash(TP={}): target engine missing rank-0 tap buffer", world);
     const ptrdiff_t elem_off = (d_taps_bf16_rank0 >= base0) ? (d_taps_bf16_rank0 - base0) : 0;
     out_taps[0] = d_taps_bf16_rank0;
-    out_taps[1] = base1 + elem_off;
+    for (int r = 1; r < world; ++r) {
+      const uint16_t* baser = target.tap_buffer_bf16_rank(r);
+      if (!baser) vx::fail("DFlash(TP={}): target engine missing rank-{} tap buffer", world, r);
+      out_taps[r] = baser + elem_off;
+    }
   }
 
   void ingest_chunk_rank(int r, const uint16_t* d_taps_bf16_r,
@@ -3789,7 +3969,7 @@ struct DFlashDrafter::Tp2Impl {
                          const int32_t* h_slots_opt = nullptr,
                          const int32_t* h_pos_opt = nullptr) {
     auto& rs = rk[r];
-    auto& pr = rk[1 - r];
+    const int n_peers = world - 1;
     const int concat_d = spec.concat_tap_dim();
     const bool use_ll16 = (chunk <= engine::kMaxSpecWindow);
     if (h_indices_or_null || h_slots_opt || use_ll16) {
@@ -3833,14 +4013,24 @@ struct DFlashDrafter::Tp2Impl {
       allreduce_ll16(r, rs.d_fc_out, nullptr, chunk, rs.d_ingest_epoch, /*sync_id=*/0);
     } else {
       const size_t bytes = static_cast<size_t>(chunk) * static_cast<size_t>(spec.n_embd) * sizeof(float);
-      if (pr.bulk_rx_busy) {
-        AXD_DF_CK(cudaStreamWaitEvent(rs.stream, pr.ev_bulk_rx_free, 0));
+      for (int p = 0; p < n_peers; ++p) {
+        auto& pr = rk[peer_global_rank(r, p)];
+        const int my_on_pr = slot_on_peer(r, pr.rank);
+        if (pr.bulk_rx_busy) {
+          AXD_DF_CK(cudaStreamWaitEvent(rs.stream, pr.ev_bulk_rx_free, 0));
+        }
+        AXD_DF_CK(cudaMemcpyPeerAsync(pr.d_bulk_peer_rx[my_on_pr], pr.dev, rs.d_fc_out, rs.dev, bytes, rs.stream));
+        AXD_DF_CK(cudaEventRecord(rs.ev_bulk_push[p], rs.stream));
       }
-      AXD_DF_CK(cudaMemcpyPeerAsync(pr.d_bulk_peer_rx, pr.dev, rs.d_fc_out, rs.dev, bytes, rs.stream));
-      AXD_DF_CK(cudaEventRecord(rs.ev_bulk_push, rs.stream));
       exec->host_barrier(r);
-      AXD_DF_CK(cudaStreamWaitEvent(rs.stream, pr.ev_bulk_push, 0));
-      kern::tp2::launch_tp2_vec_add_f32(rs.stream, rs.d_fc_out, rs.d_bulk_peer_rx, nullptr, chunk * spec.n_embd);
+      kern::tp2::TpPeerPtrs4 peers_bulk;
+      for (int p = 0; p < n_peers; ++p) {
+        auto& pr = rk[peer_global_rank(r, p)];
+        const int pr_stream_for_me = slot_on_peer(r, pr.rank);
+        AXD_DF_CK(cudaStreamWaitEvent(rs.stream, pr.ev_bulk_push[pr_stream_for_me], 0));
+        peers_bulk.peer_bulk[p] = rs.d_bulk_peer_rx[p];
+      }
+      kern::tp2::launch_tpn_vec_add_f32(rs.stream, world, r, rs.d_fc_out, peers_bulk, nullptr, chunk * spec.n_embd);
       AXD_DF_CK(cudaEventRecord(rs.ev_bulk_rx_free, rs.stream));
       rs.bulk_rx_busy = true;
       exec->host_barrier(r);
@@ -3892,13 +4082,13 @@ struct DFlashDrafter::Tp2Impl {
     validate_slot_id(slot_id, "ingest_contiguous_taps_slot");
     if (!d_taps_bf16 || num_tokens <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const uint16_t* taps_r[2] = {nullptr, nullptr};
+    const uint16_t* taps_r[engine::kMaxTpWorld] = {nullptr, nullptr, nullptr, nullptr};
     resolve_rank_taps(d_taps_bf16, taps_r);
 
     for (int off = 0; off < num_tokens; off += kIngestChunk) {
       const int chunk = std::min(kIngestChunk, num_tokens - off);
       const uint32_t ep = next_epoch();
-      exec->run_both([&](int r) {
+      exec->run_all([&](int r) {
         ingest_chunk_rank(r, taps_r[r], nullptr, off, start_pos + off, chunk, ep, slot_id);
       });
     }
@@ -3922,14 +4112,14 @@ struct DFlashDrafter::Tp2Impl {
                            int start_pos, bool sync_after) {
     if (!d_taps_bf16 || row_indices.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const uint16_t* taps_r[2] = {nullptr, nullptr};
+    const uint16_t* taps_r[engine::kMaxTpWorld] = {nullptr, nullptr, nullptr, nullptr};
     resolve_rank_taps(d_taps_bf16, taps_r);
 
     const int total = static_cast<int>(row_indices.size());
     for (int off = 0; off < total; off += kIngestChunk) {
       const int chunk = std::min(kIngestChunk, total - off);
       const uint32_t ep = next_epoch();
-      exec->run_both([&](int r) {
+      exec->run_all([&](int r) {
         ingest_chunk_rank(r, taps_r[r], row_indices.data() + off, 0, start_pos + off, chunk, ep, 0);
       });
     }
@@ -3945,7 +4135,7 @@ struct DFlashDrafter::Tp2Impl {
   void ingest_batch_taps(const uint16_t* d_taps_bf16, std::span<const BatchTapIngestItem> items, bool sync_after) {
     if (!d_taps_bf16 || items.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
-    const uint16_t* taps_r[2] = {nullptr, nullptr};
+    const uint16_t* taps_r[engine::kMaxTpWorld] = {nullptr, nullptr, nullptr, nullptr};
     resolve_rank_taps(d_taps_bf16, taps_r);
 
     const int total = static_cast<int>(items.size());
@@ -3961,7 +4151,7 @@ struct DFlashDrafter::Tp2Impl {
     for (int off = 0; off < total; off += kIngestChunk) {
       const int chunk = std::min(kIngestChunk, total - off);
       const uint32_t ep = next_epoch();
-      exec->run_both([&](int r) {
+      exec->run_all([&](int r) {
         ingest_chunk_rank(r, taps_r[r], row_idx.data() + off, 0, 0, chunk, ep, 0,
                           slot_arr.data() + off, pos_arr.data() + off);
       });
@@ -3994,7 +4184,7 @@ struct DFlashDrafter::Tp2Impl {
       }
       return;
     }
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       for (int l = 0; l < spec.n_layer; ++l) {
         auto& lg = rs.layers[static_cast<size_t>(l)];
@@ -4030,7 +4220,7 @@ struct DFlashDrafter::Tp2Impl {
                      int32_t* sparse_cand_ids_out, float* sparse_cand_probs_out,
                      DFlashProposal* proposal_out, int max_draft_out) {
     if (proposal_out && !use_sparse_prop) {
-      vx::fail("DFlashDrafter(TP=2)::propose_block: proposal_out requires sparse proposal mode");
+      vx::fail("DFlashDrafter(TP={})::propose_block: proposal_out requires sparse proposal mode", world);
     }
     if (verify_size <= 1) return;
     const int q_len = std::min(verify_size, spec.block_size);
@@ -4039,18 +4229,18 @@ struct DFlashDrafter::Tp2Impl {
     const auto t0 = std::chrono::steady_clock::now();
 
     if (q_len > engine::kMaxSpecWindow) {
-      vx::fail("DFlashDrafter(TP=2)::propose_block: q_len={} exceeds kMaxSpecWindow={}", q_len, engine::kMaxSpecWindow);
+      vx::fail("DFlashDrafter(TP={})::propose_block: q_len={} exceeds kMaxSpecWindow={}", world, q_len, engine::kMaxSpecWindow);
     }
     const int start = committed_len;
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& lg = rk[0].layers[static_cast<size_t>(l)];
       if (!lg.is_sliding) {
         if (start < 0 || start + q_len > lg.kv_cap_tokens) {
-          vx::fail("DFlashDrafter(TP=2)::propose_block: context overflow on layer {} (committed_len={} + q_len={} > kv_cap_tokens={})",
-                   l, start, q_len, lg.kv_cap_tokens);
+          vx::fail("DFlashDrafter(TP={})::propose_block: context overflow on layer {} (committed_len={} + q_len={} > kv_cap_tokens={})",
+                   world, l, start, q_len, lg.kv_cap_tokens);
         }
       } else if (lg.swa_ring_cap + q_len > lg.kv_cap_tokens) {
-        vx::fail("DFlashDrafter(TP=2)::propose_block: SWA scratch overflow on layer {}", l);
+        vx::fail("DFlashDrafter(TP={})::propose_block: SWA scratch overflow on layer {}", world, l);
       }
     }
 
@@ -4060,7 +4250,9 @@ struct DFlashDrafter::Tp2Impl {
     }
 
     target.dequant_token_embedding(root_token, rk[0].h_root_embd_pin, eff_embd_scale);
-    std::memcpy(rk[1].h_root_embd_pin, rk[0].h_root_embd_pin, static_cast<size_t>(spec.n_embd) * sizeof(float));
+    for (int r = 1; r < world; ++r) {
+      std::memcpy(rk[r].h_root_embd_pin, rk[0].h_root_embd_pin, static_cast<size_t>(spec.n_embd) * sizeof(float));
+    }
 
     const uint32_t cur_epoch = next_epoch();
     const uint32_t full_mask = (q_len >= 32) ? 0xFFFFFFFFu : ((1u << q_len) - 1u);
@@ -4069,11 +4261,17 @@ struct DFlashDrafter::Tp2Impl {
     const bool stochastic = (temperature > 0.0f);
     const bool want_prop = (proposal_out != nullptr);
     const bool want_logits = (logits_out != nullptr);
-    const auto head0 = target.shared_output_head_shard(0);
-    const auto head1 = target.shared_output_head_shard(1);
-    const engine::SharedHeadView heads[2] = {head0, head1};
-    const bool both_v_mult4 = ((head0.local_rows & 3) == 0) && ((head1.local_rows & 3) == 0);
-    const bool need_scaled_v1 = want_logits || !both_v_mult4;
+    engine::SharedHeadView heads[engine::kMaxTpWorld]{};
+    bool all_v_mult4 = true;
+    int active_head_ranks = 0;
+    for (int r = 0; r < world; ++r) {
+      heads[r] = target.shared_output_head_shard(r);
+      if ((heads[r].local_rows & 3) != 0) all_v_mult4 = false;
+      if (heads[r].local_rows > 0) ++active_head_ranks;
+    }
+    const bool need_scaled_v1 = want_logits || !all_v_mult4;
+    const bool serial_logits_d2h = want_logits && (active_head_ranks > 2);
+    const TpTopKPeers4 topk_peers = build_topk_peers_r0();
 
     DFlashGraphKey key{q_len, n_draft, static_cast<uint8_t>(stochastic ? 1 : 0),
                        static_cast<uint8_t>(want_prop ? 1 : 0),
@@ -4087,18 +4285,22 @@ struct DFlashDrafter::Tp2Impl {
         if (rk[0].propose_graphs[i].key == key) { graph_idx = static_cast<int>(i); break; }
       }
       if (graph_idx < 0 && rk[0].propose_graphs.size() < 16) {
-        rk[0].propose_graphs.push_back(DFlashGraphEntry{key, 0, nullptr});
-        rk[1].propose_graphs.push_back(DFlashGraphEntry{key, 0, nullptr});
+        for (int r = 0; r < world; ++r) {
+          rk[r].propose_graphs.push_back(DFlashGraphEntry{key, 0, nullptr});
+        }
         graph_idx = static_cast<int>(rk[0].propose_graphs.size() - 1);
       }
       if (graph_idx >= 0) {
-        auto& e0 = rk[0].propose_graphs[static_cast<size_t>(graph_idx)];
-        auto& e1 = rk[1].propose_graphs[static_cast<size_t>(graph_idx)];
-        if (e0.exec && e1.exec) {
+        bool all_exec = true;
+        for (int r = 0; r < world; ++r) {
+          if (!rk[r].propose_graphs[static_cast<size_t>(graph_idx)].exec) { all_exec = false; break; }
+        }
+        if (all_exec) {
           action = GraphAction::Replay;
-        } else if (e0.seen == 0) {
-          e0.seen = 1;
-          e1.seen = 1;
+        } else if (rk[0].propose_graphs[static_cast<size_t>(graph_idx)].seen == 0) {
+          for (int r = 0; r < world; ++r) {
+            rk[r].propose_graphs[static_cast<size_t>(graph_idx)].seen = 1;
+          }
           action = GraphAction::Eager;
         } else {
           action = GraphAction::CaptureAndLaunch;
@@ -4107,8 +4309,10 @@ struct DFlashDrafter::Tp2Impl {
     }
 
     std::atomic<bool> capture_failed{false};
+    std::atomic<int> logits_d2h_turn{0};
+    std::atomic<bool> logits_d2h_abort{false};
 
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       const auto& head = heads[r];
 
@@ -4312,26 +4516,34 @@ struct DFlashDrafter::Tp2Impl {
               rs.d_topk_s1_val, rs.d_topk_s1_idx, rs.d_topk_s1_lse,
               top_k, rs.d_cand_unary, rs.d_cand_ids, /*out_row_mass=*/nullptr, rs.d_shard_lse);
 
-          if (r == 1) {
-            k_tp2_push_topk_shard<<<1, 256, 0, rs.stream>>>(
+          if (r > 0) {
+            const int slot_r0 = r - 1;
+            k_tpn_push_topk_shard<<<1, 256, 0, rs.stream>>>(
                 rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
                 n_draft, top_k,
-                rk[0].d_peer_cand_unary, rk[0].d_peer_cand_ids, rk[0].d_peer_lse, rk[0].d_peer_topk_seq,
+                rk[0].d_peer_cand_unary[slot_r0], rk[0].d_peer_cand_ids[slot_r0],
+                rk[0].d_peer_lse[slot_r0], rk[0].d_peer_topk_seq[slot_r0],
                 &rs.d_step_meta->tp_epoch, head_sync_id);
           } else {
             if (has_selector) {
-              // Overlap `w_sel_hidden` projection with Rank 1's ~2 KB NVLink Top-K push!
+              // Overlap `w_sel_hidden` projection with peers' ~2 KB P2P Top-K push!
               if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
                 linear_prequant(0, rs.w_sel_hidden, rs.d_x_norm, n_draft, rs.d_sel_hidden);
               } else {
                 linear_proj(0, rs.w_sel_hidden, rs.d_x_norm, n_draft, rs.d_sel_hidden);
               }
             }
-            k_tp2_merge_topk_and_mass<<<n_draft, 32, 0, rs.stream>>>(
-                rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
-                rs.d_peer_cand_unary, rs.d_peer_cand_ids, rs.d_peer_lse,
-                rs.d_peer_topk_seq, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
-                top_k, rs.d_row_mass);
+            if (world == 4) {
+              k_tpn_merge_topk_and_mass<3><<<n_draft, 32, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  top_k, rs.d_row_mass);
+            } else {
+              k_tpn_merge_topk_and_mass<1><<<n_draft, 32, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  top_k, rs.d_row_mass);
+            }
             if (has_selector) {
               k_dflash2_selector_parallel<<<1, 512, 0, rs.stream>>>(
                   rs.d_cand_unary, rs.d_cand_ids, rs.d_row_mass, rs.d_sel_hidden,
@@ -4359,17 +4571,24 @@ struct DFlashDrafter::Tp2Impl {
               spec.final_logit_softcap, rs.d_argmax,
               spec.output_multiplier, need_scaled_v1,
               rs.d_argmax_pval, rs.d_argmax_pidx, rs.d_argmax_val);
-          if (r == 1) {
-            k_tp2_push_argmax_shard<<<1, 32, 0, rs.stream>>>(
+          if (r > 0) {
+            const int slot_r0 = r - 1;
+            k_tpn_push_argmax_shard<<<1, 32, 0, rs.stream>>>(
                 rs.d_argmax_val, rs.d_argmax, head.vocab_offset, n_draft,
-                rk[0].d_peer_lse, rk[0].d_peer_cand_ids, rk[0].d_peer_topk_seq,
+                rk[0].d_peer_lse[slot_r0], rk[0].d_peer_cand_ids[slot_r0], rk[0].d_peer_topk_seq[slot_r0],
                 &rs.d_step_meta->tp_epoch, head_sync_id);
           } else {
-            k_tp2_merge_argmax_shard<<<1, 32, 0, rs.stream>>>(
-                rs.d_argmax_val, rs.d_argmax,
-                rs.d_peer_lse, rs.d_peer_cand_ids,
-                rs.d_peer_topk_seq, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
-                n_draft);
+            if (world == 4) {
+              k_tpn_merge_argmax_shard<3><<<1, 32, 0, rs.stream>>>(
+                  rs.d_argmax_val, rs.d_argmax,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  n_draft);
+            } else {
+              k_tpn_merge_argmax_shard<1><<<1, 32, 0, rs.stream>>>(
+                  rs.d_argmax_val, rs.d_argmax,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  n_draft);
+            }
           }
         }
       };
@@ -4428,7 +4647,7 @@ struct DFlashDrafter::Tp2Impl {
                                     cudaMemcpyDeviceToHost, rs.stream));
         }
       }
-      if (logits_out && rs.h_logits_pin && head.local_rows > 0) {
+      if (!serial_logits_d2h && logits_out && rs.h_logits_pin && head.local_rows > 0) {
         AXD_DF_CK(cudaMemcpyAsync(rs.h_logits_pin, rs.d_logits,
                                   static_cast<size_t>(n_draft) * head.local_rows * sizeof(float),
                                   cudaMemcpyDeviceToHost, rs.stream));
@@ -4440,7 +4659,43 @@ struct DFlashDrafter::Tp2Impl {
       AXD_DF_CK(cudaStreamSynchronize(rs.stream));
       rs.row_idx_event_pending = false;
       const bool timed_out_r = (rs.h_timeout_pin && *rs.h_timeout_pin != 0u);
-      if (!timed_out_r && logits_out && rs.h_logits_pin && head.local_rows > 0) {
+      if (serial_logits_d2h) {
+        struct TurnGuard {
+          std::atomic<int>& turn;
+          std::atomic<bool>& abort;
+          int my_rank;
+          bool released = false;
+          void release() {
+            if (!released) {
+              released = true;
+              turn.store(my_rank + 1, std::memory_order_release);
+            }
+          }
+          ~TurnGuard() {
+            if (!released) {
+              abort.store(true, std::memory_order_release);
+              turn.store(my_rank + 1, std::memory_order_release);
+            }
+          }
+        } turn_guard{logits_d2h_turn, logits_d2h_abort, r};
+
+        while (logits_d2h_turn.load(std::memory_order_acquire) < r) {
+          if (logits_d2h_abort.load(std::memory_order_acquire) || exec->aborted()) break;
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+          _mm_pause();
+#endif
+        }
+        if (!logits_d2h_abort.load(std::memory_order_acquire) && !exec->aborted() &&
+            !timed_out_r && rs.h_logits_pin && head.local_rows > 0) {
+          AXD_DF_CK(cudaMemcpyAsync(rs.h_logits_pin, rs.d_logits,
+                                    static_cast<size_t>(n_draft) * head.local_rows * sizeof(float),
+                                    cudaMemcpyDeviceToHost, rs.stream));
+          AXD_DF_CK(cudaStreamSynchronize(rs.stream));
+        }
+        turn_guard.release();
+      }
+      if (!timed_out_r && !logits_d2h_abort.load(std::memory_order_acquire) && !exec->aborted() &&
+          logits_out && rs.h_logits_pin && head.local_rows > 0) {
         const size_t row_b = static_cast<size_t>(head.local_rows) * sizeof(float);
         for (int m = 0; m < n_draft; ++m) {
           std::memcpy(logits_out + static_cast<size_t>(m) * head.n_vocab + head.vocab_offset,
@@ -4540,8 +4795,10 @@ struct DFlashDrafter::Tp2Impl {
       }
       M_total += q_len;
     }
-    std::memcpy(rk[1].h_root_embd_pin, rk[0].h_root_embd_pin,
-                static_cast<size_t>(B) * static_cast<size_t>(spec.n_embd) * sizeof(float));
+    for (int r = 1; r < world; ++r) {
+      std::memcpy(rk[r].h_root_embd_pin, rk[0].h_root_embd_pin,
+                  static_cast<size_t>(B) * static_cast<size_t>(spec.n_embd) * sizeof(float));
+    }
 
     bool any_causal = false;
     for (const auto& lg : rk[0].layers) if (lg.is_causal) { any_causal = true; break; }
@@ -4549,11 +4806,14 @@ struct DFlashDrafter::Tp2Impl {
     const uint32_t cur_epoch = next_epoch();
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(spec.head_dim));
     const int conv_blocks = (M_total * spec.n_embd + 255) / 256;
-    const auto head0 = target.shared_output_head_shard(0);
-    const auto head1 = target.shared_output_head_shard(1);
-    const engine::SharedHeadView heads[2] = {head0, head1};
-    const bool both_v_mult4 = ((head0.local_rows & 3) == 0) && ((head1.local_rows & 3) == 0);
-    const bool need_scaled_v1 = !both_v_mult4;
+    engine::SharedHeadView heads[engine::kMaxTpWorld]{};
+    bool all_v_mult4 = true;
+    for (int r = 0; r < world; ++r) {
+      heads[r] = target.shared_output_head_shard(r);
+      if ((heads[r].local_rows & 3) != 0) all_v_mult4 = false;
+    }
+    const bool need_scaled_v1 = !all_v_mult4;
+    const TpTopKPeers4 topk_peers = build_topk_peers_r0();
 
     DFlashBatchGraphKey key{B, M_total, n_draft_total, static_cast<uint8_t>(any_stochastic ? 1 : 0)};
     enum class GraphAction { Eager, Replay, CaptureAndLaunch };
@@ -4564,18 +4824,22 @@ struct DFlashDrafter::Tp2Impl {
         if (rk[0].batch_propose_graphs[i].key == key) { graph_idx = static_cast<int>(i); break; }
       }
       if (graph_idx < 0 && rk[0].batch_propose_graphs.size() < 24) {
-        rk[0].batch_propose_graphs.push_back(DFlashBatchGraphEntry{key, 0, nullptr});
-        rk[1].batch_propose_graphs.push_back(DFlashBatchGraphEntry{key, 0, nullptr});
+        for (int r = 0; r < world; ++r) {
+          rk[r].batch_propose_graphs.push_back(DFlashBatchGraphEntry{key, 0, nullptr});
+        }
         graph_idx = static_cast<int>(rk[0].batch_propose_graphs.size() - 1);
       }
       if (graph_idx >= 0) {
-        auto& e0 = rk[0].batch_propose_graphs[static_cast<size_t>(graph_idx)];
-        auto& e1 = rk[1].batch_propose_graphs[static_cast<size_t>(graph_idx)];
-        if (e0.exec && e1.exec) {
+        bool all_exec = true;
+        for (int r = 0; r < world; ++r) {
+          if (!rk[r].batch_propose_graphs[static_cast<size_t>(graph_idx)].exec) { all_exec = false; break; }
+        }
+        if (all_exec) {
           action = GraphAction::Replay;
-        } else if (e0.seen == 0) {
-          e0.seen = 1;
-          e1.seen = 1;
+        } else if (rk[0].batch_propose_graphs[static_cast<size_t>(graph_idx)].seen == 0) {
+          for (int r = 0; r < world; ++r) {
+            rk[r].batch_propose_graphs[static_cast<size_t>(graph_idx)].seen = 1;
+          }
           action = GraphAction::Eager;
         } else {
           action = GraphAction::CaptureAndLaunch;
@@ -4585,7 +4849,7 @@ struct DFlashDrafter::Tp2Impl {
 
     std::atomic<bool> capture_failed{false};
 
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       const auto& head = heads[r];
 
@@ -4807,11 +5071,13 @@ struct DFlashDrafter::Tp2Impl {
               rs.d_topk_s1_val, rs.d_topk_s1_idx, rs.d_topk_s1_lse,
               top_k, rs.d_cand_unary, rs.d_cand_ids, /*out_row_mass=*/nullptr, rs.d_shard_lse);
 
-          if (r == 1) {
-            k_tp2_push_topk_shard<<<1, 256, 0, rs.stream>>>(
+          if (r > 0) {
+            const int slot_r0 = r - 1;
+            k_tpn_push_topk_shard<<<1, 256, 0, rs.stream>>>(
                 rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
                 n_draft_total, top_k,
-                rk[0].d_peer_cand_unary, rk[0].d_peer_cand_ids, rk[0].d_peer_lse, rk[0].d_peer_topk_seq,
+                rk[0].d_peer_cand_unary[slot_r0], rk[0].d_peer_cand_ids[slot_r0],
+                rk[0].d_peer_lse[slot_r0], rk[0].d_peer_topk_seq[slot_r0],
                 &rs.d_step_meta->tp_epoch, head_sync_id);
           } else {
             if (has_selector) {
@@ -4821,11 +5087,17 @@ struct DFlashDrafter::Tp2Impl {
                 linear_proj(0, rs.w_sel_hidden, rs.d_x_norm, n_draft_total, rs.d_sel_hidden);
               }
             }
-            k_tp2_merge_topk_and_mass<<<n_draft_total, 32, 0, rs.stream>>>(
-                rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
-                rs.d_peer_cand_unary, rs.d_peer_cand_ids, rs.d_peer_lse,
-                rs.d_peer_topk_seq, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
-                top_k, rs.d_row_mass);
+            if (world == 4) {
+              k_tpn_merge_topk_and_mass<3><<<n_draft_total, 32, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  top_k, rs.d_row_mass);
+            } else {
+              k_tpn_merge_topk_and_mass<1><<<n_draft_total, 32, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  top_k, rs.d_row_mass);
+            }
             if (has_selector) {
               k_dflash2_selector_parallel_batch<<<B, 512, 0, rs.stream>>>(
                   rs.d_cand_unary, rs.d_cand_ids, rs.d_sel_hidden,
@@ -4845,17 +5117,24 @@ struct DFlashDrafter::Tp2Impl {
               spec.final_logit_softcap, rs.d_argmax,
               spec.output_multiplier, need_scaled_v1,
               rs.d_argmax_pval, rs.d_argmax_pidx, rs.d_argmax_val);
-          if (r == 1) {
-            k_tp2_push_argmax_shard<<<1, 32, 0, rs.stream>>>(
+          if (r > 0) {
+            const int slot_r0 = r - 1;
+            k_tpn_push_argmax_shard<<<1, 32, 0, rs.stream>>>(
                 rs.d_argmax_val, rs.d_argmax, head.vocab_offset, n_draft_total,
-                rk[0].d_peer_lse, rk[0].d_peer_cand_ids, rk[0].d_peer_topk_seq,
+                rk[0].d_peer_lse[slot_r0], rk[0].d_peer_cand_ids[slot_r0], rk[0].d_peer_topk_seq[slot_r0],
                 &rs.d_step_meta->tp_epoch, head_sync_id);
           } else {
-            k_tp2_merge_argmax_shard<<<1, 32, 0, rs.stream>>>(
-                rs.d_argmax_val, rs.d_argmax,
-                rs.d_peer_lse, rs.d_peer_cand_ids,
-                rs.d_peer_topk_seq, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
-                n_draft_total);
+            if (world == 4) {
+              k_tpn_merge_argmax_shard<3><<<1, 32, 0, rs.stream>>>(
+                  rs.d_argmax_val, rs.d_argmax,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  n_draft_total);
+            } else {
+              k_tpn_merge_argmax_shard<1><<<1, 32, 0, rs.stream>>>(
+                  rs.d_argmax_val, rs.d_argmax,
+                  topk_peers, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
+                  n_draft_total);
+            }
           }
         }
       };
@@ -4937,11 +5216,11 @@ DFlashDrafter::DFlashDrafter(const vx::gguf::ModelFiles& mf,
     return e && e[0] != '\0' && std::atoi(e) != 0;
   }();
   if (!force_tp1 &&
-      target.tp_world() == 2 &&
+      (target.tp_world() == 2 || target.tp_world() == 4) &&
       target.tp_p2p_active() &&
       target.tp_peer_device() >= 0 &&
       target.tp2_executor() != nullptr &&
-      can_shard_dflash_tp2(mf)) {
+      can_shard_dflash_tp(mf, target.tp_world())) {
     tp2_impl_ = std::make_unique<Tp2Impl>(mf, target, max_context, max_slots);
   } else {
     impl_ = std::make_unique<Impl>(mf, target, device, max_context, max_slots);
@@ -4951,7 +5230,7 @@ DFlashDrafter::DFlashDrafter(const vx::gguf::ModelFiles& mf,
 DFlashDrafter::~DFlashDrafter() = default;
 
 const DFlashSpec& DFlashDrafter::spec() const { return tp2_impl_ ? tp2_impl_->spec : impl_->spec; }
-int DFlashDrafter::tp_world() const { return tp2_impl_ ? 2 : 1; }
+int DFlashDrafter::tp_world() const { return tp2_impl_ ? tp2_impl_->world : 1; }
 int DFlashDrafter::max_slots() const { return tp2_impl_ ? tp2_impl_->num_slots : impl_->num_slots; }
 int DFlashDrafter::block_size() const { return spec().block_size; }
 bool DFlashDrafter::has_candidate_selector() const { return tp2_impl_ ? tp2_impl_->has_selector : impl_->has_selector; }

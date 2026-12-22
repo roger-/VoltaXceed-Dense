@@ -25,7 +25,10 @@ struct HybridDenseEngine::Tp2Impl {
   bool can_reuse_kv_prefix_slot(int slot_id, int prefix_len) const;
   int device_id() const;
   int peer_device_id() const;
+  int tp_device(int rank) const;
+  int tp_world() const;
   bool p2p_active() const;
+  TpCommTransport tp_transport() const;
   DualRankExecutor* executor() const;
   int max_slots() const;
   int seq_len() const;
