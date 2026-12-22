@@ -57,13 +57,32 @@ std::vector<uint8_t> base64_decode(std::string_view b64);
 // Validates dimensions via header probe before allocating pixel buffers to prevent decompression bombs.
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes);
 
+// Host-testable SSRF protection helpers for remote HTTP(S) image URLs:
+// Returns true iff `ip` is a valid public unicast IPv4/IPv6 address (blocks loopback, RFC1918, CGNAT,
+// link-local/IMDS 169.254.0.0/16, unspecified, multicast, ULA fc00::/7, fe80::/10, IPv4-mapped private).
+bool is_ssrf_safe_ip_string(std::string_view ip);
+
+// Validates scheme (`http://` or `https://`), rejects userinfo/control chars/localhost/private IPs,
+// and parses host, port, path, and `is_https`.
+bool validate_remote_image_url(std::string_view url,
+                               std::string& host_out,
+                               uint16_t& port_out,
+                               std::string& path_out,
+                               bool& is_https_out,
+                               std::string& err_out);
+
 // Load raw encoded image bytes from:
 //   - "data:image/...;base64,<payload>" data URI (always allowed)
+//   - "http(s)://..." remote URL (only when `allow_remote_urls == true`, SSRF-protected, 15s timeout, 64 MiB cap)
 //   - "file:///path/to/img.png" or local filesystem path (only when `allow_local_files == true`)
-std::vector<uint8_t> load_image_bytes_from_source(std::string_view src, bool allow_local_files = true);
+std::vector<uint8_t> load_image_bytes_from_source(std::string_view src,
+                                                  bool allow_local_files = true,
+                                                  bool allow_remote_urls = false);
 
-// Load and decode an image from data URI or (if `allow_local_files == true`) local file path.
-RgbImage load_image_from_source(std::string_view src, bool allow_local_files = true);
+// Load and decode an image from data URI, remote URL (if allowed), or local file path (if allowed).
+RgbImage load_image_from_source(std::string_view src,
+                                bool allow_local_files = true,
+                                bool allow_remote_urls = false);
 
 // Exact port of `MuseGlimmerImageProcessor.smart_resize`.
 // Returns (resized_height, resized_width) divisible by `factor = patch_size * merge_size`.

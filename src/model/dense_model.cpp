@@ -218,6 +218,8 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   bm.output_norm = mf.tensor("output_norm.weight");
   bm.output_head = mf.tensor("output.weight");
   bm.ple_table = mf.tensor("per_layer_token_embd.weight");
+  bm.ple_model_proj = mf.tensor("per_layer_model_proj.weight");
+  bm.ple_proj_norm = mf.tensor("per_layer_proj_norm.weight");
 
   if (!bm.token_embd || !bm.output_norm) {
     vx::fail("bind_dense_gguf: missing token_embd.weight or output_norm.weight");
@@ -247,6 +249,11 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   s.bytes_embd = s.tied_lm_head ? 0 : bm.token_embd->nbytes;
   s.bytes_head = bm.output_head->nbytes;
   s.bytes_norms = bm.output_norm->nbytes;
+  s.bytes_ple_vram = 0;
+  if (bm.ple_table && bm.ple_model_proj) {
+    s.bytes_ple_vram += bm.ple_model_proj->n_elems * sizeof(float);
+    if (bm.ple_proj_norm) s.bytes_ple_vram += bm.ple_proj_norm->n_elems * sizeof(float);
+  }
 
   const int default_swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window", is_muse ? 2048 : 0));
   const double default_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base", is_muse ? 500000.0 : 10000.0);
@@ -308,7 +315,9 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     lt.ffn_down = find_layer_tensor(mf, l, {"ffn_down.weight"});
     lt.post_ffn_norm = find_layer_tensor(mf, l, {"post_ffw_norm.weight", "ffn_post_norm.weight"});
     lt.layer_scalar = find_layer_tensor(mf, l, {"layer_output_scale.weight", "layer_scalar.weight", "layer_scalar"});
-    lt.ple_proj = find_layer_tensor(mf, l, {"ple_proj.weight", "per_layer_proj.weight"});
+    lt.ple_inp_gate = find_layer_tensor(mf, l, {"inp_gate.weight", "per_layer_inp_gate.weight", "ple_inp_gate.weight"});
+    lt.ple_proj = find_layer_tensor(mf, l, {"proj.weight", "per_layer_proj.weight", "ple_proj.weight"});
+    lt.ple_post_norm = find_layer_tensor(mf, l, {"post_norm.weight", "per_layer_post_norm.weight", "ple_post_norm.weight"});
 
     if (!lt.attn_norm || !lt.wq || !lt.wk || !lt.wo || !lt.ffn_norm || !lt.ffn_gate || !lt.ffn_up || !lt.ffn_down) {
       vx::fail("bind_dense_gguf: layer {} is missing required attention or FFN tensors", l);
@@ -413,6 +422,11 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     if (lt.post_attn_norm) s.bytes_norms += lt.post_attn_norm->nbytes;
     if (lt.post_ffn_norm) s.bytes_norms += lt.post_ffn_norm->nbytes;
     if (lt.layer_scalar) s.bytes_norms += lt.layer_scalar->nbytes;
+    if (bm.ple_table && bm.ple_model_proj && lt.ple_inp_gate && lt.ple_proj) {
+      s.bytes_ple_vram += lt.ple_inp_gate->n_elems * sizeof(float);
+      s.bytes_ple_vram += lt.ple_proj->n_elems * sizeof(float);
+      if (lt.ple_post_norm) s.bytes_ple_vram += lt.ple_post_norm->n_elems * sizeof(float);
+    }
   }
 
   return bm;

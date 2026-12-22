@@ -117,6 +117,7 @@ struct alignas(16) Tp2StepMeta {
   int32_t positions[kMaxSpecWindow];
   int32_t slots_glob[kMaxSpecWindow];
   uint32_t tree_mask[kMaxSpecWindow];
+  int32_t batch_slot_ids[kMaxSpecWindow];
 };
 
 struct Tp2GraphKey {
@@ -124,11 +125,13 @@ struct Tp2GraphKey {
   uint8_t has_slots_swa = 0;
   uint8_t has_slots_glob = 0;
   uint8_t has_tree_mask = 0;
+  uint8_t is_batch_decode = 0;
   uint8_t last_token_logits_only = 0;
   uint8_t need_host_logits = 0;
   uint8_t want_top20 = 0;
   uint8_t has_taps = 0;
   uint8_t vtq_gpu_embd = 0;
+  uint8_t skip_lm_head = 0;
   bool operator==(const Tp2GraphKey& o) const = default;
 };
 
@@ -152,10 +155,34 @@ struct Tp2LayerKvCommitDesc {
 struct Tp2TreeCommitPlan32 {
   int32_t src_swa_node[kMaxSpecWindow];
   int32_t src_glob[kMaxSpecWindow];
+  int32_t dst_glob[kMaxSpecWindow];
   int seq_base = 0;
 };
 
-template <bool KV_INT8>
+struct Tp2LoraGpuPair {
+  float* d_a = nullptr;  // [rank, local_in_dim]
+  float* d_b = nullptr;  // [local_out_dim, rank]
+  int rank = 0;
+  int in_dim = 0;
+  int out_dim = 0;
+  float scale = 1.0f;
+};
+
+inline size_t tp2_kv_row_bytes(int kv_dim, int kv_fmt) {
+  if (kv_fmt == kern::gpu::kKvFmtQ4Fwht) return static_cast<size_t>(kv_dim >> 1);
+  if (kv_fmt == kern::gpu::kKvFmtInt8) return static_cast<size_t>(kv_dim);
+  return static_cast<size_t>(kv_dim) * sizeof(__half);
+}
+
+static float* upload_fp32_raw(const float* src, size_t n) {
+  if (!src || n == 0) return nullptr;
+  void* d = nullptr;
+  AXD_TP2_CK(cudaMalloc(&d, n * sizeof(float)));
+  AXD_TP2_CK(cudaMemcpy(d, src, n * sizeof(float), cudaMemcpyHostToDevice));
+  return static_cast<float*>(d);
+}
+
+template <int KV_FMT>
 static __global__ void __launch_bounds__(256) k_tp2_commit_kv_all_layers(
     const Tp2LayerKvCommitDesc* __restrict__ layers,
     Tp2TreeCommitPlan32 plan,
@@ -164,12 +191,31 @@ static __global__ void __launch_bounds__(256) k_tp2_commit_kv_all_layers(
   const int l = static_cast<int>(blockIdx.y);
   const Tp2LayerKvCommitDesc d = layers[l];
 
-  if constexpr (KV_INT8) {
+  if constexpr (KV_FMT == kern::gpu::kKvFmtQ4Fwht) {
+    const int kv_bytes = d.kv_dim >> 1;
+    uint8_t* kc = static_cast<uint8_t*>(d.d_k);
+    uint8_t* vc = static_cast<uint8_t*>(d.d_v);
+    for (int step = 0; step < K; ++step) {
+      const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
+      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
+      if (src_slot == dst_slot) continue;
+      if (idx < kv_bytes) {
+        kc[static_cast<size_t>(dst_slot) * kv_bytes + idx] = kc[static_cast<size_t>(src_slot) * kv_bytes + idx];
+        vc[static_cast<size_t>(dst_slot) * kv_bytes + idx] = vc[static_cast<size_t>(src_slot) * kv_bytes + idx];
+      }
+      if (idx < d.n_head_kv) {
+        d.d_ks[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
+            d.d_ks[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+        d.d_vs[static_cast<size_t>(dst_slot) * d.n_head_kv + idx] =
+            d.d_vs[static_cast<size_t>(src_slot) * d.n_head_kv + idx];
+      }
+    }
+  } else if constexpr (KV_FMT == kern::gpu::kKvFmtInt8) {
     int8_t* kc = static_cast<int8_t*>(d.d_k);
     int8_t* vc = static_cast<int8_t*>(d.d_v);
     for (int step = 0; step < K; ++step) {
       const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
-      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
+      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
       if (src_slot == dst_slot) continue;
       if (idx < d.kv_dim) {
         kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
@@ -187,7 +233,7 @@ static __global__ void __launch_bounds__(256) k_tp2_commit_kv_all_layers(
     __half* vc = static_cast<__half*>(d.d_v);
     for (int step = 0; step < K; ++step) {
       const int src_slot = d.is_sliding ? (d.swa_ring_cap + plan.src_swa_node[step]) : plan.src_glob[step];
-      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : (plan.seq_base + step);
+      const int dst_slot = d.is_sliding ? ((plan.seq_base + step) % d.swa_ring_cap) : plan.dst_glob[step];
       if (src_slot == dst_slot) continue;
       if (idx < d.kv_dim) {
         kc[static_cast<size_t>(dst_slot) * d.kv_dim + idx] = kc[static_cast<size_t>(src_slot) * d.kv_dim + idx];
@@ -258,6 +304,28 @@ struct HybridDenseEngine::Tp2Impl::State {
     bool down_is_sp = false;
     uint8_t* d_gate_up = nullptr;
     uint8_t* d_down = nullptr;
+
+    // Gemma-4 Small (E2B / E4B) PLE per-layer GPU weights (replicated on both ranks):
+    float* d_ple_inp_gate = nullptr;
+    float* d_ple_proj = nullptr;
+    float* d_ple_post_norm = nullptr;
+
+    // Sharded Runtime GGUF LoRA adapters (col-sharded B for QKV/GateUp, row-sharded A for Wo/Down):
+    std::vector<Tp2LoraGpuPair> lora_wq;
+    std::vector<Tp2LoraGpuPair> lora_wk;
+    std::vector<Tp2LoraGpuPair> lora_wv;
+    std::vector<Tp2LoraGpuPair> lora_wgate;
+    std::vector<Tp2LoraGpuPair> lora_wo;
+    std::vector<Tp2LoraGpuPair> lora_ffn_gate;
+    std::vector<Tp2LoraGpuPair> lora_ffn_up;
+    std::vector<Tp2LoraGpuPair> lora_ffn_down;
+
+    bool has_attn_lora() const {
+      return !lora_wq.empty() || !lora_wk.empty() || !lora_wv.empty() || !lora_wgate.empty() || !lora_wo.empty();
+    }
+    bool has_ffn_lora() const {
+      return !lora_ffn_gate.empty() || !lora_ffn_up.empty() || !lora_ffn_down.empty();
+    }
   };
 
   struct RankState {
@@ -317,6 +385,20 @@ struct HybridDenseEngine::Tp2Impl::State {
     int32_t* d_positions = nullptr;
     int32_t* d_slots_glob = nullptr;
     uint32_t* d_tree_mask = nullptr;
+    int32_t* d_batch_slot_ids = nullptr;
+    int32_t* d_page_tables = nullptr;
+
+    // Gemma-4 PLE per-rank workspace (zero VRAM when unused):
+    float* d_ple_model_proj = nullptr;
+    float* d_ple_proj_norm = nullptr;
+    float* d_ple_tok = nullptr;
+    float* d_ple_all = nullptr;
+    float* d_ple_gate = nullptr;
+    float* h_ple_tok_pin = nullptr;
+    std::vector<float> h_ple_tok_stage;
+
+    // Runtime GGUF LoRA per-rank scratch (zero VRAM when unused):
+    float* d_lora_tmp = nullptr;
 
     kern::gpu::FitqAct128* d_xq = nullptr;
     float* d_x_rot = nullptr;
@@ -367,6 +449,7 @@ struct HybridDenseEngine::Tp2Impl::State {
   plan::SplitPlan plan;
   EngineConfig cfg;
   EngineStats stats;
+  int kv_fmt = kern::gpu::kKvFmtInt8;  // 0 = FP16, 1 = INT8, 2 = Q4-FWHT
   bool kv_int8 = true;
   bool p2p_active = false;
   bool keep_r0_full_head = false;
@@ -377,11 +460,32 @@ struct HybridDenseEngine::Tp2Impl::State {
   size_t ll8_slot_stride_u2 = 0;
   uint2* h_ll8_shared = nullptr;
 
-  int seq_len = 0;
-  int max_seq_since_reset = 0;
+  int num_slots = 1;
+  bool any_sliding_layers = false;
+  std::vector<int> slot_seq_len;
+  std::vector<int> slot_max_seq_since_reset;
+  std::vector<int> slot_swa_valid_from;
   int last_tree_m = 0;
   std::vector<int32_t> last_slots_glob;
+  std::vector<int32_t> last_tree_tokens;
   uint32_t tp_epoch = 0;
+
+  // Dynamic Paged KV Pool (Global layers, shared across both ranks in lockstep):
+  PagedKvPool kv_pool;
+  int total_global_blocks = 0;
+  int global_scratch_base = 0;
+  int page_table_stride = 0;
+  int32_t* h_page_tables_pin = nullptr;
+  bool page_table_dirty = true;
+  std::vector<std::pair<int32_t, int32_t>> cow_scratch;
+
+  // Gemma-4 PLE host embedding table & LoRA flags:
+  bool has_ple = false;
+  uint32_t ple_table_type = 0;
+  size_t ple_table_rb = 0;
+  std::vector<uint8_t> h_ple_table;
+  bool has_lora = false;
+  int max_lora_rank = 0;
 
   uint32_t embd_type = 0;
   size_t embd_rb = 0;
@@ -389,6 +493,7 @@ struct HybridDenseEngine::Tp2Impl::State {
 
   std::vector<int32_t> tap_layer_ids;
   PrefillTapCallback on_prefill_tap_chunk;
+  MultiSlotPrefillTapCallback on_slot_prefill_tap_chunk;
 
   bool cuda_graph_disabled = false;
   bool pf_prof_enabled = false;
@@ -417,11 +522,64 @@ struct HybridDenseEngine::Tp2Impl::State {
     rk[0].dev = cfg.tp_devices[0];
     rk[1].rank = 1;
     rk[1].dev = cfg.tp_devices[1];
+    num_slots = std::clamp(std::max(cfg.max_slots, 1), 1, kMaxBatchSlots);
+    slot_seq_len.assign(static_cast<size_t>(num_slots), 0);
+    slot_max_seq_since_reset.assign(static_cast<size_t>(num_slots), 0);
+    slot_swa_valid_from.assign(static_cast<size_t>(num_slots), 0);
+    for (const auto& ls : spec.layers) {
+      if (ls.is_sliding) { any_sliding_layers = true; break; }
+    }
 
-    if (cfg.kv_int8_override >= 0) {
-      kv_int8 = (cfg.kv_int8_override != 0);
+    if (cfg.kv_format_override >= 0) {
+      kv_fmt = std::clamp(cfg.kv_format_override, 0, 2);
+    } else if (cfg.kv_int8_override >= 0) {
+      kv_fmt = (cfg.kv_int8_override != 0) ? kern::gpu::kKvFmtInt8 : kern::gpu::kKvFmtFp16;
+    } else if (!cfg.exact_fp32_fitq && plan.opts.kv_q4_fwht) {
+      kv_fmt = kern::gpu::kKvFmtQ4Fwht;
+    } else if (!cfg.exact_fp32_fitq && plan.opts.kv_fp8_or_q8) {
+      kv_fmt = kern::gpu::kKvFmtInt8;
     } else {
-      kv_int8 = (!cfg.exact_fp32_fitq) && plan.opts.kv_fp8_or_q8;
+      kv_fmt = kern::gpu::kKvFmtFp16;
+    }
+    if (kv_fmt == kern::gpu::kKvFmtQ4Fwht) {
+      for (const auto& ls : spec.layers) {
+        if ((ls.head_dim % 32) != 0) {
+          vx::fail("Tp2Impl: --kv-q4 (FWHT) requires head_dim divisible by 32 (layer {} has head_dim={})",
+                   ls.layer_idx, ls.head_dim);
+        }
+      }
+    }
+    kv_int8 = (kv_fmt == kern::gpu::kKvFmtInt8);
+
+    // Initialize Dynamic Paged KV Pool for Global layers (`page_size = 16`):
+    {
+      const int target_pool_toks = std::max(
+          cfg.max_context,
+          (cfg.kv_pool_tokens > 0)
+              ? cfg.kv_pool_tokens
+              : ((plan.kv_pool_tokens > 0) ? plan.kv_pool_tokens : (cfg.max_context * num_slots)));
+      total_global_blocks = (target_pool_toks + kKvPageSize - 1) / kKvPageSize;
+      global_scratch_base = total_global_blocks * kKvPageSize;
+      kv_pool.init(num_slots, cfg.max_context, total_global_blocks);
+      page_table_stride = kv_pool.max_blocks_per_slot();
+      AXD_TP2_CK(cudaSetDevice(rk[0].dev));
+      const size_t pt_bytes = static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
+      AXD_TP2_CK(cudaHostAlloc(&h_page_tables_pin, pt_bytes, cudaHostAllocPortable));
+      std::memset(h_page_tables_pin, 0, pt_bytes);
+      page_table_dirty = true;
+    }
+
+    has_ple = (spec.ple_dim > 0) && (rw.ple_table.ptr() != nullptr) && !rw.ple_model_proj.empty();
+    if (has_ple) {
+      ple_table_type = rw.ple_table.type;
+      ple_table_rb = rw.ple_table.row_bytes();
+      const size_t ple_tot = static_cast<size_t>(spec.n_vocab) * ple_table_rb;
+      h_ple_table.resize(ple_tot);
+      std::memcpy(h_ple_table.data(), rw.ple_table.ptr(), ple_tot);
+    }
+    if (cfg.lora_stack && !cfg.lora_stack->empty()) {
+      has_lora = true;
+      max_lora_rank = std::max(1, cfg.lora_stack->max_rank);
     }
 
     // Validate TP=2 Full-VRAM plan & tensor uniformity/bounds BEFORE touching GPU memory.
@@ -536,7 +694,6 @@ struct HybridDenseEngine::Tp2Impl::State {
 
       int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
       bool pre_any_gate = false;
-      uint64_t swa_bytes_per_tok = 0;
       for (const auto& ls : spec.layers) {
         const int ql = (ls.n_head / 2) * ls.head_dim;
         const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
@@ -547,14 +704,6 @@ struct HybridDenseEngine::Tp2Impl::State {
         pre_max_kv = std::max(pre_max_kv, kvl);
         pre_max_ff = std::max(pre_max_ff, ffl);
         if (ls.has_attn_gate) pre_any_gate = true;
-        if (ls.is_sliding) {
-          if (kv_int8) {
-            swa_bytes_per_tok += 2ull * static_cast<uint64_t>(kvl) * sizeof(int8_t) +
-                                 2ull * static_cast<uint64_t>(nhkv_l) * sizeof(__half);
-          } else {
-            swa_bytes_per_tok += 2ull * static_cast<uint64_t>(kvl) * sizeof(__half);
-          }
-        }
       }
       AXD_TP2_CK(cudaSetDevice(rk[0].dev));
       const bool wmma_preview = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
@@ -570,17 +719,39 @@ struct HybridDenseEngine::Tp2Impl::State {
           2ull * sizeof(int32_t);
       if (wmma_preview) act_bytes_per_tok += static_cast<uint64_t>(pre_max_nb128) * 128ull * sizeof(__half);
       if (is_vtq_type(embd_type) && (spec.n_embd % 128 == 0)) act_bytes_per_tok += embd_rb;
+      if (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && !rw.ple_model_proj.empty()) {
+        act_bytes_per_tok += (2ull * static_cast<uint64_t>(spec.n_layer) * static_cast<uint64_t>(spec.ple_dim) +
+                              static_cast<uint64_t>(spec.ple_dim)) * sizeof(float);
+      }
+      if (cfg.lora_stack && !cfg.lora_stack->empty()) {
+        act_bytes_per_tok += static_cast<uint64_t>(std::max(1, cfg.lora_stack->max_rank)) * sizeof(float);
+      }
       const uint64_t tap_bytes_per_tok =
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
       const uint64_t extra_wmma_unpack =
           wmma_preview ? (static_cast<uint64_t>(pre_max_ff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
       for (int cand : {4096, 2048, 1024}) {
-        const int eff_cand = std::min(cand, max_batch_cap);
+        const int eff_cand = std::min({cand, max_batch_cap, std::max(kPrefillChunkSize, cfg.max_context)});
         if (eff_cand <= max_batch) continue;
         const uint64_t extra_toks = static_cast<uint64_t>(eff_cand - kPrefillChunkSize);
+        uint64_t swa_extra_bytes = 0;
+        for (const auto& ls : spec.layers) {
+          if (!ls.is_sliding) continue;
+          const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
+          const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
+          if (new_alloc > cur_alloc) {
+            const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
+            const int nhkv_l = kvs ? (ls.n_head_kv / 2) : ls.n_head_kv;
+            const int kvl = nhkv_l * ls.head_dim;
+            const size_t row_b = tp2_kv_row_bytes(kvl, kv_fmt);
+            const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
+                                                                  : (static_cast<size_t>(nhkv_l) * sizeof(__half));
+            swa_extra_bytes += static_cast<uint64_t>(new_alloc - cur_alloc) * static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
+          }
+        }
         const uint64_t need =
-            extra_toks * (swa_bytes_per_tok + act_bytes_per_tok + tap_bytes_per_tok) +
+            swa_extra_bytes + extra_toks * (act_bytes_per_tok + tap_bytes_per_tok) +
             extra_wmma_unpack + kPromoteSafetyCushion;
         if (spare_vram >= need) {
           max_batch = eff_cand;
@@ -718,27 +889,27 @@ struct HybridDenseEngine::Tp2Impl::State {
           rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, wo_tmp.data(), spec.n_embd, rt.rb_wo_local, rt.q_local, rt.wo_is_sp);
         }
 
-        // Local sharded KV cache
-        rt.swa_ring_cap = ls.is_sliding ? (ls.sliding_window + max_batch) : 0;
-        rt.kv_cap_tokens = ls.is_sliding ? (rt.swa_ring_cap + kMaxSpecWindow + 8)
-                                         : (cfg.max_context + kMaxSpecWindow + 8);
-        if (kv_int8) {
-          const size_t kv_bytes = static_cast<size_t>(rt.kv_cap_tokens) * rt.kv_local * sizeof(int8_t);
-          const size_t sc_bytes = static_cast<size_t>(rt.kv_cap_tokens) * rt.n_head_kv_local * sizeof(__half);
-          AXD_TP2_CK(cudaMalloc(&rt.d_k_cache, kv_bytes));
-          AXD_TP2_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
+        // Local sharded KV cache: per-slot SWA rings (shared planner formula) + unified Paged Global KV Pool!
+        rt.swa_ring_cap = ls.is_sliding
+                              ? plan::compute_swa_ring_cap_tokens(ls.sliding_window, cfg.max_context, max_batch)
+                              : 0;
+        rt.kv_cap_tokens = ls.is_sliding
+                               ? plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, max_batch, kMaxSpecWindow)
+                               : (global_scratch_base + kMaxSpecWindow + 8);
+        const size_t total_kv_toks = ls.is_sliding
+                                         ? (static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(num_slots))
+                                         : static_cast<size_t>(rt.kv_cap_tokens);
+        const size_t kv_bytes = total_kv_toks * tp2_kv_row_bytes(rt.kv_local, kv_fmt);
+        AXD_TP2_CK(cudaMalloc(&rt.d_k_cache, kv_bytes));
+        AXD_TP2_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
+        AXD_TP2_CK(cudaMemset(rt.d_k_cache, 0, kv_bytes));
+        AXD_TP2_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
+        if (kv_fmt != kern::gpu::kKvFmtFp16) {
+          const size_t sc_bytes = total_kv_toks * static_cast<size_t>(rt.n_head_kv_local) * sizeof(__half);
           AXD_TP2_CK(cudaMalloc(&rt.d_k_scale, sc_bytes));
           AXD_TP2_CK(cudaMalloc(&rt.d_v_scale, sc_bytes));
-          AXD_TP2_CK(cudaMemset(rt.d_k_cache, 0, kv_bytes));
-          AXD_TP2_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
           AXD_TP2_CK(cudaMemset(rt.d_k_scale, 0, sc_bytes));
           AXD_TP2_CK(cudaMemset(rt.d_v_scale, 0, sc_bytes));
-        } else {
-          const size_t kv_bytes = static_cast<size_t>(rt.kv_cap_tokens) * rt.kv_local * sizeof(__half);
-          AXD_TP2_CK(cudaMalloc(&rt.d_k_cache, kv_bytes));
-          AXD_TP2_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
-          AXD_TP2_CK(cudaMemset(rt.d_k_cache, 0, kv_bytes));
-          AXD_TP2_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
         }
 
         // Column-parallel Gate+Up & Row-parallel Down FFN sharding
@@ -772,6 +943,63 @@ struct HybridDenseEngine::Tp2Impl::State {
           }
           rt.d_down = upload_fitq_sp_matrix(
               rt.ffn_type, down_tmp.data(), spec.n_embd, rt.rb_down_local, rt.ff_local, rt.down_is_sp);
+        }
+
+        // Gemma-4 PLE per-layer weights (replicated on both ranks):
+        if (has_ple && !lw.ple_inp_gate.empty() && !lw.ple_proj.empty()) {
+          rt.d_ple_inp_gate = upload_fp32_slice(lw.ple_inp_gate);
+          rt.d_ple_proj = upload_fp32_slice(lw.ple_proj);
+          rt.d_ple_post_norm = upload_fp32_slice(lw.ple_post_norm);
+        }
+
+        // Runtime GGUF LoRA TP=2 sharded upload:
+        //   - Col-parallel (`wq`, `wk`, `wv`, `wgate`, `ffn_gate`, `ffn_up`): full `A`, row-sliced `B[off..off+local)`.
+        //   - Row-parallel (`wo`, `ffn_down`): col-sliced `A[:, off..off+local)`, full `B` -> exact sum via existing AllReduce!
+        if (has_lora && l < static_cast<int>(cfg.lora_stack->layers.size())) {
+          const auto& ll = cfg.lora_stack->layers[static_cast<size_t>(l)];
+          auto upload_col_par = [](const std::vector<lora::LoraPair>& src, int out_off, int local_out,
+                                   std::vector<Tp2LoraGpuPair>& dst) {
+            dst.reserve(src.size());
+            for (const auto& p : src) {
+              Tp2LoraGpuPair gp;
+              gp.rank = p.rank;
+              gp.in_dim = p.in_dim;
+              gp.out_dim = local_out;
+              gp.scale = p.scale;
+              gp.d_a = upload_fp32_raw(p.a_f32.data(), p.a_f32.size());
+              gp.d_b = upload_fp32_raw(p.b_f32.data() + static_cast<size_t>(out_off) * static_cast<size_t>(p.rank),
+                                       static_cast<size_t>(local_out) * static_cast<size_t>(p.rank));
+              dst.push_back(gp);
+            }
+          };
+          auto upload_row_par = [](const std::vector<lora::LoraPair>& src, int in_off, int local_in,
+                                   std::vector<Tp2LoraGpuPair>& dst) {
+            dst.reserve(src.size());
+            for (const auto& p : src) {
+              std::vector<float> a_slice(static_cast<size_t>(p.rank) * static_cast<size_t>(local_in));
+              for (int rr = 0; rr < p.rank; ++rr) {
+                std::memcpy(a_slice.data() + static_cast<size_t>(rr) * static_cast<size_t>(local_in),
+                            p.a_f32.data() + static_cast<size_t>(rr) * static_cast<size_t>(p.in_dim) + static_cast<size_t>(in_off),
+                            static_cast<size_t>(local_in) * sizeof(float));
+              }
+              Tp2LoraGpuPair gp;
+              gp.rank = p.rank;
+              gp.in_dim = local_in;
+              gp.out_dim = p.out_dim;
+              gp.scale = p.scale;
+              gp.d_a = upload_fp32_raw(a_slice.data(), a_slice.size());
+              gp.d_b = upload_fp32_raw(p.b_f32.data(), p.b_f32.size());
+              dst.push_back(gp);
+            }
+          };
+          upload_col_par(ll.wq, q_off, rt.q_local, rt.lora_wq);
+          upload_col_par(ll.wk, kv_off, rt.kv_local, rt.lora_wk);
+          if (!ls.k_eq_v) upload_col_par(ll.wv, kv_off, rt.kv_local, rt.lora_wv);
+          if (ls.has_attn_gate) upload_col_par(ll.wgate, q_off, rt.q_local, rt.lora_wgate);
+          upload_row_par(ll.wo, q_off, rt.q_local, rt.lora_wo);
+          upload_col_par(ll.ffn_gate, ff_off, rt.ff_local, rt.lora_ffn_gate);
+          upload_col_par(ll.ffn_up, ff_off, rt.ff_local, rt.lora_ffn_up);
+          upload_row_par(ll.ffn_down, ff_off, rt.ff_local, rt.lora_ffn_down);
         }
       }
 
@@ -846,6 +1074,25 @@ struct HybridDenseEngine::Tp2Impl::State {
       AXD_TP2_CK(cudaMalloc(&rs.d_positions, mb * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_slots_glob, mb * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_tree_mask, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
+      AXD_TP2_CK(cudaMalloc(&rs.d_batch_slot_ids, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+      {
+        const size_t pt_bytes = static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
+        AXD_TP2_CK(cudaMalloc(&rs.d_page_tables, pt_bytes));
+        AXD_TP2_CK(cudaMemset(rs.d_page_tables, 0, pt_bytes));
+      }
+      if (has_ple) {
+        rs.d_ple_model_proj = upload_fp32_slice(rw.ple_model_proj);
+        rs.d_ple_proj_norm = upload_fp32_slice(rw.ple_proj_norm);
+        const size_t ple_row = static_cast<size_t>(spec.n_layer) * static_cast<size_t>(spec.ple_dim);
+        AXD_TP2_CK(cudaMalloc(&rs.d_ple_tok, mb * ple_row * sizeof(float)));
+        AXD_TP2_CK(cudaMalloc(&rs.d_ple_all, mb * ple_row * sizeof(float)));
+        AXD_TP2_CK(cudaMalloc(&rs.d_ple_gate, mb * static_cast<size_t>(spec.ple_dim) * sizeof(float)));
+        AXD_TP2_CK(cudaMallocHost(&rs.h_ple_tok_pin, static_cast<size_t>(kMaxSpecWindow) * ple_row * sizeof(float)));
+        rs.h_ple_tok_stage.resize(mb * ple_row);
+      }
+      if (has_lora) {
+        AXD_TP2_CK(cudaMalloc(&rs.d_lora_tmp, mb * static_cast<size_t>(max_lora_rank) * sizeof(float)));
+      }
 
       // NVLink LL16 inbox & Double-Buffered Bulk Prefill P2P buffers (Row-Scaled FP16 / FP32)
       if (p2p_active) {
@@ -935,12 +1182,15 @@ struct HybridDenseEngine::Tp2Impl::State {
     cudaDeviceProp p0{}, p1{};
     (void)cudaGetDeviceProperties(&p0, rk[0].dev);
     (void)cudaGetDeviceProperties(&p1, rk[1].dev);
-    std::printf("[TP=2] dev0=%d (%s) <-> dev1=%d (%s) | link=%s | max_batch=%d | kv=%s | head_shard=[%d, %d]%s\n",
+    const char* kv_str = (kv_fmt == kern::gpu::kKvFmtQ4Fwht) ? "Q4-FWHT" : (kv_int8 ? "INT8" : "FP16");
+    std::printf("[TP=2] dev0=%d (%s) <-> dev1=%d (%s) | link=%s | max_batch=%d | slots=%d | kv=%s (paged pool=%d tok) | head_shard=[%d, %d]%s%s%s\n",
                 rk[0].dev, p0.name, rk[1].dev, p1.name,
                 p2p_active ? "NVLink/P2P-LL16" : "Host-LL8",
-                max_batch, kv_int8 ? "INT8" : "FP16",
+                max_batch, num_slots, kv_str, total_global_blocks * kKvPageSize,
                 rk[0].head_local_rows, rk[1].head_local_rows,
-                keep_r0_full_head ? " (rank0 full head for DFlash)" : "");
+                keep_r0_full_head ? " (rank0 full head for DFlash)" : "",
+                has_ple ? " | PLE" : "",
+                has_lora ? " | LoRA" : "");
   }
 
   void clear_decode_graphs() {
@@ -985,6 +1235,13 @@ struct HybridDenseEngine::Tp2Impl::State {
           cf(rt.d_qkvg); cf(rt.d_wo);
           cf(rt.d_k_cache); cf(rt.d_v_cache); cf(rt.d_k_scale); cf(rt.d_v_scale);
           cf(rt.d_gate_up); cf(rt.d_down);
+          cf(rt.d_ple_inp_gate); cf(rt.d_ple_proj); cf(rt.d_ple_post_norm);
+          auto free_lora = [&](std::vector<Tp2LoraGpuPair>& vec) {
+            for (auto& gp : vec) { cf(gp.d_a); cf(gp.d_b); }
+          };
+          free_lora(rt.lora_wq); free_lora(rt.lora_wk); free_lora(rt.lora_wv);
+          free_lora(rt.lora_wgate); free_lora(rt.lora_wo);
+          free_lora(rt.lora_ffn_gate); free_lora(rt.lora_ffn_up); free_lora(rt.lora_ffn_down);
         }
         cf(rs.d_output_norm); cf(rs.d_output_head);
         cf(rs.d_kv_commit_descs); cf(rs.d_all_tree_slots_swa);
@@ -992,7 +1249,10 @@ struct HybridDenseEngine::Tp2Impl::State {
         cf(rs.d_proj_tmp); cf(rs.d_gate_buf); cf(rs.d_ffn_accum); cf(rs.d_logits);
         cf(rs.d_argmax); cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
         cf(rs.d_top20_s1_val); cf(rs.d_top20_s1_idx); cf(rs.d_top20_val); cf(rs.d_top20_idx);
-        cf(rs.d_positions); cf(rs.d_slots_glob); cf(rs.d_tree_mask);
+        cf(rs.d_positions); cf(rs.d_slots_glob); cf(rs.d_tree_mask); cf(rs.d_batch_slot_ids); cf(rs.d_page_tables);
+        cf(rs.d_ple_model_proj); cf(rs.d_ple_proj_norm); cf(rs.d_ple_tok); cf(rs.d_ple_all); cf(rs.d_ple_gate);
+        chf(rs.h_ple_tok_pin);
+        cf(rs.d_lora_tmp);
         cf(rs.d_xq); cf(rs.d_x_rot); cf(rs.d_x_sum); cf(rs.d_x_rot_f16); cf(rs.d_w_full_f16);
         cf(rs.d_ll16_inbox); cf(rs.d_row_bars); cf(rs.d_bulk_tx[0]); cf(rs.d_bulk_tx[1]); cf(rs.d_bulk_rx[0]); cf(rs.d_bulk_rx[1]); cf(rs.d_timeout_flag);
         cf(rs.d_tap_bf16); cf(rs.d_embd_raw_stage); cf(rs.d_step_meta);
@@ -1012,11 +1272,113 @@ struct HybridDenseEngine::Tp2Impl::State {
       });
       exec.reset();
     }
+    if (h_page_tables_pin) {
+      (void)cudaSetDevice(rk[0].dev);
+      (void)cudaFreeHost(h_page_tables_pin);
+      h_page_tables_pin = nullptr;
+    }
     if (h_ll8_shared) {
       (void)cudaSetDevice(rk[0].dev);
       (void)cudaFreeHost(h_ll8_shared);
       h_ll8_shared = nullptr;
     }
+  }
+
+  void stage_ple_tokens_h2d(int r, const int32_t* tokens, int M) {
+    if (!has_ple) return;
+    auto& rs = rk[r];
+    const int total_ple = spec.n_layer * spec.ple_dim;
+    const float tok_sc = std::sqrt(static_cast<float>(spec.ple_dim));
+    const bool use_pinned = (M <= kMaxSpecWindow && rs.h_ple_tok_pin != nullptr);
+    float* dst_base = use_pinned ? rs.h_ple_tok_pin : rs.h_ple_tok_stage.data();
+    for (int m = 0; m < M; ++m) {
+      const int32_t tid = tokens[m];
+      float* dst = dst_base + static_cast<size_t>(m) * static_cast<size_t>(total_ple);
+      vx::quant::dequant_row(ple_table_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_table_rb,
+                             total_ple, dst);
+      for (int i = 0; i < total_ple; ++i) dst[i] *= tok_sc;
+    }
+    AXD_TP2_CK(cudaMemcpyAsync(rs.d_ple_tok, dst_base,
+                               static_cast<size_t>(M) * static_cast<size_t>(total_ple) * sizeof(float),
+                               cudaMemcpyHostToDevice, rs.compute_stream));
+  }
+
+  void apply_lora_gpu(int r, const std::vector<Tp2LoraGpuPair>& pairs,
+                      const float* d_in, int ldin,
+                      float* d_out, int ldout, int M) const {
+    const auto& rs = rk[r];
+    if (pairs.empty() || !rs.d_lora_tmp) return;
+    for (const auto& gp : pairs) {
+      kern::gpu::launch_fp32_gemm_nt(rs.compute_stream, d_in, ldin, gp.d_a, gp.in_dim,
+                                     rs.d_lora_tmp, gp.rank, M, gp.rank, gp.in_dim, 1.0f, /*accumulate=*/false);
+      kern::gpu::launch_fp32_gemm_nt(rs.compute_stream, rs.d_lora_tmp, gp.rank, gp.d_b, gp.rank,
+                                     d_out, ldout, M, gp.out_dim, gp.rank, gp.scale, /*accumulate=*/true);
+    }
+  }
+
+  void exec_cow_copies_both(const std::vector<std::pair<int32_t, int32_t>>& copies) {
+    if (copies.empty()) return;
+    exec->run_both([&](int r) {
+      auto& rs = rk[r];
+      for (int l = 0; l < spec.n_layer; ++l) {
+        const auto& ls = spec.layers[l];
+        if (ls.is_sliding) continue;
+        const auto& rt = rs.layers[static_cast<size_t>(l)];
+        const size_t row_b = tp2_kv_row_bytes(rt.kv_local, kv_fmt);
+        const size_t tot_b = static_cast<size_t>(kKvPageSize) * row_b;
+        const int grid = std::max(1, std::min(256, static_cast<int>((tot_b + 255) / 256)));
+        for (const auto& [dst_pb, src_pb] : copies) {
+          kern::gpu::k_copy_kv_tokens_raw<<<grid, 256, 0, rs.compute_stream>>>(
+              rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale,
+              row_b, rt.n_head_kv_local,
+              static_cast<size_t>(src_pb) << kKvPageShift,
+              static_cast<size_t>(dst_pb) << kKvPageShift,
+              kKvPageSize);
+        }
+      }
+    });
+  }
+
+  void copy_swa_window_from_donor_both(int donor_slot, int dst_slot, int prefix_len, int& out_valid_from) {
+    out_valid_from = 0;
+    if (donor_slot == dst_slot || prefix_len <= 0 || !any_sliding_layers) return;
+    int max_copy_start = 0;
+    for (int l = 0; l < spec.n_layer; ++l) {
+      const auto& ls = spec.layers[l];
+      if (!ls.is_sliding) continue;
+      max_copy_start = std::max(max_copy_start, std::max(0, prefix_len - ls.sliding_window));
+    }
+    exec->run_both([&](int r) {
+      auto& rs = rk[r];
+      for (int l = 0; l < spec.n_layer; ++l) {
+        const auto& ls = spec.layers[l];
+        if (!ls.is_sliding) continue;
+        const auto& rt = rs.layers[static_cast<size_t>(l)];
+        const int copy_start = std::max(0, prefix_len - ls.sliding_window);
+        const int count = prefix_len - copy_start;
+        if (count <= 0) continue;
+        const size_t row_b = tp2_kv_row_bytes(rt.kv_local, kv_fmt);
+        const size_t donor_base = static_cast<size_t>(donor_slot) * static_cast<size_t>(rt.kv_cap_tokens);
+        const size_t dst_base = static_cast<size_t>(dst_slot) * static_cast<size_t>(rt.kv_cap_tokens);
+        const int r0 = copy_start % rt.swa_ring_cap;
+        const int n1 = std::min(count, rt.swa_ring_cap - r0);
+        const int n2 = count - n1;
+        auto launch_copy = [&](int ring_off, int n_tok) {
+          if (n_tok <= 0) return;
+          const size_t tot_b = static_cast<size_t>(n_tok) * row_b;
+          const int grid = std::max(1, std::min(512, static_cast<int>((tot_b + 255) / 256)));
+          kern::gpu::k_copy_kv_tokens_raw<<<grid, 256, 0, rs.compute_stream>>>(
+              rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale,
+              row_b, rt.n_head_kv_local,
+              donor_base + static_cast<size_t>(ring_off),
+              dst_base + static_cast<size_t>(ring_off),
+              n_tok);
+        };
+        launch_copy(r0, n1);
+        if (n2 > 0) launch_copy(0, n2);
+      }
+    });
+    out_valid_from = max_copy_start;
   }
 
   bool can_gpu_dequant_vtq_embd(int r) const {
@@ -1042,6 +1404,7 @@ struct HybridDenseEngine::Tp2Impl::State {
       AXD_TP2_CK(cudaMemcpyAsync(rs.d_embd_raw_stage, rs.h_embd_raw_pin,
                                  static_cast<size_t>(M) * embd_rb,
                                  cudaMemcpyHostToDevice, rs.compute_stream));
+      stage_ple_tokens_h2d(r, tokens, M);
       AXD_TP2_CK(cudaEventRecord(rs.ev_embd_raw_copied, rs.compute_stream));
       rs.embd_raw_copy_pending = true;
       return;
@@ -1064,6 +1427,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     AXD_TP2_CK(cudaMemcpyAsync(rs.d_x, dst_base,
                                static_cast<size_t>(M) * spec.n_embd * sizeof(float),
                                cudaMemcpyHostToDevice, rs.compute_stream));
+    stage_ple_tokens_h2d(r, tokens, M);
     if (use_pinned) {
       AXD_TP2_CK(cudaEventRecord(rs.ev_embd_raw_copied, rs.compute_stream));
       rs.embd_raw_copy_pending = true;
@@ -1350,13 +1714,15 @@ struct HybridDenseEngine::Tp2Impl::State {
     if (needed_end_seq < 0) {
       vx::fail("Tp2Impl::{}: invalid target seq_len {}", caller, needed_end_seq);
     }
-    for (int l = 0; l < spec.n_layer; ++l) {
-      const auto& ls = spec.layers[l];
-      const auto& rt = rk[0].layers[static_cast<size_t>(l)];
-      if (!ls.is_sliding && needed_end_seq > rt.kv_cap_tokens) {
-        vx::fail("Tp2Impl::{}: context overflow on layer {} (need {} > kv_cap_tokens={}, max_context={}; increase --ctx)",
-                 caller, l, needed_end_seq, rt.kv_cap_tokens, cfg.max_context);
-      }
+    if (needed_end_seq > cfg.max_context) {
+      vx::fail("Tp2Impl::{}: context overflow (need {} > max_context={}; increase --ctx)",
+               caller, needed_end_seq, cfg.max_context);
+    }
+  }
+
+  void validate_slot_id(int slot_id, const char* caller) const {
+    if (slot_id < 0 || slot_id >= num_slots) {
+      vx::fail("Tp2Impl::{}: slot_id {} out of [0, {})", caller, slot_id, num_slots);
     }
   }
 
@@ -1371,10 +1737,16 @@ struct HybridDenseEngine::Tp2Impl::State {
                     bool want_top20,
                     bool skip_lm_head,
                     std::span<const MultimodalEmbedSpan> chunk_mm_spans,
-                    const Tp2FetchOut& fetch) {
+                    const Tp2FetchOut& fetch,
+                    const int32_t* h_batch_slot_ids = nullptr,
+                    int kv_slot_id = 0,
+                    bool force_capture_taps = false) {
+    const bool is_batch_decode = (h_batch_slot_ids != nullptr);
+    const bool allow_taps = (force_capture_taps || (!is_batch_decode && kv_slot_id == 0)) &&
+                            (rk[0].d_tap_bf16 != nullptr) && (!tap_layer_ids.empty());
     const bool use_ll16 = (!is_prefill_chunk) && chunk_mm_spans.empty() &&
                           (M >= 1 && M <= kMaxSpecWindow);
-    const bool can_graph = use_ll16 && (!cuda_graph_disabled);
+    const bool can_graph = use_ll16 && (!cuda_graph_disabled) && (kv_slot_id == 0);
 
     // Ensure both sharded argmax ranks compute values in the exact same scale (raw vs scaled/softcapped).
     const bool both_v_mult4 = ((rk[0].head_local_rows & 3) == 0) && ((rk[1].head_local_rows & 3) == 0);
@@ -1391,11 +1763,13 @@ struct HybridDenseEngine::Tp2Impl::State {
     gkey.has_slots_swa = use_tree_swa_slots ? 1 : 0;
     gkey.has_slots_glob = h_slots_glob ? 1 : 0;
     gkey.has_tree_mask = h_tree_mask ? 1 : 0;
+    gkey.is_batch_decode = is_batch_decode ? 1 : 0;
     gkey.last_token_logits_only = last_token_logits_only ? 1 : 0;
     gkey.need_host_logits = need_scaled_logits ? 1 : 0;
     gkey.want_top20 = want_top20 ? 1 : 0;
-    gkey.has_taps = (rk[0].d_tap_bf16 != nullptr && !tap_layer_ids.empty()) ? 1 : 0;
+    gkey.has_taps = allow_taps ? 1 : 0;
     gkey.vtq_gpu_embd = gpu_vtq_deq_global ? 1 : 0;
+    gkey.skip_lm_head = skip_lm_head ? 1 : 0;
 
     // Decide graph action ONCE before parallel launch so Rank 0 and Rank 1 ALWAYS take the identical path!
     enum class GraphAction { Eager, Replay, CaptureAndLaunch };
@@ -1408,7 +1782,7 @@ struct HybridDenseEngine::Tp2Impl::State {
           break;
         }
       }
-      if (graph_idx < 0 && rk[0].decode_graphs.size() < 48) {
+      if (graph_idx < 0 && rk[0].decode_graphs.size() < 64) {
         rk[0].decode_graphs.push_back(Tp2GraphEntry{gkey, 0, nullptr});
         rk[1].decode_graphs.push_back(Tp2GraphEntry{gkey, 0, nullptr});
         graph_idx = static_cast<int>(rk[0].decode_graphs.size() - 1);
@@ -1430,14 +1804,28 @@ struct HybridDenseEngine::Tp2Impl::State {
 
     std::atomic<bool> capture_failed{false};
 
+    // Prepare flat Paged KV table ONCE on host before launching both GPU ranks in parallel!
+    const bool need_pt_sync = page_table_dirty && (h_page_tables_pin != nullptr);
+    const size_t pt_bytes =
+        static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
+    if (need_pt_sync) {
+      kv_pool.fill_flat_page_table(h_page_tables_pin, page_table_stride);
+      page_table_dirty = false;
+    }
+
     exec->run_both([&](int r) {
       auto& rs = rk[r];
       bool gpu_vtq_deq = false;
       stage_embeddings_h2d_only(r, tokens, M, gpu_vtq_deq);
+      if (need_pt_sync && rs.d_page_tables != nullptr) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_page_tables, h_page_tables_pin, pt_bytes,
+                                   cudaMemcpyHostToDevice, rs.compute_stream));
+      }
 
       const int32_t* eff_d_positions = rs.d_positions;
       const int32_t* eff_d_slots_glob = h_slots_glob ? rs.d_slots_glob : nullptr;
       const uint32_t* eff_d_tree_mask = h_tree_mask ? rs.d_tree_mask : nullptr;
+      const int32_t* eff_d_batch_slots = is_batch_decode ? rs.d_batch_slot_ids : nullptr;
       const int32_t* eff_d_prefix_ptr = nullptr;
 
       if (use_ll16) {
@@ -1446,11 +1834,13 @@ struct HybridDenseEngine::Tp2Impl::State {
         std::memcpy(rs.h_step_meta_pin->positions, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
         if (h_slots_glob) std::memcpy(rs.h_step_meta_pin->slots_glob, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t));
         if (h_tree_mask) std::memcpy(rs.h_step_meta_pin->tree_mask, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t));
+        if (is_batch_decode) std::memcpy(rs.h_step_meta_pin->batch_slot_ids, h_batch_slot_ids, static_cast<size_t>(M) * sizeof(int32_t));
         AXD_TP2_CK(cudaMemcpyAsync(rs.d_step_meta, rs.h_step_meta_pin, sizeof(Tp2StepMeta),
                                    cudaMemcpyHostToDevice, rs.compute_stream));
         eff_d_positions = rs.d_step_meta->positions;
         eff_d_slots_glob = h_slots_glob ? rs.d_step_meta->slots_glob : nullptr;
         eff_d_tree_mask = h_tree_mask ? rs.d_step_meta->tree_mask : nullptr;
+        eff_d_batch_slots = is_batch_decode ? rs.d_step_meta->batch_slot_ids : nullptr;
         eff_d_prefix_ptr = &rs.d_step_meta->prefix_before;
       } else {
         AXD_TP2_CK(cudaMemcpyAsync(rs.d_positions, h_positions, static_cast<size_t>(M) * sizeof(int32_t),
@@ -1461,6 +1851,10 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
         if (h_tree_mask) {
           AXD_TP2_CK(cudaMemcpyAsync(rs.d_tree_mask, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t),
+                                     cudaMemcpyHostToDevice, rs.compute_stream));
+        }
+        if (is_batch_decode) {
+          AXD_TP2_CK(cudaMemcpyAsync(rs.d_batch_slot_ids, h_batch_slot_ids, static_cast<size_t>(M) * sizeof(int32_t),
                                      cudaMemcpyHostToDevice, rs.compute_stream));
         }
       }
@@ -1493,7 +1887,17 @@ struct HybridDenseEngine::Tp2Impl::State {
                 cudaMemcpyHostToDevice, rs.compute_stream));
           }
         }
-        pt1(0);  // Embed
+        if (has_ple) {
+          const int total_ple = spec.n_layer * spec.ple_dim;
+          const float proj_inv_sc = 1.0f / std::sqrt(static_cast<float>(spec.n_embd));
+          kern::gpu::launch_fp32_gemm_nt(rs.compute_stream, rs.d_x, spec.n_embd, rs.d_ple_model_proj, spec.n_embd,
+                                         rs.d_ple_all, total_ple, M, total_ple, spec.n_embd, proj_inv_sc, false);
+          const int total_slices = M * spec.n_layer;
+          kern::gpu::k_ple_proj_norm_combine<<<(total_slices + 7) / 8, 256, 0, rs.compute_stream>>>(
+              rs.d_ple_all, rs.d_ple_tok, rs.d_ple_proj_norm, rs.d_ple_all, total_slices, spec.ple_dim,
+              spec.rms_eps, spec.norm_add_unit_offset);
+        }
+        pt1(0);  // Embed + PLE precompute
 
         bool next_attn_pre_rotated = false;
         bool final_pre_rotated = false;
@@ -1501,10 +1905,14 @@ struct HybridDenseEngine::Tp2Impl::State {
         for (int l = 0; l < spec.n_layer; ++l) {
           const auto& ls = spec.layers[l];
           const auto& rt = rs.layers[static_cast<size_t>(l)];
+          const bool layer_attn_lora = rt.has_attn_lora();
+          const bool layer_ffn_lora = rt.has_ffn_lora();
+          const bool layer_has_ple = has_ple && rt.d_ple_inp_gate != nullptr && rt.d_ple_proj != nullptr;
 
           // ---- 1. Attention Sub-Layer (Sharded Q/K/V/Gate + Local FlashAttn + Row-Parallel Wo) ----
           const bool packed_qkvg = is_prefill_chunk && (M >= 32) && (rs.d_w_full_f16 != nullptr) &&
                                    (rs.d_gate_buf != nullptr) && (rt.qkvg_rows_local <= 2 * rs.max_ff_local) &&
+                                   !layer_attn_lora &&
                                    !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
                                    spec.rope_neox && !ls.rope_proportional &&
                                    !rt.d_bq && !rt.d_bk && !rt.d_bv && !ls.has_v_norm &&
@@ -1524,7 +1932,7 @@ struct HybridDenseEngine::Tp2Impl::State {
               kern::gpu::launch_rmsnorm_and_fitq_act(
                   rs.compute_stream, rs.d_x, spec.n_embd, rt.d_attn_norm, spec.n_embd, M,
                   spec.rms_eps, spec.norm_add_unit_offset,
-                  nullptr, spec.n_embd, nullptr, 0,
+                  layer_attn_lora ? rs.d_x_norm : nullptr, spec.n_embd, nullptr, 0,
                   need_xq ? rs.d_xq : nullptr,
                   cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
                   cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
@@ -1577,6 +1985,12 @@ struct HybridDenseEngine::Tp2Impl::State {
             qkvg_segs.nseg = si;
             linear_gpu_segs(r, rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows_local, spec.n_embd,
                             rs.d_x_norm, spec.n_embd, M, qkvg_segs, false, false, rt.qkvg_is_sp);
+            if (layer_attn_lora) {
+              apply_lora_gpu(r, rt.lora_wq, rs.d_x_norm, spec.n_embd, rs.d_q, rt.q_local, M);
+              apply_lora_gpu(r, rt.lora_wk, rs.d_x_norm, spec.n_embd, rs.d_k_raw, rt.kv_local, M);
+              if (!ls.k_eq_v) apply_lora_gpu(r, rt.lora_wv, rs.d_x_norm, spec.n_embd, rs.d_v_raw, rt.kv_local, M);
+              if (ls.has_attn_gate) apply_lora_gpu(r, rt.lora_wgate, rs.d_x_norm, spec.n_embd, rs.d_attn_gate, rt.q_local, M);
+            }
           }
           pt1(2);  // QKV+Gate_Lin
 
@@ -1589,65 +2003,85 @@ struct HybridDenseEngine::Tp2Impl::State {
           const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows_local : 0;
 
           const int32_t* d_layer_slots =
-              ls.is_sliding ? (use_tree_swa_slots ? rt.d_tree_slots_swa : nullptr) : eff_d_slots_glob;
+              is_batch_decode ? nullptr
+                              : (ls.is_sliding ? (use_tree_swa_slots ? rt.d_tree_slots_swa : nullptr) : eff_d_slots_glob);
           const int ring_or_cap = ls.is_sliding ? rt.swa_ring_cap : rt.kv_cap_tokens;
+          const bool use_paged_layer = !ls.is_sliding;
+          const int32_t* layer_pt = use_paged_layer ? rs.d_page_tables : nullptr;
+          const int layer_pt_stride = use_paged_layer ? page_table_stride : 0;
+          const int layer_kv_slot_id = use_paged_layer ? kv_slot_id : 0;
+          const int layer_slot_stride = (ls.is_sliding && is_batch_decode) ? rt.kv_cap_tokens : 0;
+          const size_t slot_tok_off = (ls.is_sliding && !is_batch_decode && kv_slot_id > 0)
+                                          ? (static_cast<size_t>(kv_slot_id) * static_cast<size_t>(rt.kv_cap_tokens))
+                                          : 0ull;
+          const size_t kv_row_b = tp2_kv_row_bytes(rt.kv_local, kv_fmt);
+          void* layer_k_cache = (slot_tok_off == 0ull)
+                                    ? rt.d_k_cache
+                                    : static_cast<void*>(static_cast<uint8_t*>(rt.d_k_cache) + slot_tok_off * kv_row_b);
+          void* layer_v_cache = (slot_tok_off == 0ull)
+                                    ? rt.d_v_cache
+                                    : static_cast<void*>(static_cast<uint8_t*>(rt.d_v_cache) + slot_tok_off * kv_row_b);
+          __half* layer_k_scale = (rt.d_k_scale && slot_tok_off > 0ull)
+                                      ? (rt.d_k_scale + slot_tok_off * static_cast<size_t>(rt.n_head_kv_local))
+                                      : rt.d_k_scale;
+          __half* layer_v_scale = (rt.d_v_scale && slot_tok_off > 0ull)
+                                      ? (rt.d_v_scale + slot_tok_off * static_cast<size_t>(rt.n_head_kv_local))
+                                      : rt.d_v_scale;
           const int prep_items = M * (rt.n_head_local + rt.n_head_kv_local);
           const int prep_grid = std::min(1024, (prep_items + 7) / 8);
 
-          if (kv_int8) {
+          auto dispatch_attn_kv = [&]<int KVF>() {
             pt0();
-            kern::gpu::launch_qkv_prep_and_cache_write<true>(
+            kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
                 rs.compute_stream, prep_grid,
                 rs.d_q, k_prep_in, v_prep_in,
                 rt.d_bq, rt.d_bk, rt.d_bv, rt.d_q_norm, rt.d_k_norm,
                 M, rt.n_head_local, rt.n_head_kv_local, ls.head_dim, ls.rope_dim,
                 ls.rope_base, spec.rope_neox, ls.rope_proportional, spec.rms_eps, spec.norm_add_unit_offset,
                 ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
-                eff_d_positions, d_layer_slots, rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale,
+                eff_d_positions, d_layer_slots, layer_k_cache, layer_v_cache, layer_k_scale, layer_v_scale,
                 q_prep_in, ld_qkv_in, ld_qkv_in,
-                ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx);
+                ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx,
+                eff_d_batch_slots, layer_slot_stride,
+                layer_pt, layer_pt_stride, layer_kv_slot_id);
             pt1(3);  // QKVPrep+KVWr
 
             pt0();
-            kern::gpu::launch_flash_attention<true>(
-                rs.compute_stream, rs.d_q, rt.d_k_cache, rt.d_v_cache,
-                M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
-                ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
-                eff_d_positions, d_layer_slots, eff_d_tree_mask,
-                rs.d_attn_out, rt.d_k_scale, rt.d_v_scale, eff_d_prefix_ptr);
+            if (is_batch_decode) {
+              kern::gpu::launch_flash_batch_decode<KVF>(
+                  rs.compute_stream, rs.d_q, rt.d_k_cache, rt.d_v_cache,
+                  M, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
+                  ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap, rt.kv_cap_tokens,
+                  eff_d_positions, eff_d_batch_slots, rs.d_attn_out, rt.d_k_scale, rt.d_v_scale,
+                  layer_pt, layer_pt_stride);
+            } else {
+              kern::gpu::launch_flash_attention<KVF>(
+                  rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
+                  M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
+                  ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                  eff_d_positions, d_layer_slots, eff_d_tree_mask,
+                  rs.d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
+                  layer_pt, layer_pt_stride, layer_kv_slot_id);
+            }
             pt1(ls.is_sliding ? 4 : 5);
+          };
+          if (kv_fmt == kern::gpu::kKvFmtQ4Fwht) {
+            dispatch_attn_kv.template operator()<kern::gpu::kKvFmtQ4Fwht>();
+          } else if (kv_fmt == kern::gpu::kKvFmtInt8) {
+            dispatch_attn_kv.template operator()<kern::gpu::kKvFmtInt8>();
           } else {
-            pt0();
-            kern::gpu::launch_qkv_prep_and_cache_write<false>(
-                rs.compute_stream, prep_grid,
-                rs.d_q, k_prep_in, v_prep_in,
-                rt.d_bq, rt.d_bk, rt.d_bv, rt.d_q_norm, rt.d_k_norm,
-                M, rt.n_head_local, rt.n_head_kv_local, ls.head_dim, ls.rope_dim,
-                ls.rope_base, spec.rope_neox, ls.rope_proportional, spec.rms_eps, spec.norm_add_unit_offset,
-                ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
-                eff_d_positions, d_layer_slots, rt.d_k_cache, rt.d_v_cache,
-                nullptr, nullptr, q_prep_in, ld_qkv_in, ld_qkv_in,
-                ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx);
-            pt1(3);
-
-            pt0();
-            kern::gpu::launch_flash_attention<false>(
-                rs.compute_stream, rs.d_q, rt.d_k_cache, rt.d_v_cache,
-                M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
-                ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
-                eff_d_positions, d_layer_slots, eff_d_tree_mask,
-                rs.d_attn_out, nullptr, nullptr, eff_d_prefix_ptr);
-            pt1(ls.is_sliding ? 4 : 5);
+            dispatch_attn_kv.template operator()<kern::gpu::kKvFmtFp16>();
           }
 
           pt0();
+          const bool need_attn_out_for_lora = !rt.lora_wo.empty();
           if (ls.has_attn_gate) {
             const float* gate_src = packed_qkvg ? (rs.d_gate_buf + rt.q_local + 2 * rt.kv_local) : rs.d_attn_gate;
             const int gate_ld = packed_qkvg ? rt.qkvg_rows_local : 0;
             if (attn_fq && (rt.q_local % 128 == 0)) {
               const bool need_xq = !skip_int8_xq(r);
               kern::gpu::launch_sigmoid_gate_and_fitq_act(
-                  rs.compute_stream, rs.d_attn_out, gate_src, M, rt.q_local, /*write_attn_out=*/false,
+                  rs.compute_stream, rs.d_attn_out, gate_src, M, rt.q_local, /*write_attn_out=*/need_attn_out_for_lora,
                   need_xq ? rs.d_xq : nullptr,
                   cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
                   cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
@@ -1664,11 +2098,14 @@ struct HybridDenseEngine::Tp2Impl::State {
           }
           pt1(6);  // AttnGate+Rot
 
-          // Row-parallel Wo partial -> d_proj_tmp
+          // Row-parallel Wo partial -> d_proj_tmp (+ local row-parallel LoRA partial before NVLink AllReduce!)
           pt0();
           linear_gpu(r, rt.attn_type, rt.d_wo, rt.rb_wo_local, spec.n_embd, rt.q_local,
                      rs.d_attn_out, rt.q_local, M, rs.d_proj_tmp, spec.n_embd,
                      /*accumulate=*/false, false, rt.wo_is_sp);
+          if (need_attn_out_for_lora) {
+            apply_lora_gpu(r, rt.lora_wo, rs.d_attn_out, rt.q_local, rs.d_proj_tmp, spec.n_embd, M);
+          }
           pt1(7);  // Wo_Lin
 
           // Prefetch Gate+Up strip-0 on `unpack_stream` BEFORE AllReduce+Norm so it overlaps with BOTH NVLink DMA & Norm+Rot!
@@ -1681,7 +2118,7 @@ struct HybridDenseEngine::Tp2Impl::State {
           bool ffn_pre_rotated = false;
 
           // NVLink AllReduce #1: fuse PostAttnNorm + Residual + FFNNorm + FWHT-128/2x64 directly into 1 kernel!
-          if (can_fuse_allreduce(r, M, use_ll16) && ffn_fq) {
+          if (can_fuse_allreduce(r, M, use_ll16) && ffn_fq && !layer_ffn_lora) {
             pt0();
             allreduce_fused_tp2(r, rs.d_proj_tmp, M, 2 * l, use_ll16,
                                 ls.has_post_attn_norm ? rt.d_post_attn_norm : nullptr, post_eps,
@@ -1702,7 +2139,7 @@ struct HybridDenseEngine::Tp2Impl::State {
                   rs.compute_stream, rs.d_x, spec.n_embd, rs.d_proj_tmp, spec.n_embd,
                   rt.d_post_attn_norm, post_eps, /*d_layer_scalar=*/nullptr,
                   rt.d_ffn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
-                  nullptr, spec.n_embd,
+                  layer_ffn_lora ? rs.d_x_norm : nullptr, spec.n_embd,
                   need_xq ? rs.d_xq : nullptr,
                   cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
                   cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
@@ -1724,7 +2161,7 @@ struct HybridDenseEngine::Tp2Impl::State {
                 kern::gpu::launch_rmsnorm_and_fitq_act(
                     rs.compute_stream, rs.d_x, spec.n_embd, rt.d_ffn_norm, spec.n_embd, M,
                     spec.rms_eps, spec.norm_add_unit_offset,
-                    nullptr, spec.n_embd, nullptr, 0,
+                    layer_ffn_lora ? rs.d_x_norm : nullptr, spec.n_embd, nullptr, 0,
                     need_xq ? rs.d_xq : nullptr,
                     cfg.exact_fp32_fitq ? rs.d_x_rot : nullptr,
                     cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr,
@@ -1752,6 +2189,10 @@ struct HybridDenseEngine::Tp2Impl::State {
             gu_segs.nseg = 2;
             linear_gpu_segs(r, rt.ffn_type, rt.d_gate_up, rt.rb_gu, 2 * rt.ff_local, spec.n_embd,
                             rs.d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_is_sp);
+            if (layer_ffn_lora) {
+              apply_lora_gpu(r, rt.lora_ffn_gate, rs.d_x_norm, spec.n_embd, rs.d_gate_buf, rt.ff_local, M);
+              apply_lora_gpu(r, rt.lora_ffn_up, rs.d_x_norm, spec.n_embd, rs.d_up_buf, rt.ff_local, M);
+            }
           }
           pt1(11);  // GateUp_Lin
 
@@ -1759,7 +2200,8 @@ struct HybridDenseEngine::Tp2Impl::State {
                                     spec.n_embd, rt.down_is_sp, is_prefill_chunk, M);
 
           pt0();
-          if (ffn_fq && (rt.ff_local % 128 == 0)) {
+          const bool need_h_for_lora = !rt.lora_ffn_down.empty();
+          if (ffn_fq && (rt.ff_local % 128 == 0) && !need_h_for_lora) {
             const bool need_xq = !skip_int8_xq(r);
             kern::gpu::launch_glu_and_fitq_act(
                 rs.compute_stream, rs.d_gate_buf, rs.d_up_buf, M, rt.ff_local, spec.act == model::ActKind::GeGLU,
@@ -1780,6 +2222,9 @@ struct HybridDenseEngine::Tp2Impl::State {
           linear_gpu(r, rt.ffn_type, rt.d_down, rt.rb_down_local, spec.n_embd, rt.ff_local,
                      rs.d_h_buf, rt.ff_local, M, rs.d_ffn_accum, spec.n_embd,
                      /*accumulate=*/false, true, rt.down_is_sp);
+          if (need_h_for_lora) {
+            apply_lora_gpu(r, rt.lora_ffn_down, rs.d_h_buf, rt.ff_local, rs.d_ffn_accum, spec.n_embd, M);
+          }
           pt1(13);  // Down_Lin
 
           // Prefetch next layer's QKV+Gate strip-0 on `unpack_stream` BEFORE AllReduce+Norm for triple overlap!
@@ -1788,6 +2233,7 @@ struct HybridDenseEngine::Tp2Impl::State {
             const auto& nls = spec.layers[l + 1];
             const bool nxt_packed = is_prefill_chunk && (M >= 32) && (rs.d_w_full_f16 != nullptr) &&
                                     (rs.d_gate_buf != nullptr) && (nxt.qkvg_rows_local <= 2 * rs.max_ff_local) &&
+                                    !nxt.has_attn_lora() &&
                                     !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
                                     spec.rope_neox && !nls.rope_proportional &&
                                     !nxt.d_bq && !nxt.d_bk && !nxt.d_bv && !nls.has_v_norm &&
@@ -1799,7 +2245,7 @@ struct HybridDenseEngine::Tp2Impl::State {
 
           int fused_tap_slot = -1;
           int num_taps = 0;
-          if (rs.d_tap_bf16 != nullptr && !tap_layer_ids.empty()) {
+          if (allow_taps) {
             num_taps = static_cast<int>(tap_layer_ids.size());
             for (int ts = 0; ts < num_taps; ++ts) {
               if (tap_layer_ids[static_cast<size_t>(ts)] == l) {
@@ -1809,12 +2255,13 @@ struct HybridDenseEngine::Tp2Impl::State {
             }
           }
 
+          const bool nxt_has_attn_lora = (l + 1 < spec.n_layer) && rs.layers[static_cast<size_t>(l + 1)].has_attn_lora();
           const bool can_fuse_next_attn =
-              (l + 1 < spec.n_layer) &&
+              (!layer_has_ple) && (!nxt_has_attn_lora) && (l + 1 < spec.n_layer) &&
               is_trellis128_type(rs.layers[static_cast<size_t>(l + 1)].attn_type) &&
               (spec.n_embd % 128 == 0);
           const bool can_fuse_final =
-              (l + 1 == spec.n_layer) && (!skip_lm_head) && (!last_token_logits_only) &&
+              (!layer_has_ple) && (l + 1 == spec.n_layer) && (!skip_lm_head) && (!last_token_logits_only) &&
               is_trellis128_type(rs.head_type) && (spec.n_embd % 128 == 0);
           bool tap_already_captured = false;
 
@@ -1827,15 +2274,17 @@ struct HybridDenseEngine::Tp2Impl::State {
                                                      : (can_fuse_final ? is_vtq_type(rs.head_type) : false);
             pt0();
             allreduce_fused_tp2(r, rs.d_ffn_accum, M, 2 * l + 1, use_ll16,
-                                ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr, post_eps, rt.d_layer_scalar,
+                                ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr, post_eps,
+                                layer_has_ple ? nullptr : rt.d_layer_scalar,
                                 do_rot, next_w, spec.rms_eps, next_vtq,
-                                (fused_tap_slot >= 0) ? rs.d_tap_bf16 : nullptr, fused_tap_slot, num_taps);
+                                (!layer_has_ple && fused_tap_slot >= 0) ? rs.d_tap_bf16 : nullptr,
+                                layer_has_ple ? -1 : fused_tap_slot, num_taps);
             if (can_fuse_next_attn) next_attn_pre_rotated = true;
             if (can_fuse_final) final_pre_rotated = true;
-            if (fused_tap_slot >= 0) tap_already_captured = true;
+            if (!layer_has_ple && fused_tap_slot >= 0) tap_already_captured = true;
             pt1(14);  // Fused NVLink_AR_FFN + PostFFNNorm + Res + Tap + NextAttnNorm + Rot
           } else {
-            const bool direct_ffn_res = (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr);
+            const bool direct_ffn_res = (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr || layer_has_ple);
             pt0();
             allreduce_tp2(r, rs.d_ffn_accum, direct_ffn_res ? rs.d_x : nullptr, M, 2 * l + 1, use_ll16);
             pt1(14);  // NVLink_AR_FFN
@@ -1876,14 +2325,28 @@ struct HybridDenseEngine::Tp2Impl::State {
                 kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, rs.compute_stream>>>(
                     rs.d_x, spec.n_embd, rs.d_ffn_accum, spec.n_embd, nullptr, 0,
                     ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
-                    rt.d_layer_scalar, spec.n_embd, post_eps, spec.norm_add_unit_offset);
+                    layer_has_ple ? nullptr : rt.d_layer_scalar, spec.n_embd, post_eps, spec.norm_add_unit_offset);
                 pt1(9);
               }
             }
           }
 
+          // Gemma-4 Small (E2B / E4B) Per-Layer Embedding Injection (replicated on both ranks, 0 extra NVLink comm!):
+          if (layer_has_ple) {
+            kern::gpu::launch_fp32_gemm_nt(rs.compute_stream, rs.d_x, spec.n_embd, rt.d_ple_inp_gate, spec.n_embd,
+                                           rs.d_ple_gate, spec.ple_dim, M, spec.ple_dim, spec.n_embd, 1.0f, false);
+            const int ptot = M * spec.ple_dim;
+            kern::gpu::k_ple_gelu_mul<<<(ptot + 255) / 256, 256, 0, rs.compute_stream>>>(
+                rs.d_ple_gate, rs.d_ple_all, rs.d_ple_gate, M, spec.n_layer, l, spec.ple_dim);
+            kern::gpu::launch_fp32_gemm_nt(rs.compute_stream, rs.d_ple_gate, spec.ple_dim, rt.d_ple_proj, spec.ple_dim,
+                                           rs.d_proj_tmp, spec.n_embd, M, spec.n_embd, spec.ple_dim, 1.0f, false);
+            kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, rs.compute_stream>>>(
+                rs.d_x, spec.n_embd, rs.d_proj_tmp, spec.n_embd, nullptr, 0,
+                rt.d_ple_post_norm, rt.d_layer_scalar, spec.n_embd, post_eps, spec.norm_add_unit_offset);
+          }
+
           // Capture any unfused target taps on BOTH ranks (e.g. non-P2P host link or duplicate tap slots)
-          if (rs.d_tap_bf16 != nullptr && !tap_layer_ids.empty()) {
+          if (allow_taps) {
             const int tap_tot = M * spec.n_embd;
             for (int ts = 0; ts < num_taps; ++ts) {
               if (tap_layer_ids[static_cast<size_t>(ts)] == l) {
@@ -2068,8 +2531,11 @@ struct HybridDenseEngine::Tp2Impl::State {
       if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
       rs.embd_raw_copy_pending = false;
     });
-    seq_len = 0;
-    max_seq_since_reset = 0;
+    std::fill(slot_seq_len.begin(), slot_seq_len.end(), 0);
+    std::fill(slot_max_seq_since_reset.begin(), slot_max_seq_since_reset.end(), 0);
+    std::fill(slot_swa_valid_from.begin(), slot_swa_valid_from.end(), 0);
+    kv_pool.reset_all();
+    page_table_dirty = true;
     last_tree_m = 0;
     vx::fail("Tp2Impl::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); "
              "row barriers, inboxes, KV state, and decode graphs reset",
@@ -2133,25 +2599,58 @@ HybridDenseEngine::Tp2Impl::Tp2Impl(const ref::RawDenseWeights& weights,
 HybridDenseEngine::Tp2Impl::~Tp2Impl() = default;
 
 void HybridDenseEngine::Tp2Impl::reset_kv() {
-  st->seq_len = 0;
-  st->max_seq_since_reset = 0;
+  reset_kv_slot(0);
+}
+
+void HybridDenseEngine::Tp2Impl::reset_all_kv() {
+  std::fill(st->slot_seq_len.begin(), st->slot_seq_len.end(), 0);
+  std::fill(st->slot_max_seq_since_reset.begin(), st->slot_max_seq_since_reset.end(), 0);
+  std::fill(st->slot_swa_valid_from.begin(), st->slot_swa_valid_from.end(), 0);
+  st->kv_pool.reset_all();
+  st->page_table_dirty = true;
   st->last_tree_m = 0;
+}
+
+void HybridDenseEngine::Tp2Impl::reset_kv_slot(int slot_id) {
+  st->validate_slot_id(slot_id, "reset_kv_slot");
+  st->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
+  st->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = 0;
+  st->slot_swa_valid_from[static_cast<size_t>(slot_id)] = 0;
+  st->kv_pool.release_slot(slot_id);
+  st->page_table_dirty = true;
+  if (slot_id == 0) st->last_tree_m = 0;
 }
 
 void HybridDenseEngine::Tp2Impl::truncate_kv(int new_seq_len) {
-  st->seq_len = std::clamp(new_seq_len, 0, st->seq_len);
-  st->last_tree_m = 0;
+  truncate_kv_slot(0, new_seq_len);
+}
+
+void HybridDenseEngine::Tp2Impl::truncate_kv_slot(int slot_id, int new_seq_len) {
+  st->validate_slot_id(slot_id, "truncate_kv_slot");
+  int& sl = st->slot_seq_len[static_cast<size_t>(slot_id)];
+  sl = std::clamp(new_seq_len, 0, sl);
+  st->kv_pool.truncate_slot(slot_id, sl);
+  st->page_table_dirty = true;
+  if (slot_id == 0) st->last_tree_m = 0;
 }
 
 bool HybridDenseEngine::Tp2Impl::can_reuse_kv_prefix(int prefix_len) const {
-  if (prefix_len <= 0 || prefix_len > st->seq_len || prefix_len >= st->cfg.max_context) {
+  return can_reuse_kv_prefix_slot(0, prefix_len);
+}
+
+bool HybridDenseEngine::Tp2Impl::can_reuse_kv_prefix_slot(int slot_id, int prefix_len) const {
+  st->validate_slot_id(slot_id, "can_reuse_kv_prefix_slot");
+  const int cur_len = st->slot_seq_len[static_cast<size_t>(slot_id)];
+  const int max_seen = st->slot_max_seq_since_reset[static_cast<size_t>(slot_id)];
+  const int swa_valid_from = st->slot_swa_valid_from[static_cast<size_t>(slot_id)];
+  if (prefix_len <= 0 || prefix_len > cur_len || prefix_len >= st->cfg.max_context) {
     return false;
   }
   for (int l = 0; l < st->spec.n_layer; ++l) {
     const auto& ls = st->spec.layers[l];
     if (!ls.is_sliding) continue;
     const auto& rt = st->rk[0].layers[static_cast<size_t>(l)];
-    const int overwritten_end = std::max(0, st->max_seq_since_reset - rt.swa_ring_cap);
+    const int overwritten_end = std::max(swa_valid_from, max_seen - rt.swa_ring_cap);
     const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
     if (overwritten_end > oldest_needed) return false;
   }
@@ -2162,16 +2661,48 @@ int HybridDenseEngine::Tp2Impl::device_id() const { return st->rk[0].dev; }
 int HybridDenseEngine::Tp2Impl::peer_device_id() const { return st->rk[1].dev; }
 bool HybridDenseEngine::Tp2Impl::p2p_active() const { return st->p2p_active; }
 DualRankExecutor* HybridDenseEngine::Tp2Impl::executor() const { return st->exec.get(); }
-int HybridDenseEngine::Tp2Impl::seq_len() const { return st->seq_len; }
+int HybridDenseEngine::Tp2Impl::max_slots() const { return st->num_slots; }
+int HybridDenseEngine::Tp2Impl::seq_len() const { return seq_len_slot(0); }
+int HybridDenseEngine::Tp2Impl::seq_len_slot(int slot_id) const {
+  st->validate_slot_id(slot_id, "seq_len_slot");
+  return st->slot_seq_len[static_cast<size_t>(slot_id)];
+}
 bool HybridDenseEngine::Tp2Impl::uses_int8_kv() const { return st->kv_int8; }
+int HybridDenseEngine::Tp2Impl::kv_format() const { return st->kv_fmt; }
+KvPoolStats HybridDenseEngine::Tp2Impl::kv_pool_stats() const { return st->kv_pool.stats(); }
+int HybridDenseEngine::Tp2Impl::kv_pool_available_blocks() const { return st->kv_pool.available_blocks(); }
+int HybridDenseEngine::Tp2Impl::kv_pool_additional_blocks_needed(int slot_id, int start_pos, int count) const {
+  st->validate_slot_id(slot_id, "kv_pool_additional_blocks_needed");
+  return st->kv_pool.additional_blocks_needed_for_write(slot_id, start_pos, count);
+}
 const model::DenseModelSpec& HybridDenseEngine::Tp2Impl::spec() const { return st->spec; }
 const plan::SplitPlan& HybridDenseEngine::Tp2Impl::split_plan() const { return st->plan; }
 const EngineStats& HybridDenseEngine::Tp2Impl::stats() const { return st->stats; }
 
 int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_tokens,
                                             float* last_logits_out,
-                                            std::span<const MultimodalEmbedSpan> mm_spans) {
-  if (prompt_tokens.empty()) vx::fail("Tp2Impl::prefill: empty prompt");
+                                            std::span<const MultimodalEmbedSpan> mm_spans,
+                                            std::span<const uint64_t> block_mm_tags) {
+  return prefill_slot(0, prompt_tokens, last_logits_out, mm_spans, block_mm_tags);
+}
+
+int32_t HybridDenseEngine::Tp2Impl::prefill_slot(int slot_id,
+                                                 std::span<const int32_t> prompt_tokens,
+                                                 float* last_logits_out,
+                                                 std::span<const MultimodalEmbedSpan> mm_spans,
+                                                 std::span<const uint64_t> block_mm_tags) {
+  return prefill_slot_chunk(slot_id, prompt_tokens, /*compute_last_logits=*/true,
+                            last_logits_out, mm_spans, block_mm_tags);
+}
+
+int32_t HybridDenseEngine::Tp2Impl::prefill_slot_chunk(int slot_id,
+                                                       std::span<const int32_t> chunk_tokens,
+                                                       bool compute_last_logits,
+                                                       float* last_logits_out,
+                                                       std::span<const MultimodalEmbedSpan> mm_spans,
+                                                       std::span<const uint64_t> block_mm_tags) {
+  st->validate_slot_id(slot_id, "prefill_slot_chunk");
+  if (chunk_tokens.empty()) vx::fail("Tp2Impl::prefill_slot_chunk: empty chunk");
   const auto t0 = std::chrono::steady_clock::now();
   if (st->pf_prof_enabled) {
     for (int i = 0; i < 17; ++i) st->rk[0].pf_prof_ms[i] = 0.0;
@@ -2179,20 +2710,27 @@ int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_toke
     st->pf_prof_tokens = 0;
   }
 
-  const size_t total = prompt_tokens.size();
-  if (total > static_cast<size_t>(std::numeric_limits<int>::max() - st->seq_len)) {
-    vx::fail("Tp2Impl::prefill: prompt length {} overflows int32 sequence position", total);
+  int& cur_seq = st->slot_seq_len[static_cast<size_t>(slot_id)];
+  int& cur_max_seq = st->slot_max_seq_since_reset[static_cast<size_t>(slot_id)];
+  const size_t total = chunk_tokens.size();
+  if (total > static_cast<size_t>(std::numeric_limits<int>::max() - cur_seq)) {
+    vx::fail("Tp2Impl::prefill_slot_chunk: chunk length {} overflows int32 sequence position", total);
   }
-  st->check_kv_capacity(st->seq_len + static_cast<int>(total), "prefill");
+  st->check_kv_capacity(cur_seq + static_cast<int>(total), "prefill_slot_chunk");
 
   const size_t pf_chunk_cap = static_cast<size_t>(st->max_batch);
   std::vector<MultimodalEmbedSpan> chunk_spans;
   for (size_t off = 0; off < total; off += pf_chunk_cap) {
     const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
-    st->check_kv_capacity(st->seq_len + chunk, "prefill");
-    const bool is_last = (off + chunk == total);
+    st->check_kv_capacity(cur_seq + chunk, "prefill_slot_chunk");
+    const bool is_last = compute_last_logits && (off + chunk == total);
+    const bool is_final_iter = (off + chunk == total);
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
-    for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = st->seq_len + i;
+    for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = cur_seq + i;
+
+    st->kv_pool.prepare_write_range(slot_id, cur_seq, chunk, st->cow_scratch);
+    st->exec_cow_copies_both(st->cow_scratch);
+    st->page_table_dirty = true;
 
     chunk_spans.clear();
     const int c_lo = static_cast<int>(off);
@@ -2211,27 +2749,38 @@ int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_toke
       }
     }
 
-    const int chunk_start_pos = st->seq_len;
+    const int chunk_start_pos = cur_seq;
+    const bool want_slot_taps =
+        (st->rk[0].d_tap_bf16 != nullptr) &&
+        ((st->on_slot_prefill_tap_chunk != nullptr) || (slot_id == 0 && st->on_prefill_tap_chunk != nullptr));
     State::Tp2FetchOut fetch{};
     if (is_last) {
       fetch.sync = true;
       fetch.fetch_argmax = true;
       fetch.logits_out = last_logits_out;
       fetch.logit_rows = 1;
+    } else if (is_final_iter) {
+      fetch.sync = true;
     }
-    st->forward_body(prompt_tokens.data() + off, chunk, st->seq_len,
+    st->forward_body(chunk_tokens.data() + off, chunk, cur_seq,
                      pos.data(), /*use_tree_swa_slots=*/false, nullptr, nullptr,
                      /*is_prefill_chunk=*/(chunk > 16),
                      /*last_token_logits_only=*/true,
                      /*need_host_logits=*/(is_last && last_logits_out != nullptr),
                      /*want_top20=*/false,
                      /*skip_lm_head=*/(!is_last),
-                     chunk_spans, fetch);
-    st->seq_len += chunk;
-    st->max_seq_since_reset = std::max(st->max_seq_since_reset, st->seq_len);
+                     chunk_spans, fetch,
+                     /*h_batch_slot_ids=*/nullptr,
+                     /*kv_slot_id=*/slot_id,
+                     /*force_capture_taps=*/want_slot_taps);
+    st->kv_pool.commit_tokens(slot_id, chunk_start_pos, chunk_tokens.subspan(off, static_cast<size_t>(chunk)),
+                              block_mm_tags);
+    st->page_table_dirty = true;
+    cur_seq += chunk;
+    cur_max_seq = std::max(cur_max_seq, cur_seq);
 
-    if (st->on_prefill_tap_chunk && st->rk[0].d_tap_bf16 != nullptr) {
-      if (!is_last) {
+    if (want_slot_taps) {
+      if (!fetch.sync) {
         st->exec->run_both([&](int r) {
           auto& rs = st->rk[r];
           if (rs.d_timeout_flag && rs.h_timeout_pin) {
@@ -2246,14 +2795,21 @@ int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_toke
       const size_t tap_row_elems = st->tap_layer_ids.size() * static_cast<size_t>(st->spec.n_embd);
       for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
         const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
-        st->on_prefill_tap_chunk(st->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
-                                 chunk_start_pos + sub, n_sub);
+        if (st->on_slot_prefill_tap_chunk) {
+          st->on_slot_prefill_tap_chunk(slot_id, st->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
+                                        chunk_start_pos + sub, n_sub);
+        } else if (slot_id == 0 && st->on_prefill_tap_chunk) {
+          st->on_prefill_tap_chunk(st->rk[0].d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
+                                   chunk_start_pos + sub, n_sub);
+        }
       }
     }
   }
 
   int32_t next_tok = 0;
-  st->merge_sharded_argmax(1, &next_tok);
+  if (compute_last_logits) {
+    st->merge_sharded_argmax(1, &next_tok);
+  }
 
   const auto t1 = std::chrono::steady_clock::now();
   const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2279,30 +2835,300 @@ int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_toke
   return next_tok;
 }
 
+int HybridDenseEngine::Tp2Impl::try_attach_shared_prefix_slot(int slot_id,
+                                                              std::span<const int32_t> prompt_ids,
+                                                              std::span<const uint64_t> block_mm_tags,
+                                                              int swa_donor_slot,
+                                                              int swa_donor_match_len) {
+  st->validate_slot_id(slot_id, "try_attach_shared_prefix_slot");
+  if (prompt_ids.size() <= static_cast<size_t>(kKvPageSize)) return 0;
+  std::vector<int32_t> matched_blocks;
+  int matched_toks = st->kv_pool.match_shared_prefix(prompt_ids, block_mm_tags, matched_blocks);
+  if (matched_toks <= 0) return 0;
+
+  if (st->any_sliding_layers) {
+    if (swa_donor_slot < 0 || swa_donor_slot >= st->num_slots) return 0;
+    const int capped = std::min(matched_toks, swa_donor_match_len) & ~kKvPageMask;
+    if (capped <= 0 || !can_reuse_kv_prefix_slot(swa_donor_slot, capped)) return 0;
+    matched_toks = capped;
+    matched_blocks.resize(static_cast<size_t>(matched_toks / kKvPageSize));
+    int valid_from = 0;
+    st->copy_swa_window_from_donor_both(swa_donor_slot, slot_id, matched_toks, valid_from);
+    st->slot_swa_valid_from[static_cast<size_t>(slot_id)] = valid_from;
+  } else {
+    st->slot_swa_valid_from[static_cast<size_t>(slot_id)] = 0;
+  }
+
+  st->kv_pool.attach_prefix_blocks(slot_id, matched_blocks, prompt_ids, block_mm_tags);
+  st->slot_seq_len[static_cast<size_t>(slot_id)] = matched_toks;
+  st->slot_max_seq_since_reset[static_cast<size_t>(slot_id)] = matched_toks;
+  st->page_table_dirty = true;
+  if (slot_id == 0) st->last_tree_m = 0;
+  return matched_toks;
+}
+
+std::vector<float> HybridDenseEngine::Tp2Impl::extract_embeddings(std::span<const int32_t> tokens,
+                                                                  bool mean_pool,
+                                                                  bool l2_normalize,
+                                                                  int slot_id) {
+  st->validate_slot_id(slot_id, "extract_embeddings");
+  if (tokens.empty()) vx::fail("Tp2Impl::extract_embeddings: empty tokens");
+  reset_kv_slot(slot_id);
+
+  const int D = st->spec.n_embd;
+  std::vector<float> accum(static_cast<size_t>(D), 0.0f);
+  std::vector<float> chunk_buf(static_cast<size_t>(D), 0.0f);
+  const size_t total = tokens.size();
+  st->check_kv_capacity(static_cast<int>(total), "extract_embeddings");
+  const size_t cap = static_cast<size_t>(st->max_batch);
+
+  int cur_seq = 0;
+  for (size_t off = 0; off < total; off += cap) {
+    const int chunk = static_cast<int>(std::min<size_t>(cap, total - off));
+    const bool is_last = (off + chunk == total);
+    std::vector<int32_t> pos(static_cast<size_t>(chunk));
+    for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = cur_seq + i;
+
+    st->kv_pool.prepare_write_range(slot_id, cur_seq, chunk, st->cow_scratch);
+    st->exec_cow_copies_both(st->cow_scratch);
+    st->page_table_dirty = true;
+
+    State::Tp2FetchOut fetch{};
+    fetch.sync = true;
+    st->forward_body(tokens.data() + off, chunk, cur_seq,
+                     pos.data(), /*use_tree_swa_slots=*/false, nullptr, nullptr,
+                     /*is_prefill_chunk=*/(chunk > 16),
+                     /*last_token_logits_only=*/false,
+                     /*need_host_logits=*/false,
+                     /*want_top20=*/false,
+                     /*skip_lm_head=*/true,
+                     {}, fetch, nullptr, slot_id);
+    st->kv_pool.advance_seq_len_unhashed(slot_id, cur_seq + chunk);
+    cur_seq += chunk;
+
+    // After final layer AllReduce #2, `rk[0].d_x` holds the exact full `[chunk, D]` hidden states!
+    if (mean_pool || is_last) {
+      AXD_TP2_CK(cudaSetDevice(st->rk[0].dev));
+      auto& r0 = st->rk[0];
+      if (mean_pool) {
+        kern::gpu::k_rmsnorm_rows<<<chunk, 256, 0, r0.compute_stream>>>(
+            r0.d_x, D, r0.d_output_norm, D, st->spec.rms_eps, st->spec.norm_add_unit_offset,
+            r0.d_x_norm, D);
+        kern::gpu::k_mean_pool_rows<<<(D + 255) / 256, 256, 0, r0.compute_stream>>>(
+            r0.d_x_norm, chunk, D, r0.d_proj_tmp);
+        AXD_TP2_CK(cudaMemcpyAsync(chunk_buf.data(), r0.d_proj_tmp,
+                                   static_cast<size_t>(D) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, r0.compute_stream));
+        AXD_TP2_CK(cudaStreamSynchronize(r0.compute_stream));
+        const float w = static_cast<float>(chunk) / static_cast<float>(total);
+        for (int i = 0; i < D; ++i) accum[static_cast<size_t>(i)] += chunk_buf[static_cast<size_t>(i)] * w;
+      } else {
+        const float* last_row = r0.d_x + static_cast<size_t>(chunk - 1) * static_cast<size_t>(D);
+        kern::gpu::k_rmsnorm_rows<<<1, 256, 0, r0.compute_stream>>>(
+            last_row, D, r0.d_output_norm, D, st->spec.rms_eps, st->spec.norm_add_unit_offset,
+            r0.d_x_norm, D);
+        AXD_TP2_CK(cudaMemcpyAsync(accum.data(), r0.d_x_norm,
+                                   static_cast<size_t>(D) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, r0.compute_stream));
+        AXD_TP2_CK(cudaStreamSynchronize(r0.compute_stream));
+      }
+    }
+  }
+
+  reset_kv_slot(slot_id);
+  if (l2_normalize) {
+    double sq = 0.0;
+    for (float v : accum) sq += static_cast<double>(v) * static_cast<double>(v);
+    const float inv = (sq > 1e-24) ? static_cast<float>(1.0 / std::sqrt(sq)) : 0.0f;
+    for (float& v : accum) v *= inv;
+  }
+  return accum;
+}
+
 int32_t HybridDenseEngine::Tp2Impl::decode_one(int32_t token_id, float* logits_out) {
-  st->check_kv_capacity(st->seq_len + 1, "decode_one");
+  int& cur_seq = st->slot_seq_len[0];
+  st->check_kv_capacity(cur_seq + 1, "decode_one");
   const auto t0 = std::chrono::steady_clock::now();
-  const int32_t pos = st->seq_len;
+  st->kv_pool.prepare_write_range(0, cur_seq, 1, st->cow_scratch);
+  st->exec_cow_copies_both(st->cow_scratch);
+  st->page_table_dirty = true;
+
+  const int32_t pos = cur_seq;
   State::Tp2FetchOut fetch{};
   fetch.sync = true;
   fetch.fetch_argmax = true;
   fetch.logits_out = logits_out;
   fetch.logit_rows = 1;
-  st->forward_body(&token_id, 1, st->seq_len, &pos, /*use_tree_swa_slots=*/false, nullptr, nullptr,
+  st->forward_body(&token_id, 1, cur_seq, &pos, /*use_tree_swa_slots=*/false, nullptr, nullptr,
                    /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                    /*need_host_logits=*/(logits_out != nullptr),
                    /*want_top20=*/false, /*skip_lm_head=*/false, {}, fetch);
 
   int32_t next_tok = 0;
   st->merge_sharded_argmax(1, &next_tok);
-  st->seq_len += 1;
-  st->max_seq_since_reset = std::max(st->max_seq_since_reset, st->seq_len);
+  st->kv_pool.commit_tokens(0, cur_seq, std::span<const int32_t>(&token_id, 1));
+  st->page_table_dirty = true;
+  cur_seq += 1;
+  st->slot_max_seq_since_reset[0] = std::max(st->slot_max_seq_since_reset[0], cur_seq);
 
   const auto t1 = std::chrono::steady_clock::now();
   st->stats.decode_steps += 1;
   st->stats.decode_tokens += 1;
   st->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
   return next_tok;
+}
+
+void HybridDenseEngine::Tp2Impl::decode_batch(std::span<const BatchDecodeItem> items,
+                                              int32_t* argmax_out,
+                                              float* logits_out) {
+  const int B = static_cast<int>(items.size());
+  if (B <= 0 || B > kMaxBatchSlots) {
+    vx::fail("Tp2Impl::decode_batch: batch size {} out of [1, {}]", B, kMaxBatchSlots);
+  }
+  int32_t tokens[kMaxBatchSlots];
+  int32_t positions[kMaxBatchSlots];
+  int32_t slot_ids[kMaxBatchSlots];
+  uint64_t seen_mask = 0ull;
+  std::vector<std::pair<int32_t, int32_t>> all_cows;
+  for (int i = 0; i < B; ++i) {
+    const int sid = items[static_cast<size_t>(i)].slot_id;
+    st->validate_slot_id(sid, "decode_batch");
+    const uint64_t bit = 1ull << static_cast<unsigned>(sid);
+    if ((seen_mask & bit) != 0ull) {
+      vx::fail("Tp2Impl::decode_batch: duplicate slot_id {} in batch", sid);
+    }
+    seen_mask |= bit;
+    const int pos = st->slot_seq_len[static_cast<size_t>(sid)];
+    st->check_kv_capacity(pos + 1, "decode_batch");
+    st->kv_pool.prepare_write_range(sid, pos, 1, st->cow_scratch);
+    for (const auto& c : st->cow_scratch) all_cows.push_back(c);
+    tokens[i] = items[static_cast<size_t>(i)].token_id;
+    positions[i] = pos;
+    slot_ids[i] = sid;
+  }
+  st->exec_cow_copies_both(all_cows);
+  st->page_table_dirty = true;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  State::Tp2FetchOut fetch{};
+  fetch.sync = true;
+  fetch.fetch_argmax = (argmax_out != nullptr);
+  fetch.logits_out = logits_out;
+  fetch.logit_rows = B;
+  st->forward_body(tokens, B, /*prefix_before=*/0,
+                   positions, /*use_tree_swa_slots=*/false, nullptr, nullptr,
+                   /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
+                   /*need_host_logits=*/(logits_out != nullptr),
+                   /*want_top20=*/false, /*skip_lm_head=*/false, {}, fetch,
+                   slot_ids, /*kv_slot_id=*/0);
+
+  if (argmax_out) {
+    st->merge_sharded_argmax(B, argmax_out);
+  }
+  for (int i = 0; i < B; ++i) {
+    const int sid = slot_ids[i];
+    st->kv_pool.commit_tokens(sid, positions[i], std::span<const int32_t>(&tokens[i], 1));
+    st->slot_seq_len[static_cast<size_t>(sid)] += 1;
+    st->slot_max_seq_since_reset[static_cast<size_t>(sid)] =
+        std::max(st->slot_max_seq_since_reset[static_cast<size_t>(sid)],
+                 st->slot_seq_len[static_cast<size_t>(sid)]);
+  }
+  st->page_table_dirty = true;
+  const auto t1 = std::chrono::steady_clock::now();
+  st->stats.decode_steps += 1;
+  st->stats.decode_tokens += static_cast<uint64_t>(B);
+  st->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+void HybridDenseEngine::Tp2Impl::evaluate_batch_spec(std::span<const BatchSpecItem> items,
+                                                     int32_t* argmax_out,
+                                                     float* logits_out,
+                                                     Top20Row* top20_out,
+                                                     bool capture_taps) {
+  if (items.empty()) vx::fail("Tp2Impl::evaluate_batch_spec: empty items");
+
+  int32_t tokens[kMaxSpecWindow];
+  int32_t positions[kMaxSpecWindow];
+  int32_t slot_ids[kMaxSpecWindow];
+  uint64_t seen_mask = 0ull;
+  std::vector<std::pair<int32_t, int32_t>> all_cows;
+  int M = 0;
+  for (const auto& it : items) {
+    st->validate_slot_id(it.slot_id, "evaluate_batch_spec");
+    if (it.count <= 0 || !it.tokens) {
+      vx::fail("Tp2Impl::evaluate_batch_spec: invalid item count={} for slot {}", it.count, it.slot_id);
+    }
+    if (M + it.count > kMaxSpecWindow) {
+      vx::fail("Tp2Impl::evaluate_batch_spec: total tokens {} exceeds kMaxSpecWindow={}",
+               M + it.count, kMaxSpecWindow);
+    }
+    const uint64_t bit = 1ull << static_cast<unsigned>(it.slot_id);
+    if ((seen_mask & bit) != 0ull) {
+      vx::fail("Tp2Impl::evaluate_batch_spec: duplicate slot_id {} in batch", it.slot_id);
+    }
+    seen_mask |= bit;
+    const int base_pos = st->slot_seq_len[static_cast<size_t>(it.slot_id)];
+    st->check_kv_capacity(base_pos + it.count, "evaluate_batch_spec");
+    st->kv_pool.prepare_write_range(it.slot_id, base_pos, it.count, st->cow_scratch);
+    for (const auto& c : st->cow_scratch) all_cows.push_back(c);
+    for (int j = 0; j < it.count; ++j) {
+      tokens[M] = it.tokens[j];
+      positions[M] = base_pos + j;
+      slot_ids[M] = it.slot_id;
+      ++M;
+    }
+    st->slot_max_seq_since_reset[static_cast<size_t>(it.slot_id)] =
+        std::max(st->slot_max_seq_since_reset[static_cast<size_t>(it.slot_id)], base_pos + it.count);
+  }
+  st->exec_cow_copies_both(all_cows);
+  st->page_table_dirty = true;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool want_top20 = (top20_out != nullptr);
+  State::Tp2FetchOut fetch{};
+  fetch.sync = true;
+  fetch.fetch_argmax = (!want_top20 && argmax_out != nullptr);
+  fetch.fetch_top20 = want_top20;
+  fetch.logits_out = logits_out;
+  fetch.logit_rows = M;
+  st->forward_body(tokens, M, /*prefix_before=*/0,
+                   positions, /*use_tree_swa_slots=*/false, nullptr, nullptr,
+                   /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
+                   /*need_host_logits=*/(logits_out != nullptr),
+                   want_top20,
+                   /*skip_lm_head=*/false, {}, fetch,
+                   slot_ids, /*kv_slot_id=*/0,
+                   /*force_capture_taps=*/capture_taps);
+
+  if (want_top20) {
+    st->merge_sharded_top20(M, top20_out, argmax_out);
+  } else if (argmax_out) {
+    st->merge_sharded_argmax(M, argmax_out);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  st->stats.decode_steps += 1;
+  st->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+void HybridDenseEngine::Tp2Impl::commit_batch_spec(std::span<const BatchSpecCommit> commits) {
+  for (const auto& c : commits) {
+    st->validate_slot_id(c.slot_id, "commit_batch_spec");
+    const int base_pos = st->slot_seq_len[static_cast<size_t>(c.slot_id)];
+    const int acc = std::max(0, c.accepted_count);
+    if (acc > 0) {
+      if (!c.accepted_tokens) {
+        vx::fail("Tp2Impl::commit_batch_spec: null accepted_tokens with accepted_count={}", acc);
+      }
+      st->kv_pool.commit_tokens(c.slot_id, base_pos,
+                                std::span<const int32_t>(c.accepted_tokens, static_cast<size_t>(acc)));
+    }
+    st->kv_pool.truncate_slot(c.slot_id, base_pos + acc);
+    st->slot_seq_len[static_cast<size_t>(c.slot_id)] = base_pos + acc;
+    st->slot_max_seq_since_reset[static_cast<size_t>(c.slot_id)] =
+        std::max(st->slot_max_seq_since_reset[static_cast<size_t>(c.slot_id)], base_pos + acc);
+    st->stats.decode_tokens += static_cast<uint64_t>(acc);
+  }
+  st->page_table_dirty = true;
 }
 
 void HybridDenseEngine::Tp2Impl::evaluate_tree(const TreeWindow& tree,
@@ -2316,7 +3142,8 @@ void HybridDenseEngine::Tp2Impl::evaluate_tree(const TreeWindow& tree,
   if (static_cast<int>(tree.parent.size()) != M) {
     vx::fail("Tp2Impl::evaluate_tree: parent.size() != tokens.size()");
   }
-  st->check_kv_capacity(st->seq_len + M, "evaluate_tree");
+  const int cur_seq = st->slot_seq_len[0];
+  st->check_kv_capacity(cur_seq + M, "evaluate_tree");
   for (int l = 0; l < st->spec.n_layer; ++l) {
     const auto& ls = st->spec.layers[l];
     const auto& rt = st->rk[0].layers[static_cast<size_t>(l)];
@@ -2330,6 +3157,7 @@ void HybridDenseEngine::Tp2Impl::evaluate_tree(const TreeWindow& tree,
   std::vector<int32_t> pos(static_cast<size_t>(M), 0);
   std::vector<uint32_t> mask(static_cast<size_t>(M), 0u);
   st->last_slots_glob.resize(static_cast<size_t>(M));
+  st->last_tree_tokens.assign(tree.tokens.begin(), tree.tokens.end());
   for (int m = 0; m < M; ++m) {
     if (m == 0) {
       depth[0] = 0;
@@ -2340,8 +3168,8 @@ void HybridDenseEngine::Tp2Impl::evaluate_tree(const TreeWindow& tree,
       depth[static_cast<size_t>(m)] = depth[static_cast<size_t>(p)] + 1;
       mask[static_cast<size_t>(m)] = mask[static_cast<size_t>(p)] | (1u << m);
     }
-    pos[static_cast<size_t>(m)] = st->seq_len + depth[static_cast<size_t>(m)];
-    st->last_slots_glob[static_cast<size_t>(m)] = st->seq_len + m;
+    pos[static_cast<size_t>(m)] = cur_seq + depth[static_cast<size_t>(m)];
+    st->last_slots_glob[static_cast<size_t>(m)] = st->global_scratch_base + m;
   }
   st->last_tree_m = M;
 
@@ -2352,7 +3180,7 @@ void HybridDenseEngine::Tp2Impl::evaluate_tree(const TreeWindow& tree,
   fetch.fetch_top20 = want_top20;
   fetch.logits_out = logits_out;
   fetch.logit_rows = M;
-  st->forward_body(tree.tokens.data(), M, st->seq_len,
+  st->forward_body(tree.tokens.data(), M, cur_seq,
                    pos.data(), /*use_tree_swa_slots=*/true, st->last_slots_glob.data(),
                    mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                    /*need_host_logits=*/(logits_out != nullptr),
@@ -2373,16 +3201,26 @@ void HybridDenseEngine::Tp2Impl::commit_tree_path(std::span<const int32_t> accep
   if (accepted_nodes.empty()) return;
   const int K = static_cast<int>(accepted_nodes.size());
   if (K > kMaxSpecWindow) vx::fail("Tp2Impl::commit_tree_path: K={} > {}", K, kMaxSpecWindow);
-  st->check_kv_capacity(st->seq_len + K, "commit_tree_path");
+  int& cur_seq = st->slot_seq_len[0];
+  st->check_kv_capacity(cur_seq + K, "commit_tree_path");
+  st->kv_pool.prepare_write_range(0, cur_seq, K, st->cow_scratch);
+  st->exec_cow_copies_both(st->cow_scratch);
+
   Tp2TreeCommitPlan32 cplan{};
-  cplan.seq_base = st->seq_len;
+  cplan.seq_base = cur_seq;
+  int32_t accepted_toks[kMaxSpecWindow];
   for (int step = 0; step < K; ++step) {
     const int node = accepted_nodes[static_cast<size_t>(step)];
     if (node < 0 || node >= st->last_tree_m) vx::fail("Tp2Impl::commit_tree_path: node {} out of range", node);
     const int src_glob = st->last_slots_glob[static_cast<size_t>(node)];
-    st->check_kv_capacity(src_glob + 1, "commit_tree_path");
+    const int log_pos = cur_seq + step;
+    const int32_t pb = st->kv_pool.phys_block(0, log_pos >> kKvPageShift);
     cplan.src_swa_node[step] = node;
     cplan.src_glob[step] = src_glob;
+    cplan.dst_glob[step] = (pb << kKvPageShift) | (log_pos & kKvPageMask);
+    accepted_toks[step] = (static_cast<size_t>(node) < st->last_tree_tokens.size())
+                              ? st->last_tree_tokens[static_cast<size_t>(node)]
+                              : 0;
   }
 
   st->exec->run_both([&](int r) {
@@ -2390,15 +3228,19 @@ void HybridDenseEngine::Tp2Impl::commit_tree_path(std::span<const int32_t> accep
     const int max_kv_blocks = (rs.max_kv_local + 255) / 256;
     const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
                     static_cast<unsigned>(st->spec.n_layer));
-    if (st->kv_int8) {
-      k_tp2_commit_kv_all_layers<true><<<grid, 256, 0, rs.compute_stream>>>(rs.d_kv_commit_descs, cplan, K);
+    if (st->kv_fmt == kern::gpu::kKvFmtQ4Fwht) {
+      k_tp2_commit_kv_all_layers<kern::gpu::kKvFmtQ4Fwht><<<grid, 256, 0, rs.compute_stream>>>(rs.d_kv_commit_descs, cplan, K);
+    } else if (st->kv_fmt == kern::gpu::kKvFmtInt8) {
+      k_tp2_commit_kv_all_layers<kern::gpu::kKvFmtInt8><<<grid, 256, 0, rs.compute_stream>>>(rs.d_kv_commit_descs, cplan, K);
     } else {
-      k_tp2_commit_kv_all_layers<false><<<grid, 256, 0, rs.compute_stream>>>(rs.d_kv_commit_descs, cplan, K);
+      k_tp2_commit_kv_all_layers<kern::gpu::kKvFmtFp16><<<grid, 256, 0, rs.compute_stream>>>(rs.d_kv_commit_descs, cplan, K);
     }
   });
 
-  st->seq_len += K;
-  st->max_seq_since_reset = std::max(st->max_seq_since_reset, st->seq_len);
+  st->kv_pool.commit_tokens(0, cur_seq, std::span<const int32_t>(accepted_toks, static_cast<size_t>(K)));
+  st->page_table_dirty = true;
+  cur_seq += K;
+  st->slot_max_seq_since_reset[0] = std::max(st->slot_max_seq_since_reset[0], cur_seq);
   st->stats.decode_tokens += accepted_nodes.size();
 }
 
@@ -2408,6 +3250,7 @@ void HybridDenseEngine::Tp2Impl::configure_target_taps(std::span<const int32_t> 
       (layer_ids.size() == st->tap_layer_ids.size()) &&
       std::equal(layer_ids.begin(), layer_ids.end(), st->tap_layer_ids.begin());
   st->on_prefill_tap_chunk = std::move(on_prefill_chunk);
+  st->on_slot_prefill_tap_chunk = nullptr;
   if (same_layers && (layer_ids.empty() || (st->rk[0].d_tap_bf16 != nullptr && st->rk[1].d_tap_bf16 != nullptr))) {
     return;
   }
@@ -2433,6 +3276,13 @@ void HybridDenseEngine::Tp2Impl::configure_target_taps(std::span<const int32_t> 
       rs.d_tap_alloc_bytes = need_bytes;
     }
   });
+}
+
+void HybridDenseEngine::Tp2Impl::configure_target_taps_multi_slot(
+    std::span<const int32_t> layer_ids,
+    MultiSlotPrefillTapCallback on_slot_prefill_chunk) {
+  configure_target_taps(layer_ids, nullptr);
+  st->on_slot_prefill_tap_chunk = std::move(on_slot_prefill_chunk);
 }
 
 const uint16_t* HybridDenseEngine::Tp2Impl::tap_buffer_bf16() const {

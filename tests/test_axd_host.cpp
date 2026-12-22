@@ -1,12 +1,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <unordered_set>
 #include <vector>
 
 #include "core/ggml_types.h"
 #include "core/json.h"
+#include "engine/paged_kv.h"
 #include "kern/cpu_fitq_avx2.h"
+#include "lora/lora_adapter.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
@@ -1208,12 +1213,12 @@ void test_openai_server_protocol_and_chat() {
     AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
                    axd::model::Family::Gemma4, forced_pol, /*has_response_format=*/false, rt_err),
                "Gemma4 + specific function tool_choice rejected pre-inference (HTTP 400)");
-    AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
+    AXD_EXPECT(axd::server::validate_tool_choice_runtime_support(
                    axd::model::Family::MuseGlimmer, req_pol, /*has_response_format=*/true, rt_err),
-               "Muse + tool_choice='required' + response_format rejected pre-inference (HTTP 400)");
-    AXD_EXPECT(!axd::server::validate_tool_choice_runtime_support(
+               "Muse + tool_choice='required' + response_format accepted via dynamic segment grammar switching");
+    AXD_EXPECT(axd::server::validate_tool_choice_runtime_support(
                    axd::model::Family::MuseGlimmer, forced_pol, /*has_response_format=*/true, rt_err),
-               "Muse + specific function tool_choice + response_format rejected pre-inference (HTTP 400)");
+               "Muse + specific function tool_choice + response_format accepted via dynamic segment grammar switching");
     AXD_EXPECT(axd::server::validate_tool_choice_runtime_support(
                    axd::model::Family::MuseGlimmer, req_pol, /*has_response_format=*/false, rt_err) &&
                    axd::server::validate_tool_choice_runtime_support(
@@ -1348,7 +1353,219 @@ void test_openai_server_protocol_and_chat() {
                "Fractional float max_completion_tokens=2.5 rejected with 400");
   }
 
-  std::printf(" [PASS] OpenAI HTTP/SSE Protocol, ATEM Truncation/ToolChoice/Nullable, Completions, URI Decode & Playground\n");
+  // 11) Commercial Serving Features: PagedKvPool, Q4-FWHT Planner, HTTP Keep-Alive, Base64, Completions Batch, SSRF, LoRA, PLE
+  {
+    // 11a) PagedKvPool: prefix-block sharing, CoW, dedup, multimodal tag isolation, LRU eviction & OOM guard
+    axd::engine::PagedKvPool pool;
+    pool.init(/*num_slots=*/4, /*max_context=*/128, /*total_phys_blocks=*/10);
+    std::vector<int32_t> p0(40);
+    for (size_t i = 0; i < p0.size(); ++i) p0[i] = static_cast<int32_t>(100 + i);
+    std::vector<std::pair<int32_t, int32_t>> cow;
+    pool.prepare_write_range(0, 0, static_cast<int>(p0.size()), cow);
+    AXD_EXPECT(cow.empty(), "Fresh PagedKvPool write has zero CoW copies");
+    pool.commit_tokens(0, 0, p0);
+    // Blocks 0 (0..15) and 1 (16..31) are finalized; block 2 (32..39) is partial.
+    std::vector<int32_t> pkv_p1 = p0;
+    pkv_p1[35] = 9999;  // Diverges inside block 2 -> must share blocks 0 and 1 (32 tokens)!
+    std::vector<int32_t> matched_blks;
+    const int matched = pool.match_shared_prefix(pkv_p1, {}, matched_blks);
+    AXD_EXPECT(matched == 32 && matched_blks.size() == 2, "PagedKvPool matches 2 finalized 16-token prefix blocks");
+    pool.attach_prefix_blocks(1, matched_blks, pkv_p1, {});
+    const auto st_shared = pool.stats();
+    AXD_EXPECT(st_shared.shared_blocks == 2 && st_shared.prefix_hit_blocks >= 2,
+               "PagedKvPool reports ref_count>1 shared physical blocks");
+
+    // Copy-on-Write when mutating a shared block:
+    int32_t cow_src = -1;
+    const int32_t old_pb0 = pool.phys_block(1, 0);
+    const int32_t new_pb0 = pool.ensure_writable_block(1, 0, &cow_src);
+    AXD_EXPECT(cow_src == old_pb0 && new_pb0 != old_pb0 && pool.phys_block(0, 0) == old_pb0,
+               "PagedKvPool Copy-on-Write allocates private block without clobbering slot 0");
+
+    // Deduplication when slot 2 independently writes identical block 0:
+    pool.prepare_write_range(2, 0, 16, cow);
+    pool.commit_tokens(2, 0, std::span<const int32_t>(p0).subspan(0, 16));
+    AXD_EXPECT(pool.phys_block(2, 0) == pool.phys_block(0, 0),
+               "PagedKvPool deduplicates identical finalized blocks across slots");
+
+    // Multimodal block tags prevent vision prefix aliasing:
+    const std::array<uint64_t, 1> img_h1 = {0x1111222233334444ULL};
+    const std::array<uint64_t, 1> img_h2 = {0x9999AAAABBBBCCCCULL};
+    const std::array<std::pair<int, int>, 1> mm_r = {std::make_pair(2, 10)};
+    const auto tags1 = axd::engine::PagedKvPool::build_block_mm_tags(40, img_h1, mm_r);
+    const auto tags2 = axd::engine::PagedKvPool::build_block_mm_tags(40, img_h2, mm_r);
+    AXD_EXPECT(tags1[0] != 0 && tags1[0] != tags2[0], "PagedKvPool multimodal tags distinguish distinct images");
+    std::vector<int32_t> mm_matched;
+    AXD_EXPECT(pool.match_shared_prefix(pkv_p1, tags1, mm_matched) == 0,
+               "PagedKvPool never matches text-only prefix against vision-tagged prompt");
+
+    // Release -> warm cached_free_blocks -> LRU eviction when pool fills -> OOM throws when all active:
+    pool.release_slot(0);
+    pool.release_slot(1);
+    pool.release_slot(2);
+    AXD_EXPECT(pool.stats().cached_free_blocks >= 2 && pool.available_blocks() == 10,
+               "Released finalized blocks remain warm in zero-ref cache and evictable");
+    pool.prepare_write_range(0, 0, 64, cow);   // 4 blocks
+    pool.prepare_write_range(1, 0, 64, cow);   // 4 blocks
+    pool.prepare_write_range(2, 0, 32, cow);   // 2 blocks -> 10/10 active!
+    bool pool_oom = false;
+    try {
+      pool.prepare_write_range(3, 0, 16, cow);
+    } catch (const std::exception&) {
+      pool_oom = true;
+    }
+    AXD_EXPECT(pool_oom, "PagedKvPool throws cleanly when all physical blocks are actively referenced");
+
+    // 11b) Q4-FWHT Planner Sizing (~49% smaller KV VRAM than INT8, 32x4K fits Full-VRAM on 2x V100-16GB!)
+    const auto muse_vtq4 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100_q4 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions oq8;
+    oq8.max_context = 4096;
+    oq8.max_slots = 16;
+    oq8.tp_world = 2;
+    oq8.tp_nvlink = true;
+    oq8.kv_fp8_or_q8 = true;
+    oq8.kv_q4_fwht = false;
+    oq8.drafter_vram_bytes = 950ull * 1024 * 1024;
+    const auto pq8 = axd::plan::build_split_plan(muse_vtq4, v100_q4, oq8);
+
+    axd::plan::PlanOptions oq4 = oq8;
+    oq4.kv_fp8_or_q8 = false;
+    oq4.kv_q4_fwht = true;
+    const auto pq4 = axd::plan::build_split_plan(muse_vtq4, v100_q4, oq4);
+    const double kv_ratio = static_cast<double>(pq4.kv_cache_vram_bytes) / static_cast<double>(pq8.kv_cache_vram_bytes);
+    AXD_EXPECT(kv_ratio > 0.48 && kv_ratio < 0.56, "Q4-FWHT KV VRAM is ~51% of INT8 KV VRAM (~49% reduction)");
+    oq4.max_slots = 32;
+    const auto pq4_32 = axd::plan::build_split_plan(muse_vtq4, v100_q4, oq4);
+    AXD_EXPECT(pq4_32.host_pinned_dma_bytes == 0 && pq4_32.host_avx2_ram_bytes == 0,
+               "2x V100-16GB with --kv-q4 fits 32 concurrent 4K slots 100% Full-VRAM");
+
+    // 11c) HTTP/1.1 Keep-Alive, RFC 4648 Base64, and `/v1/completions` batch/token-ID prompts
+    AXD_EXPECT(axd::server::should_http_keep_alive("HTTP/1.1", "") &&
+                   axd::server::should_http_keep_alive("HTTP/1.1", "keep-alive") &&
+                   !axd::server::should_http_keep_alive("HTTP/1.1", "close") &&
+                   !axd::server::should_http_keep_alive("HTTP/1.0", "") &&
+                   axd::server::should_http_keep_alive("HTTP/1.0", "Keep-Alive"),
+               "should_http_keep_alive follows RFC 9112 HTTP/1.1 and HTTP/1.0 rules");
+
+    auto b64_s = [](std::string_view s) {
+      return axd::server::base64_encode(
+          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+    };
+    AXD_EXPECT(b64_s("") == "" && b64_s("f") == "Zg==" && b64_s("fo") == "Zm8=" &&
+                   b64_s("foo") == "Zm9v" && b64_s("foobar") == "Zm9vYmFy",
+               "base64_encode matches RFC 4648 test vectors");
+
+    std::vector<axd::server::CompletionsPromptItem> pitems;
+    std::string perr;
+    AXD_EXPECT(axd::server::parse_completions_prompts(
+                   axd::server::JsonValue::parse(R"({"prompt":["hello","world"]})"), 1000, pitems, perr) &&
+                   pitems.size() == 2 && !pitems[0].is_tokens && pitems[1].text == "world",
+               "parse_completions_prompts supports multi-string batch arrays");
+    AXD_EXPECT(axd::server::parse_completions_prompts(
+                   axd::server::JsonValue::parse(R"({"prompt":[10,20,30]})"), 1000, pitems, perr) &&
+                   pitems.size() == 1 && pitems[0].is_tokens && pitems[0].tokens.size() == 3 && pitems[0].tokens[2] == 30,
+               "parse_completions_prompts supports token-ID array");
+    AXD_EXPECT(axd::server::parse_completions_prompts(
+                   axd::server::JsonValue::parse(R"({"prompt":[[1,2],[3,4,5]]})"), 1000, pitems, perr) &&
+                   pitems.size() == 2 && pitems[1].is_tokens && pitems[1].tokens.size() == 3,
+               "parse_completions_prompts supports nested token-ID arrays");
+    AXD_EXPECT(!axd::server::parse_completions_prompts(
+                   axd::server::JsonValue::parse(R"({"prompt":[10,2000]})"), 1000, pitems, perr),
+               "parse_completions_prompts rejects out-of-vocab token ID");
+
+    // 11d) Vision Remote URL SSRF Protection
+    AXD_EXPECT(!axd::vision::is_ssrf_safe_ip_string("127.0.0.1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("10.0.0.1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("172.16.0.5") &&
+                   !axd::vision::is_ssrf_safe_ip_string("192.168.1.1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("169.254.169.254") &&
+                   !axd::vision::is_ssrf_safe_ip_string("100.64.0.1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("0.0.0.0") &&
+                   !axd::vision::is_ssrf_safe_ip_string("::1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("fc00::1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("fe80::1") &&
+                   !axd::vision::is_ssrf_safe_ip_string("::ffff:127.0.0.1") &&
+                   axd::vision::is_ssrf_safe_ip_string("8.8.8.8") &&
+                   axd::vision::is_ssrf_safe_ip_string("1.1.1.1") &&
+                   axd::vision::is_ssrf_safe_ip_string("2606:4700:4700::1111"),
+               "SSRF IP filter blocks private/loopback/IMDS/ULA/mapped IPs and permits public IPs");
+    std::string uhost, upath, uerr;
+    uint16_t uport = 0;
+    bool uhttps = false;
+    AXD_EXPECT(!axd::vision::validate_remote_image_url("http://127.0.0.1/a.png", uhost, uport, upath, uhttps, uerr) &&
+                   !axd::vision::validate_remote_image_url("http://localhost:8080/a.png", uhost, uport, upath, uhttps, uerr) &&
+                   !axd::vision::validate_remote_image_url("http://user:pw@example.com/a.png", uhost, uport, upath, uhttps, uerr) &&
+                   !axd::vision::validate_remote_image_url("ftp://example.com/a.png", uhost, uport, upath, uhttps, uerr) &&
+                   axd::vision::validate_remote_image_url("https://example.com/img/cat.png?v=1", uhost, uport, upath, uhttps, uerr) &&
+                   uhost == "example.com" && uport == 443 && uhttps && upath == "/img/cat.png?v=1",
+               "validate_remote_image_url blocks unsafe schemes/userinfo/localhost and parses valid HTTPS URLs");
+
+    // 11e) Runtime LoRA spec parsing + CPU apply + Gemma-4 PLE synthetic CPU Reference
+    const auto [lp_win, ls_win] = axd::lora::parse_lora_spec("C:\\models\\my_lora.gguf:0.75");
+    AXD_EXPECT(lp_win == "C:\\models\\my_lora.gguf" && std::fabs(ls_win - 0.75f) < 1e-6f,
+               "parse_lora_spec preserves Windows drive letters while parsing ':scale'");
+    const auto [lp_def, ls_def] = axd::lora::parse_lora_spec("/tmp/adapter.gguf");
+    AXD_EXPECT(lp_def == "/tmp/adapter.gguf" && std::fabs(ls_def - 1.0f) < 1e-6f,
+               "parse_lora_spec defaults scale to 1.0 when omitted");
+
+    axd::lora::LoraPair test_pair;
+    test_pair.rank = 2;
+    test_pair.in_dim = 3;
+    test_pair.out_dim = 2;
+    test_pair.scale = 0.5f;
+    test_pair.a_f32 = {1.0f, 2.0f, 0.0f,   0.0f, 1.0f, 3.0f};  // A @ [1,1,1] = [3, 4]
+    test_pair.b_f32 = {2.0f, 1.0f,   -1.0f, 2.0f};             // B @ [3,4] = [10, 5] * 0.5 = [5, 2.5]
+    const float lx[3] = {1.0f, 1.0f, 1.0f};
+    float ly[2] = {1.0f, 2.0f};
+    axd::lora::apply_lora_vec_cpu({test_pair}, lx, ly);
+    AXD_EXPECT(std::fabs(ly[0] - 6.0f) < 1e-5f && std::fabs(ly[1] - 4.5f) < 1e-5f,
+               "apply_lora_vec_cpu computes exact y += scale * B @ (A @ x)");
+
+    // Gemma-4 Small (E2B/E4B) PLE Golden CPU Reference verification + LoRA delta check:
+    const auto ple_w = axd::ref::make_synthetic_gemma4_ple_fitq(
+        /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/64, /*ple_dim=*/64,
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/8, /*use_gpu_encoder=*/false);
+    AXD_EXPECT(ple_w.spec.ple_dim == 64 && !ple_w.ple_model_proj.empty() && !ple_w.layers[0].ple_inp_gate.empty(),
+               "make_synthetic_gemma4_ple_fitq populates all global & per-layer PLE tensors");
+    axd::ref::GoldenCpuReference ple_ref(ple_w, 32, false);
+    std::vector<float> ple_l0(64), ple_l1(64);
+    ple_ref.forward_token(5, ple_l0.data());
+    ple_ref.forward_token(12, ple_l1.data());
+    bool all_fin = true;
+    for (float v : ple_l1) if (!std::isfinite(v)) all_fin = false;
+    AXD_EXPECT(all_fin, "GoldenCpuReference with Gemma-4 PLE produces finite logits");
+
+    // Verify GoldenCpuReference LoRA integration produces exact non-zero logit shift:
+    axd::lora::LoraAdapterStack lstack;
+    lstack.layers.resize(2);
+    axd::lora::LoraPair lp_q;
+    lp_q.rank = 4;
+    lp_q.in_dim = 256;
+    lp_q.out_dim = ple_w.spec.layers[0].q_dim();
+    lp_q.scale = 0.25f;
+    lp_q.a_f32.assign(static_cast<size_t>(lp_q.rank) * lp_q.in_dim, 0.05f);
+    lp_q.b_f32.assign(static_cast<size_t>(lp_q.out_dim) * lp_q.rank, 0.05f);
+    lstack.layers[0].wq.push_back(std::move(lp_q));
+    lstack.total_pairs = 1;
+    lstack.max_rank = 4;
+
+    axd::ref::GoldenCpuReference ple_ref_lora(ple_w, 32, false);
+    ple_ref_lora.set_lora(&lstack);
+    std::vector<float> ple_lora_l0(64), ple_lora_l1(64);
+    ple_ref_lora.forward_token(5, ple_lora_l0.data());
+    ple_ref_lora.forward_token(12, ple_lora_l1.data());
+    float max_ldiff = 0.0f;
+    for (int i = 0; i < 64; ++i) max_ldiff = std::max(max_ldiff, std::fabs(ple_lora_l1[i] - ple_l1[i]));
+    AXD_EXPECT(max_ldiff > 1e-4f, "GoldenCpuReference applies runtime LoRA delta to attention projections");
+  }
+
+  std::printf(" [PASS] OpenAI HTTP/SSE Protocol, PagedKvPool, Q4-FWHT Planner, SSRF, LoRA, PLE & Commercial Features\n");
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -1979,6 +2196,597 @@ void test_tp2_nvlink_planner_sharding() {
 
   std::printf(" [PASS] TP=2 NVLink Planner Sharding (1x=%.1f%% VRAM -> 2x=%.1f%% Full-VRAM, est AR %.1f tok/s, PF %.0f tok/s)\n",
               sp1.ffn_vram_ratio * 100.0, sp2.ffn_vram_ratio * 100.0, sp2.est_ar_tok_s, sp2.est_prefill_tok_s);
+
+  // Multi-Slot Continuous Batching KV Cache Scaling & 2x V100-16GB 16-Slot Full-VRAM Verification:
+  {
+    const auto muse_vtq4 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100_ms = axd::plan::make_preset_card("v100-16g");
+
+    axd::plan::PlanOptions o1;
+    o1.max_context = 4096;
+    o1.max_slots = 1;
+    o1.tp_world = 2;
+    o1.tp_nvlink = true;
+    o1.drafter_vram_bytes = 950ull * 1024 * 1024;
+    const auto p_s1 = axd::plan::build_split_plan(muse_vtq4, v100_ms, o1);
+
+    axd::plan::PlanOptions o16 = o1;
+    o16.max_slots = 16;
+    const auto p_s16 = axd::plan::build_split_plan(muse_vtq4, v100_ms, o16);
+
+    AXD_EXPECT(p_s16.max_slots == 16, "SplitPlan preserves max_slots=16");
+    AXD_EXPECT(p_s16.kv_cache_vram_bytes == p_s1.kv_cache_vram_bytes * 16ull,
+               "16-slot KV VRAM scales linearly by exact 16x vs 1-slot");
+    AXD_EXPECT(p_s16.naive_kv_cache_bytes == p_s1.naive_kv_cache_bytes * 16ull,
+               "16-slot naive KV reference scales by exact 16x");
+    AXD_EXPECT(p_s16.host_pinned_dma_bytes == 0 && p_s16.host_avx2_ram_bytes == 0,
+               "2x V100-16GB NVLink Muse-Glimmer-30B All-VTQ_T4 + DFlash-2 + 16x4K KV fits 100% Full-VRAM");
+    AXD_EXPECT(p_s16.usable_vram_budget >= p_s16.total_vram_used_bytes + (4ull << 30),
+               "2x V100-16GB 16x4K KV leaves >4 GiB/GPU spare VRAM");
+    const std::string fmt16 = axd::plan::format_split_plan(muse_vtq4, p_s16);
+    AXD_EXPECT(fmt16.find("x 16 slots") != std::string::npos,
+               "format_split_plan displays multi-slot count (`x 16 slots`)");
+
+    // Overflow check: 32 slots x 32K FP16 KV on 2x V100-16GB must fail closed!
+    axd::plan::PlanOptions o_oom = o1;
+    o_oom.max_context = 32768;
+    o_oom.max_slots = 32;
+    o_oom.kv_fp8_or_q8 = false;
+    bool oom_threw = false;
+    try {
+      (void)axd::plan::build_split_plan(muse_vtq4, v100_ms, o_oom);
+    } catch (const std::exception&) {
+      oom_threw = true;
+    }
+    AXD_EXPECT(oom_threw, "TP=2 fails closed when 32-slot x 32K FP16 KV exceeds per-GPU VRAM");
+  }
+}
+
+void test_gpu_topology_and_batched_spec_planner() {
+  const auto muse_vtq4 = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+  constexpr uint64_t kGiB = 1024ull * 1024 * 1024;
+  constexpr uint64_t kMiB = 1024ull * 1024;
+  axd::plan::PlanOptions po;
+  po.max_context = 4096;
+  po.kv_fp8_or_q8 = true;
+  po.max_slots = 1;
+
+  // 1) 2x V100-16GB NVLink -> selects TP=2 NVLink-P2P!
+  {
+    std::vector<axd::plan::GpuCandidate> gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 15800 * kMiB, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 15800 * kMiB, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> links = {
+        {0, 1, true, true, true, 6, 110.0, vx::probe::PairTopo::NvLink},
+    };
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, gpus, links, po, 1800 * kMiB, 1050 * kMiB, true);
+    AXD_EXPECT(sel.tp_world == 2 && sel.tp_nvlink && sel.devices.size() == 2,
+               "2x V100-16GB NVLink selects TP=2 NVLink-P2P");
+    AXD_EXPECT(sel.link_label == "NVLink-P2P", "Link label reports NVLink-P2P");
+  }
+
+  // 2) 6x V100-16GB where GPUs 0..1 are heavily occupied and GPUs 4..5 are idle NVLink peers -> picks {4, 5}!
+  {
+    std::vector<axd::plan::GpuCandidate> gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 2000 * kMiB, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 2000 * kMiB, 830.0, false},
+        {2, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 15800 * kMiB, 830.0, false},
+        {3, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 15800 * kMiB, 830.0, false},
+        {4, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 15900 * kMiB, 830.0, false},
+        {5, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, 15900 * kMiB, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> links = {
+        {0, 1, true, true, true, 6, 110.0, vx::probe::PairTopo::NvLink},
+        {2, 3, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+        {4, 5, true, true, true, 6, 110.0, vx::probe::PairTopo::NvLink},
+    };
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, gpus, links, po, 1800 * kMiB, 1050 * kMiB, true);
+    AXD_EXPECT(sel.tp_world == 2 && sel.devices.size() == 2 &&
+                   sel.devices[0] == 4 && sel.devices[1] == 5 && sel.tp_nvlink,
+               "6-GPU topology auto-selector skips busy GPUs and picks idle NVLink pair {4, 5}");
+  }
+
+  // 3) 2x V100-32GB WITHOUT P2P (slow Host-LL8): 1x 32GB already fits 100% Full-VRAM with >10 GiB spare -> stays 1-GPU!
+  {
+    std::vector<axd::plan::GpuCandidate> gpus = {
+        {0, "Tesla V100-PCIE-32GB", 7, 0, 80, 32 * kGiB, 31500 * kMiB, 810.0, false},
+        {1, "Tesla V100-PCIE-32GB", 7, 0, 80, 32 * kGiB, 31500 * kMiB, 810.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> links = {
+        {0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+    };
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, gpus, links, po, 1800 * kMiB, 1050 * kMiB, true);
+    AXD_EXPECT(sel.tp_world == 1 && sel.devices.size() == 1 && sel.devices[0] == 0,
+               "2x 32GB without P2P stays on 1-GPU when model already fits comfortably in 1 GPU");
+  }
+
+  // 4) 2x RTX 3060-12GB WITHOUT P2P: 30B does NOT fit 100% on 1x 12GB, DOES fit on 2x 12GB -> picks TP=2!
+  {
+    std::vector<axd::plan::GpuCandidate> gpus = {
+        {0, "RTX 3060 12GB", 8, 6, 28, 12 * kGiB, 11400 * kMiB, 328.0, false},
+        {1, "RTX 3060 12GB", 8, 6, 28, 12 * kGiB, 11400 * kMiB, 328.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> links = {
+        {0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Phb},
+    };
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, gpus, links, po, 0, 0, true);
+    AXD_EXPECT(sel.tp_world == 2 && sel.devices.size() == 2 && !sel.tp_p2p,
+               "2x 12GB without P2P still picks TP=2 when 1-GPU would otherwise spill FFN to host RAM");
+  }
+
+  // 5) ServingTopologyPlan sizing across 2x V100-16GB NVLink (INT8 & Q4), tight 1x V100-16GB, and Hybrid RTX 3060-12GB:
+  {
+    const auto v100 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions po2 = po;
+    po2.tp_world = 2;
+    po2.tp_nvlink = true;
+    const auto sp_int8 = axd::plan::build_serving_topology_plan(
+        muse_vtq4, v100, po2, 0, 0, true, 1000 * kMiB, 40 * kMiB, true);
+    AXD_EXPECT(sp_int8.max_slots == 16 && sp_int8.dflash_slots == 16 && sp_int8.batch_spec_m_cap == 32,
+               "2x V100-16GB NVLink INT8 auto-sizes max_slots=16, dflash_slots=16, M_cap=32");
+    AXD_EXPECT(axd::plan::choose_batch_spec_window(2, sp_int8, 16, true, false) == 16, "B=2 -> K=16 (M=32)");
+    AXD_EXPECT(axd::plan::choose_batch_spec_window(4, sp_int8, 16, true, false) == 8, "B=4 -> K=8 (M=32)");
+    AXD_EXPECT(axd::plan::choose_batch_spec_window(8, sp_int8, 16, true, false) == 4, "B=8 -> K=4 (M=32)");
+    AXD_EXPECT(axd::plan::choose_batch_spec_window(16, sp_int8, 16, true, false) == 2, "B=16 -> K=2 (M=32)");
+    AXD_EXPECT(axd::plan::choose_batch_spec_window(32, sp_int8, 16, true, false) == 1, "B=32 -> K=1 pure m32 AR");
+
+    axd::plan::PlanOptions po2_q4 = po2;
+    po2_q4.kv_fp8_or_q8 = false;
+    po2_q4.kv_q4_fwht = true;
+    const auto sp_q4 = axd::plan::build_serving_topology_plan(
+        muse_vtq4, v100, po2_q4, 0, 0, true, 1000 * kMiB, 40 * kMiB, true);
+    AXD_EXPECT(sp_q4.max_slots == 32 && sp_q4.dflash_slots == 16 && sp_q4.batch_spec_m_cap == 32,
+               "2x V100-16GB NVLink Q4-FWHT auto-sizes max_slots=32, dflash_slots=16, M_cap=32");
+
+    // Tight 1x V100-16GB with 30B VTQ_T4 + DFlash-2 (~15.5 GiB -> < 256 MiB spare): dflash_slots stays 1 (no FFN eviction!)
+    axd::plan::PlanOptions po1 = po;
+    po1.tp_world = 1;
+    po1.tp_nvlink = false;
+    const auto sp_tight = axd::plan::build_serving_topology_plan(
+        muse_vtq4, v100, po1, 0, 0, true, 1750 * kMiB, 80 * kMiB, false);
+    AXD_EXPECT(sp_tight.dflash_slots == 1,
+               "Tight 1x V100-16GB keeps dflash_slots=1 without stealing FFN VRAM");
+
+    // Hybrid CPU-offload RTX 3060-12GB -> M_cap == 16!
+    const auto rtx3060 = axd::plan::make_preset_card("rtx3060-12g");
+    const auto sp_hyb = axd::plan::build_serving_topology_plan(
+        muse_vtq4, rtx3060, po1, 0, 0, false, 0, 0, false);
+    AXD_EXPECT(sp_hyb.batch_spec_m_cap == 16,
+               "Hybrid CPU/DMA offload card caps batch_spec_m_cap at 16");
+  }
+
+  // 6) PagedKvPool::truncate_slot cleanly frees rejected speculative tail pages with 0 leaks:
+  {
+    axd::engine::PagedKvPool pool;
+    pool.init(/*num_slots=*/4, /*max_context=*/256, /*total_phys_blocks=*/32);
+    std::vector<std::pair<int32_t, int32_t>> cow;
+    std::vector<int32_t> p14(14);
+    for (int i = 0; i < 14; ++i) p14[static_cast<size_t>(i)] = i + 1;
+    pool.prepare_write_range(0, 0, 14, cow);
+    pool.commit_tokens(0, 0, p14);
+    AXD_EXPECT(pool.stats().allocated_blocks == 1, "14 committed tokens occupy 1 page");
+
+    // Speculatively prepare 6 tokens at pos 14..19 (crosses into page 1 -> 2 blocks allocated):
+    pool.prepare_write_range(0, 14, 6, cow);
+    AXD_EXPECT(pool.stats().allocated_blocks == 2, "Speculative prepare allocates page 1 across page boundary");
+    // Only 1 token accepted (pos 14 -> seq_len = 15, still fits in page 0!):
+    const int32_t acc1 = 99;
+    pool.commit_tokens(0, 14, std::span<const int32_t>(&acc1, 1));
+    pool.truncate_slot(0, 15);
+    AXD_EXPECT(pool.stats().allocated_blocks == 1 && pool.available_blocks() == 31,
+               "truncate_slot frees rejected speculative tail page back to pool with 0 leaks");
+  }
+
+  std::printf(" [PASS] GPU Topology Auto-Selector, ServingTopologyPlan & PagedKvPool Spec-Truncate\n");
+}
+
+void test_pr3_review_regressions() {
+  // 1) P0-1: PagedKvPool multimodal partial-page and full-page tag isolation
+  {
+    axd::engine::PagedKvPool pool;
+    pool.init(/*num_slots=*/2, /*max_context=*/256, /*total_phys_blocks=*/32);
+    std::vector<int32_t> toks32(32);
+    for (int i = 0; i < 32; ++i) toks32[static_cast<size_t>(i)] = (i >= 12 && i < 20) ? 999 : (100 + i);
+    const std::span<const int32_t> p20(toks32.data(), 20);
+    const std::span<const int32_t> tail12(toks32.data() + 20, 12);
+
+    const std::vector<std::pair<int, int>> span_ranges = {{12, 8}};
+    const std::vector<uint64_t> hash_a = {0x1111222233334444ULL};
+    const std::vector<uint64_t> hash_b = {0x9999888877776666ULL};
+    const auto tags_a = axd::engine::PagedKvPool::build_block_mm_tags(20, hash_a, span_ranges);
+    const auto tags_b = axd::engine::PagedKvPool::build_block_mm_tags(20, hash_b, span_ranges);
+    AXD_EXPECT(tags_a.size() == 2 && tags_a[0] != 0 && tags_a[1] != 0 && tags_a[0] != tags_b[0] && tags_a[1] != tags_b[1],
+               "build_block_mm_tags distinguishes distinct images across both full and partial pages");
+
+    std::vector<std::pair<int32_t, int32_t>> cow;
+    pool.prepare_write_range(0, 0, 20, cow);
+    pool.commit_tokens(0, 0, p20, tags_a);
+    pool.prepare_write_range(0, 20, 12, cow);
+    // Decode tail without re-passing block_mm_tags: partial page 1 tag MUST be preserved!
+    pool.commit_tokens(0, 20, tail12);
+
+    // Distinct image B with identical token IDs MUST NOT share prefix OR deduplicate blocks on commit!
+    std::vector<int32_t> toks33 = toks32;
+    toks33.push_back(777);
+    std::vector<int32_t> matched_b;
+    AXD_EXPECT(pool.match_shared_prefix(toks33, tags_b, matched_b) == 0 && matched_b.empty(),
+               "Distinct image hash blocks cross-slot prefix sharing");
+    pool.prepare_write_range(1, 0, 20, cow);
+    pool.commit_tokens(1, 0, p20, tags_b);
+    AXD_EXPECT(pool.phys_block(1, 0) != pool.phys_block(0, 0),
+               "Distinct image hash prevents page 0 deduplication during prefill commit");
+    pool.prepare_write_range(1, 20, 12, cow);
+    pool.commit_tokens(1, 20, tail12);
+    AXD_EXPECT(pool.phys_block(1, 1) != pool.phys_block(0, 1),
+               "Preserved partial-page tag prevents page 1 deduplication when later decode completes page 1");
+
+    // Same image hash A MUST still attach and share both pages!
+    pool.release_slot(1);
+    std::vector<int32_t> matched_a;
+    const int shared_a = pool.match_shared_prefix(toks33, tags_a, matched_a);
+    pool.attach_prefix_blocks(1, matched_a, toks33, tags_a);
+    AXD_EXPECT(shared_a == 32 && pool.phys_block(1, 0) == pool.phys_block(0, 0) &&
+                   pool.phys_block(1, 1) == pool.phys_block(0, 1),
+               "Identical image hash cleanly shares both full and previously-partial multimodal KV pages");
+  }
+
+  // 2) P1-2: Idle-slot KV eviction recovers pool blocks for sequential 2400-token requests in 4096-tok 2-slot pool
+  {
+    axd::engine::PagedKvPool pool;
+    pool.init(/*num_slots=*/2, /*max_context=*/4096, /*total_phys_blocks=*/256);
+    std::vector<int32_t> p1(2400), p2(2400);
+    for (int i = 0; i < 2400; ++i) {
+      p1[static_cast<size_t>(i)] = 10 + i;
+      p2[static_cast<size_t>(i)] = 50000 + i;
+    }
+    std::vector<std::pair<int32_t, int32_t>> cow;
+    // 2a) Sequential 2400-tok requests in 4096-tok 2-slot pool + Solo 1600-tok + 256-gen lifetime eviction:
+    pool.prepare_write_range(0, 0, 2400, cow);
+    pool.commit_tokens(0, 0, p1);
+    AXD_EXPECT(pool.slot_block_count(0) == 150 && pool.available_blocks() == 106,
+               "First 2400-token request holds 150 blocks, leaving 106 available");
+    const int solo_need = axd::server::compute_remaining_kv_blocks_needed(0, 1600, 256, 16);
+    AXD_EXPECT(solo_need == 116 && pool.available_blocks() < solo_need,
+               "Solo 1600-tok + 256-gen reserves full 116 blocks (>106 avail) and triggers idle slot eviction");
+    pool.release_slot(0);
+    AXD_EXPECT(pool.available_blocks() == 256 && pool.available_blocks() >= solo_need,
+               "Releasing idle slot 0 restores 256 blocks >= 116 solo budget");
+    std::vector<int32_t> solo_p(1600, 333);
+    pool.prepare_write_range(0, 0, 1600, cow);
+    pool.commit_tokens(0, 0, solo_p);
+    for (int t = 0; t < 256; ++t) {
+      const int32_t tk = 1000 + t;
+      pool.prepare_write_range(0, 1600 + t, 1, cow);
+      pool.commit_tokens(0, 1600 + t, std::span<const int32_t>(&tk, 1));
+    }
+    AXD_EXPECT(pool.slot_block_count(0) == 116 && pool.available_blocks() == 140,
+               "Solo 1600-tok + 256-gen completes without pool exhaustion");
+
+    // 2b) Concurrent 2x (2016-tok prompt + 128-gen) in 256-block pool: admission reservation prevents OOM!
+    pool.reset_all();
+    const int req1_need = axd::server::compute_remaining_kv_blocks_needed(0, 2016, 128, 16);
+    const int req2_need = axd::server::compute_remaining_kv_blocks_needed(0, 2016, 128, 16);
+    AXD_EXPECT(req1_need == 134 && req2_need == 134,
+               "Each 2016-tok + 128-gen request reserves 134 KV pages");
+    AXD_EXPECT(axd::server::can_admit_with_kv_reservation(pool.available_blocks(), 0, req1_need),
+               "First 2016-tok + 128-gen request is admitted into empty 256-page pool");
+    // While Request 1 is in chunked-prefill (0 -> 512 tokens), Request 2 MUST be deferred by reservation!
+    AXD_EXPECT(!axd::server::can_admit_with_kv_reservation(pool.available_blocks(), req1_need, req2_need),
+               "Second 2016-tok + 128-gen request is deferred at t=0 (134+134=268 > 256)");
+    std::vector<int32_t> chunk512(512, 42);
+    pool.prepare_write_range(0, 0, 512, cow);
+    pool.commit_tokens(0, 0, chunk512);
+    const int req1_rem_after_c1 = axd::server::compute_remaining_kv_blocks_needed(512, 2016, 128, 16);
+    AXD_EXPECT(req1_rem_after_c1 == 102 && pool.available_blocks() == 224 &&
+                   !axd::server::can_admit_with_kv_reservation(pool.available_blocks(), req1_rem_after_c1, req2_need),
+               "Second request stays deferred mid-chunked-prefill (102+134=236 > 224)");
+    // Request 1 finishes remaining 1504 prefill + 128 decode tokens without ever exhausting pool:
+    std::vector<int32_t> rest1(1504, 43);
+    pool.prepare_write_range(0, 512, 1504, cow);
+    pool.commit_tokens(0, 512, rest1);
+    for (int t = 0; t < 128; ++t) {
+      const int32_t tk = 2000 + t;
+      pool.prepare_write_range(0, 2016 + t, 1, cow);
+      pool.commit_tokens(0, 2016 + t, std::span<const int32_t>(&tk, 1));
+    }
+    AXD_EXPECT(pool.slot_block_count(0) == 134 && pool.available_blocks() == 122,
+               "Request 1 completes all 2016+128 tokens cleanly using 134 blocks");
+    // Once Request 1 finishes (idle) and is evicted, Request 2 fits with 0 errors:
+    pool.release_slot(0);
+    AXD_EXPECT(axd::server::can_admit_with_kv_reservation(pool.available_blocks(), 0, req2_need),
+               "Request 2 is admitted immediately after Request 1 finishes and idle slot 0 is evicted");
+    pool.prepare_write_range(1, 0, 2016, cow);
+    pool.commit_tokens(1, 0, std::span<const int32_t>(p2.data(), 2016));
+    for (int t = 0; t < 128; ++t) {
+      const int32_t tk = 3000 + t;
+      pool.prepare_write_range(1, 2016 + t, 1, cow);
+      pool.commit_tokens(1, 2016 + t, std::span<const int32_t>(&tk, 1));
+    }
+    AXD_EXPECT(pool.slot_block_count(1) == 134, "Request 2 completes all 2016+128 tokens cleanly");
+
+    // 2c) Exact 100% pool fill: 2 x (2032 prompt + 16 gen) in 256-page pool (avail=0 on private partial pages!)
+    pool.reset_all();
+    AXD_EXPECT(pool.additional_blocks_needed_for_write(0, 0, 2048) == 128 &&
+                   pool.additional_blocks_needed_for_write(1, 0, 2048) == 128 &&
+                   axd::server::can_admit_with_kv_reservation(pool.available_blocks(), 128, 128),
+               "2 x (2032+16) requests reserve 128+128 == 256 pages and both are admitted");
+    pool.prepare_write_range(0, 0, 2032, cow);
+    pool.commit_tokens(0, 0, std::span<const int32_t>(p1.data(), 2032));
+    pool.prepare_write_range(1, 0, 2032, cow);
+    pool.commit_tokens(1, 0, std::span<const int32_t>(p2.data(), 2032));
+    AXD_EXPECT(pool.available_blocks() == 2, "After 2x 2032 prefill, 2 pages remain for each slot's final page");
+    AXD_EXPECT(pool.additional_blocks_needed_for_write(0, 2032, 1) == 1 &&
+                   pool.additional_blocks_needed_for_write(1, 2032, 1) == 1,
+               "First decode token crosses into page 127 requiring exactly 1 page per slot");
+    for (int t = 0; t < 16; ++t) {
+      const int pos = 2032 + t;
+      const int need0 = pool.additional_blocks_needed_for_write(0, pos, 1);
+      const int need1 = pool.additional_blocks_needed_for_write(1, pos, 1);
+      if (t == 0) {
+        AXD_EXPECT(need0 == 1 && need1 == 1 && (need0 + need1) <= pool.available_blocks(),
+                   "Step 0 needs 2 pages (2 available)");
+      } else {
+        AXD_EXPECT(pool.available_blocks() == 0 && need0 == 0 && need1 == 0,
+                   "Steps 1..15 into private partial page 127 require 0 additional pages even at avail==0");
+        if (t == 1) {
+          AXD_EXPECT(pool.additional_blocks_needed_for_write(0, pos, 4) == 0,
+                     "4-token speculative lookahead within private partial page requires 0 additional pages");
+        }
+      }
+      const int32_t tk0 = 4000 + t;
+      const int32_t tk1 = 5000 + t;
+      pool.prepare_write_range(0, pos, 1, cow);
+      pool.commit_tokens(0, pos, std::span<const int32_t>(&tk0, 1));
+      pool.prepare_write_range(1, pos, 1, cow);
+      pool.commit_tokens(1, pos, std::span<const int32_t>(&tk1, 1));
+    }
+    AXD_EXPECT(pool.slot_seq_len(0) == 2048 && pool.slot_seq_len(1) == 2048 && pool.available_blocks() == 0,
+               "Both slots finish all 16 generated tokens at 256/256 (100%) pool utilization with 0 errors");
+
+    // 2d) Mid-page CoW on a finalized page accurately reports need == 1:
+    pool.truncate_slot(0, 2033);  // Page 127 was finalized at seq_len=2048 -> writing at 2033 requires CoW!
+    AXD_EXPECT(pool.additional_blocks_needed_for_write(0, 2033, 1) == 1,
+               "Truncated finalized mid-page accurately reports 1 CoW block needed");
+  }
+
+  // 3) P1-3: Short-context SWA KV allocation formula parity between planner and engines
+  {
+    AXD_EXPECT(axd::plan::compute_swa_ring_cap_tokens(2048, 512, 512) == 1024,
+               "Short-context SWA ring cap = min(2048,512) + min(512,512) == 1024");
+    AXD_EXPECT(axd::plan::compute_swa_kv_alloc_tokens(2048, 512, 512, 32) == 1064,
+               "Short-context SWA alloc tokens = 1024 + 32 + 8 == 1064");
+    const auto muse = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+    axd::plan::PlanOptions po;
+    po.max_context = 512;
+    po.max_slots = 16;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.drafter_vram_bytes = 0;
+    const auto sp = axd::plan::build_split_plan(muse, v100_32, po);
+    // 39 SWA layers * 16 slots * 1064 toks * (2*256*2B = 1024B) = 679,903,232 B + 13 global * (16*512=8192) * 1024B = 109,051,904 B
+    const uint64_t expected_swa = 39ull * 16ull * 1064ull * 1024ull;
+    const uint64_t expected_glob = 13ull * (16ull * 512ull) * 1024ull;
+    AXD_EXPECT(sp.kv_cache_vram_bytes == expected_swa + expected_glob,
+               "Planner short-context SWA + Global FP16 KV VRAM matches engine allocation byte-for-byte");
+  }
+
+  // 4) P1-4: PLE & LoRA GPU FP32 VRAM budgeting in LoraAdapterStack and build_split_plan
+  {
+    auto muse = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    axd::lora::LoraAdapterStack stack;
+    stack.layers.resize(static_cast<size_t>(muse.n_layer));
+    stack.max_rank = 64;
+    stack.total_pairs = muse.n_layer * 3;
+    for (int l = 0; l < muse.n_layer; ++l) {
+      axd::lora::LoraPair p_gu;
+      p_gu.rank = 64;
+      p_gu.in_dim = muse.n_embd;
+      p_gu.out_dim = muse.layers[static_cast<size_t>(l)].n_ff;
+      axd::lora::LoraPair p_dn;
+      p_dn.rank = 64;
+      p_dn.in_dim = muse.layers[static_cast<size_t>(l)].n_ff;
+      p_dn.out_dim = muse.n_embd;
+      stack.layers[static_cast<size_t>(l)].ffn_gate.push_back(p_gu);
+      stack.layers[static_cast<size_t>(l)].ffn_up.push_back(p_gu);
+      stack.layers[static_cast<size_t>(l)].ffn_down.push_back(p_dn);
+    }
+    const uint64_t lora_tp1 = stack.estimate_vram_bytes(1, 512, &muse);
+    const uint64_t lora_tp2 = stack.estimate_vram_bytes(2, 512, &muse);
+    AXD_EXPECT(lora_tp1 > 1000ull * 1024 * 1024 && lora_tp2 < lora_tp1 * 65 / 100,
+               "52L rank-64 FFN LoRA estimates >1000 MiB on TP=1 and shrinks under TP=2 sharding");
+
+    // Verify unsharded 1-KV-head layer on TP=2 keeps full B matrix in estimate_vram_bytes:
+    auto g12 = axd::model::make_preset_spec("gemma4-12b",
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+    g12.layers[0].n_head_kv = 1;
+    axd::lora::LoraAdapterStack kv1_stack;
+    kv1_stack.layers.resize(static_cast<size_t>(g12.n_layer));
+    kv1_stack.max_rank = 64;
+    kv1_stack.total_pairs = 1;
+    axd::lora::LoraPair kp;
+    kp.rank = 64;
+    kp.in_dim = g12.n_embd;
+    kp.out_dim = g12.layers[0].head_dim;
+    kv1_stack.layers[0].wk.push_back(kp);
+    AXD_EXPECT(kv1_stack.estimate_vram_bytes(2, 512, &g12) == kv1_stack.estimate_vram_bytes(1, 512, &g12),
+               "Unsharded 1-KV-head LoRA preserves full per-rank B size on TP=2");
+
+    const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+    axd::plan::PlanOptions po;
+    po.max_context = 4096;
+    po.drafter_vram_bytes = 0;
+    const auto sp_base = axd::plan::build_split_plan(muse, v100_32, po);
+    muse.bytes_ple_vram = 256ull * 1024 * 1024;
+    po.lora_vram_bytes = lora_tp1;
+    const auto sp_with = axd::plan::build_split_plan(muse, v100_32, po);
+    AXD_EXPECT(sp_with.ple_lora_vram_bytes == muse.bytes_ple_vram + lora_tp1 &&
+                   sp_with.total_vram_used_bytes >= sp_base.total_vram_used_bytes + muse.bytes_ple_vram + lora_tp1,
+               "Planner deducts both PLE FP32 weights and LoRA adapter VRAM from budget");
+  }
+
+  // 5) P1-6: Per-round mt19937_64 seed + 0xBF58476D1CE4E5B9 pos stride has zero collisions
+  {
+    for (uint64_t base_seed : {0ULL, 42ULL}) {
+      std::unordered_set<uint64_t> seen;
+      std::mt19937_64 rng(base_seed);
+      for (int round = 0; round < 100; ++round) {
+        const uint64_t rseed = rng();
+        for (int pos = 0; pos < 16; ++pos) {
+          const uint64_t key = rseed ^ (static_cast<uint64_t>(pos + 1) * 0xBF58476D1CE4E5B9ULL);
+          seen.insert(key);
+        }
+      }
+      AXD_EXPECT(seen.size() == 1600u, "Batch DFlash RNG seed x position inputs have 0 collisions");
+    }
+  }
+
+  // 6) P1-10: MuseStreamParser marks buffered UTF-8 split content tokens with is_content_token == true
+  {
+    axd::tok::VocabConfig vc;
+    vc.model = "gpt2";
+    // GPT-2 byte mapping: 0xED -> U+00ED (\xC3\xAD), 0x95 -> U+0127 (\xC4\xA7), 0x9C -> U+012E (\xC4\xAE)
+    // Simpler: use SentencePiece <0xXX> byte fallback tokens!
+    vc.model = "llama";
+    vc.tokens = {"<pad>", "<|eot|>", "<|start|>", "<|message|>", "<|eom|>", "<0xED>", "<0x95>", "<0x9C>"};
+    vc.scores.assign(vc.tokens.size(), 0.0f);
+    vc.types = {3, 3, 3, 3, 3, 6, 6, 6};
+    vc.bos_id = -1;
+    vc.eos_id = 1;
+    axd::tok::Tokenizer tok(vc);
+    axd::server::MuseStreamParser mp(tok, axd::server::MuseStreamParser::State::BodyUser, 2, 3, 4, 1);
+    const auto s1 = mp.push(5);  // 0xED (incomplete UTF-8)
+    const auto s2 = mp.push(6);  // 0x95 (incomplete UTF-8)
+    const auto s3 = mp.push(7);  // 0x9C (completes "한" == \xED\x95\x9C)
+    const auto s4 = mp.push(4);  // <|eom|>
+    AXD_EXPECT(s1.is_content_token && s1.content_delta.empty(), "First UTF-8 byte sets is_content_token=true");
+    AXD_EXPECT(s2.is_content_token && s2.content_delta.empty(), "Second UTF-8 byte sets is_content_token=true");
+    AXD_EXPECT(s3.is_content_token && s3.content_delta == "\xED\x95\x9C",
+               "Third UTF-8 byte emits complete Hangul char with is_content_token=true");
+    AXD_EXPECT(!s4.is_content_token, "Special <|eom|> token sets is_content_token=false");
+
+    // 6b) ContentStopLogprobFilter exact alignment for stop=["\nUser:"] with "\n", "\n", "User", ":"
+    auto make_lp = [](int32_t id, std::string tok_s, float lp) {
+      axd::server::TokenLogprobEntry e;
+      e.token_id = id;
+      e.token = std::move(tok_s);
+      e.logprob = lp;
+      return e;
+    };
+    {
+      axd::server::ContentStopLogprobFilter pipe({"\nUser:"}, /*initial_text_offset=*/10);
+      std::string out, acc;
+      std::vector<axd::server::TokenLogprobEntry> rel, all_lps;
+
+      pipe.push_token_logprob(make_lp(1, "\n", -0.1f));
+      AXD_EXPECT(!pipe.push_decoded("\n", out, rel) && out.empty() && rel.empty(),
+                 "First '\\n' held back by stop=['\\nUser:'] emits neither text nor logprob");
+
+      pipe.push_token_logprob(make_lp(2, "\n", -0.2f));
+      AXD_EXPECT(!pipe.push_decoded("\n", out, rel) && out == "\n" && rel.size() == 1 &&
+                     rel[0].token_id == 1 && rel[0].text_offset == 10,
+                 "Second '\\n' releases ONLY first '\\n' text and ONLY first token logprob (holds second!)");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+
+      pipe.push_token_logprob(make_lp(3, "User", -0.3f));
+      AXD_EXPECT(!pipe.push_decoded("User", out, rel) && out.empty() && rel.empty(),
+                 "'User' stays held back with second '\\n'");
+
+      pipe.push_token_logprob(make_lp(4, ":", -0.4f));
+      AXD_EXPECT(pipe.push_decoded(":", out, rel) && out.empty() && rel.empty() && pipe.hit_stop(),
+                 "':' matches '\\nUser:' stop and discards second '\\n', 'User', and ':' logprobs");
+
+      pipe.flush("", out, rel);
+      AXD_EXPECT(out.empty() && rel.empty() && acc == "\n" && all_lps.size() == 1 && all_lps[0].token_id == 1,
+                 "Final text ('\\n') and logprobs ([id=1]) match 1:1 after stop match");
+    }
+
+    // 6c) ContentStopLogprobFilter with UTF-8 3-token Hangul + stop holdback release ("E"+"X") + natural flush ("E")
+    {
+      axd::server::ContentStopLogprobFilter pipe({"END"}, /*initial_text_offset=*/0);
+      std::string out, acc;
+      std::vector<axd::server::TokenLogprobEntry> rel, all_lps;
+
+      pipe.push_token_logprob(make_lp(5, "<0xED>", -1.0f));
+      pipe.push_token_logprob(make_lp(6, "<0x95>", -1.1f));
+      pipe.push_token_logprob(make_lp(7, "<0x9C>", -1.2f));
+      AXD_EXPECT(!pipe.push_decoded("\xED\x95\x9C", out, rel) && out == "\xED\x95\x9C" && rel.size() == 3 &&
+                     rel[0].text_offset == 0 && rel[1].text_offset == 0 && rel[2].text_offset == 0,
+                 "UTF-8 3-token Hangul emits all 3 logprobs together when character completes");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+
+      pipe.push_token_logprob(make_lp(8, "E", -0.5f));
+      AXD_EXPECT(!pipe.push_decoded("E", out, rel) && out.empty() && rel.empty(),
+                 "'E' held back by stop=['END']");
+
+      pipe.push_token_logprob(make_lp(9, "X", -0.6f));
+      AXD_EXPECT(!pipe.push_decoded("X", out, rel) && out == "EX" && rel.size() == 2 &&
+                     rel[0].token_id == 8 && rel[0].text_offset == 3 &&
+                     rel[1].token_id == 9 && rel[1].text_offset == 4,
+                 "'X' flushes held 'E' + 'X' with both logprobs and exact byte offsets");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+
+      // Now hold trailing 'E' and flush naturally (no stop hit):
+      pipe.push_token_logprob(make_lp(10, "E", -0.7f));
+      AXD_EXPECT(!pipe.push_decoded("E", out, rel) && out.empty() && rel.empty(),
+                 "Trailing 'E' held until end-of-generation");
+      pipe.flush("", out, rel);
+      AXD_EXPECT(out == "E" && rel.size() == 1 && rel[0].token_id == 10 && rel[0].text_offset == 5,
+                 "Natural flush emits held 'E' and its logprob");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+      AXD_EXPECT(acc == "\xED\x95\x9C" "EXE" && all_lps.size() == 6,
+                 "Total emitted text and 6 token logprobs match across UTF-8 split, holdback, and flush");
+    }
+
+    // 6d) Single token spanning stop boundary ("foo\n" + "User" + ":")
+    {
+      axd::server::ContentStopLogprobFilter pipe({"\nUser:"}, 0);
+      std::string out;
+      std::vector<axd::server::TokenLogprobEntry> rel;
+      pipe.push_token_logprob(make_lp(11, "foo\n", -0.1f));
+      AXD_EXPECT(!pipe.push_decoded("foo\n", out, rel) && out == "foo" && rel.size() == 1 && rel[0].token_id == 11,
+                 "Single token 'foo\\n' emits safe prefix 'foo' and its logprob once");
+      pipe.push_token_logprob(make_lp(12, "User", -0.2f));
+      AXD_EXPECT(!pipe.push_decoded("User", out, rel) && out.empty() && rel.empty(),
+                 "'User' held back");
+      pipe.push_token_logprob(make_lp(13, ":", -0.3f));
+      AXD_EXPECT(pipe.push_decoded(":", out, rel) && out.empty() && rel.empty() && pipe.hit_stop(),
+                 "':' triggers stop and discards 'User' + ':' without duplicating 'foo\\n'");
+    }
+  }
+
+  std::printf(" [PASS] PR #3 Review Regressions (MM-Tag Isolation, KV Eviction, SWA Parity, PLE/LoRA, RNG, UTF-8 Logprobs)\n");
 }
 
 }  // namespace
@@ -1996,6 +2804,8 @@ int main() {
     test_openai_server_protocol_and_chat();
     test_dense_multimodel_rope_and_presets();
     test_tp2_nvlink_planner_sharding();
+    test_gpu_topology_and_batched_spec_planner();
+    test_pr3_review_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

@@ -16,6 +16,8 @@
 #include <span>
 #include <vector>
 
+#include "engine/paged_kv.h"
+#include "lora/lora_adapter.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
 #include "ref/dense_ref.h"
@@ -23,6 +25,7 @@
 namespace axd::engine {
 
 inline constexpr int kMaxSpecWindow = 32;
+inline constexpr int kMaxBatchSlots = kMaxSpecWindow;  // Up to 32 concurrent KV slots for continuous batching
 inline constexpr int kPrefillChunkSize = 512;
 
 enum class TpLinkMode : int {
@@ -44,11 +47,15 @@ struct EngineConfig {
   bool keep_full_head_on_rank0 = false;   // Keep full [0, n_vocab) LM head on rank 0 for single-GPU DFlash sharing
   bool keep_full_head_if_no_p2p = false;  // Keep full [0, n_vocab) LM head on rank 0 if P2P falls back to Host-LL8 (for DFlash fallback)
   int max_context = 4096;
+  int max_slots = 1;            // Concurrent KV slots in [1, kMaxBatchSlots] for multi-request continuous batching
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw
   bool allow_imma = true;       // true = use Volta sm_70 FP16 WMMA or Ampere sm_80+ INT8 IMMA Tensor Core for M >= 8 & Prefill
   bool force_wmma_fp16 = false; // true = force Volta sm_70 FP16 WMMA Tensor Core path even on sm_80+ (for kcheck parity)
   int kv_int8_override = -1;    // -1 = follow SplitPlan.opts.kv_fp8_or_q8, 0 = force FP16 KV, 1 = force INT8 KV
+  int kv_format_override = -1;  // -1 = auto, 0 = FP16, 1 = INT8, 2 = Q4-FWHT (4-bit Hadamard KV)
+  int kv_pool_tokens = 0;       // 0 = auto (`max(max_context, max_context * max_slots)` or SplitPlan.kv_pool_tokens)
+  const lora::LoraAdapterStack* lora_stack = nullptr;  // Optional runtime GGUF LoRA adapters (copied to GPU on init)
   bool fast_bench_init = false; // true = skip transpose re-encoding when benchmarking synthetic full-31B footprint
   uint64_t reserved_vram_after_engine = 0;  // Optional VRAM reserved for post-init modules (e.g. VisionEncoder mmproj) so prefill max_batch doesn't starve them
 };
@@ -58,6 +65,23 @@ struct TreeWindow {
   // For m > 0, `parent[m]` is in `[0, m - 1]`.
   std::vector<int32_t> tokens;
   std::vector<int32_t> parent;
+};
+
+struct BatchDecodeItem {
+  int32_t slot_id = 0;   // Isolated KV slot index in [0, max_slots())
+  int32_t token_id = 0;  // Next token appended and evaluated at seq_len_slot(slot_id)
+};
+
+struct BatchSpecItem {
+  int32_t slot_id = 0;             // Isolated KV slot index in [0, max_slots())
+  const int32_t* tokens = nullptr; // Linear causal speculative chain [0..count-1] (tokens[0] = root)
+  int32_t count = 0;               // >= 1; sum(count) across batch <= kMaxSpecWindow (32)
+};
+
+struct BatchSpecCommit {
+  int32_t slot_id = 0;                      // Isolated KV slot index in [0, max_slots())
+  const int32_t* accepted_tokens = nullptr; // Prefix tokens[0..accepted_count-1] to commit into KV
+  int32_t accepted_count = 0;               // [0, item.count]
 };
 
 struct Top20Row {
@@ -98,6 +122,8 @@ struct MultimodalEmbedSpan {
 };
 
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
+using MultiSlotPrefillTapCallback =
+    std::function<void(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 
 class HybridDenseEngine {
  public:
@@ -109,29 +135,93 @@ class HybridDenseEngine {
   HybridDenseEngine& operator=(const HybridDenseEngine&) = delete;
 
   void reset_kv();
+  void reset_all_kv();
+  void reset_kv_slot(int slot_id);
   void truncate_kv(int new_seq_len);
+  void truncate_kv_slot(int slot_id, int new_seq_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
+  bool can_reuse_kv_prefix_slot(int slot_id, int prefix_len) const;
   int device_id() const;
   int tp_peer_device() const;
   int tp_world() const;
   bool tp_p2p_active() const;
   DualRankExecutor* tp2_executor() const;
+  int max_slots() const;
   int seq_len() const;
+  int seq_len_slot(int slot_id) const;
   bool uses_int8_kv() const;
+  int kv_format() const;        // 0 = FP16, 1 = INT8, 2 = Q4-FWHT
+  KvPoolStats kv_pool_stats() const;
+  int kv_pool_available_blocks() const;
+  int kv_pool_additional_blocks_needed(int slot_id, int start_pos, int count) const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;
 
-  // Chunked prefill of `prompt_tokens[0 .. N-1]`. Leaves KV cache committed for all `N` tokens and returns
-  // greedy next token (and optionally copies final token's `[n_vocab]` logits to `last_logits_out` if non-null).
+  // Chunked prefill of `prompt_tokens[0 .. N-1]` into slot 0 (or arbitrary `slot_id` via `prefill_slot`).
+  // Leaves KV cache committed for all `N` tokens and returns greedy next token
+  // (and optionally copies final token's `[n_vocab]` logits to `last_logits_out` if non-null).
   // Optional `mm_spans` inject pre-encoded multimodal embeddings directly into `inputs_embeds` after text embedding.
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out = nullptr,
-                  std::span<const MultimodalEmbedSpan> mm_spans = {});
+                  std::span<const MultimodalEmbedSpan> mm_spans = {},
+                  std::span<const uint64_t> block_mm_tags = {});
+
+  int32_t prefill_slot(int slot_id,
+                       std::span<const int32_t> prompt_tokens,
+                       float* last_logits_out = nullptr,
+                       std::span<const MultimodalEmbedSpan> mm_spans = {},
+                       std::span<const uint64_t> block_mm_tags = {});
+
+  // Incremental single-chunk prefill into `slot_id` for Chunked Prefill Interleaving (`scheduler_loop`
+  // interleaves 512-token prefill chunks with active `decode_batch` steps so SSE streams never stall!).
+  // When `compute_last_logits == false`, skips the LM head and returns 0.
+  int32_t prefill_slot_chunk(int slot_id,
+                             std::span<const int32_t> chunk_tokens,
+                             bool compute_last_logits,
+                             float* last_logits_out = nullptr,
+                             std::span<const MultimodalEmbedSpan> mm_spans = {},
+                             std::span<const uint64_t> block_mm_tags = {});
+
+  // Zero-copy Global Paged KV Prefix-Block Sharing (+ fast on-GPU D2D SWA window copy when sliding layers exist):
+  // Searches the physical Paged KV pool for finalized 16-token blocks matching `prompt_ids` and attaches them to
+  // `slot_id`. Returns the number of matched prefix tokens now resident in `slot_id` (always < prompt_ids.size()).
+  int try_attach_shared_prefix_slot(int slot_id,
+                                    std::span<const int32_t> prompt_ids,
+                                    std::span<const uint64_t> block_mm_tags = {},
+                                    int swa_donor_slot = -1,
+                                    int swa_donor_match_len = 0);
+
+  // Extracts a final hidden-state embedding vector (`[n_embd]`) after `output_norm` (skipping LM head),
+  // supporting mean pooling or last-token pooling and optional L2 normalization on both 1-GPU and TP=2.
+  std::vector<float> extract_embeddings(std::span<const int32_t> tokens,
+                                        bool mean_pool = true,
+                                        bool l2_normalize = true,
+                                        int slot_id = 0);
 
   // Single-token decode step (`M = 1`): commits `token_id` at `seq_len()`, returns greedy argmax next token,
   // and optionally copies `[n_vocab]` logits to `logits_out`.
   int32_t decode_one(int32_t token_id, float* logits_out = nullptr);
+
+  // Multi-request batched decode step (`1 <= items.size() <= kMaxBatchSlots`, unique slot_ids):
+  // Appends each item's `token_id` to its own isolated KV slot and computes all `B` next tokens in ONE
+  // Tensor-Core GPU forward pass (with CUDA Graph replay on both 1-GPU and 2-GPU NVLink TP=2!).
+  // Writes `argmax_out[0..B-1]` (if non-null) and optional `[B, n_vocab]` logits to `logits_out`.
+  void decode_batch(std::span<const BatchDecodeItem> items,
+                    int32_t* argmax_out,
+                    float* logits_out = nullptr);
+
+  // Multi-slot batched linear-chain speculative verification (`sum(item.count) <= kMaxSpecWindow = 32`):
+  // Evaluates causal chains across multiple concurrent KV slots in ONE single GPU/TP=2 forward pass without
+  // advancing `slot_seq_len` yet. Call `commit_batch_spec()` immediately after verifying accepted lengths.
+  void evaluate_batch_spec(std::span<const BatchSpecItem> items,
+                           int32_t* argmax_out,
+                           float* logits_out = nullptr,
+                           Top20Row* top20_out = nullptr,
+                           bool capture_taps = false);
+
+  // Commits accepted chain prefixes from the preceding `evaluate_batch_spec()` and releases any unused tail pages.
+  void commit_batch_spec(std::span<const BatchSpecCommit> commits);
 
   // Speculative Tree Window Verification (`M = 1..32`):
   // When `top20_out != nullptr`, computes exact GPU Top-20 `(val, id)` per node (`2.5 KB` D2H, zero full-vocab D2H!).
@@ -145,6 +235,8 @@ class HybridDenseEngine {
 
   // Configures 0-indexed target layer exit taps (e.g. `{1, 12, 23, 35, 46, 57}` for Gemma 4 31B DFlash).
   void configure_target_taps(std::span<const int32_t> layer_ids, PrefillTapCallback on_prefill_chunk = {});
+  void configure_target_taps_multi_slot(std::span<const int32_t> layer_ids,
+                                        MultiSlotPrefillTapCallback on_slot_prefill_chunk = {});
 
   // Device pointer to `[M, num_taps * n_embd]` BF16 (`uint16_t`) concatenated hidden states from the last step.
   const uint16_t* tap_buffer_bf16() const;

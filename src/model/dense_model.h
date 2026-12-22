@@ -90,7 +90,9 @@ struct LayerTensors {
   const vx::gguf::TensorInfo* ffn_down = nullptr;
   const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
   const vx::gguf::TensorInfo* layer_scalar = nullptr;
-  const vx::gguf::TensorInfo* ple_proj = nullptr;
+  const vx::gguf::TensorInfo* ple_inp_gate = nullptr;  // Gemma-4 E2B/E4B `blk.L.inp_gate.weight` (`[n_embd, ple_dim]`)
+  const vx::gguf::TensorInfo* ple_proj = nullptr;      // Gemma-4 E2B/E4B `blk.L.proj.weight` (`[ple_dim, n_embd]`)
+  const vx::gguf::TensorInfo* ple_post_norm = nullptr; // Gemma-4 E2B/E4B `blk.L.post_norm.weight` (`[n_embd]`)
 };
 
 struct DenseModelSpec {
@@ -126,6 +128,7 @@ struct DenseModelSpec {
   uint64_t bytes_head = 0;
   uint64_t bytes_norms = 0;
   uint64_t bytes_ple_ram = 0;
+  uint64_t bytes_ple_vram = 0;  // FP32 GPU bytes for PLE model_proj, proj_norm, and per-layer inp_gate/proj/post_norm
   uint64_t bytes_attn_total = 0;
   uint64_t bytes_ffn_total = 0;
   std::vector<uint64_t> layer_attn_bytes;
@@ -151,6 +154,8 @@ struct BoundDenseModel {
   const vx::gguf::TensorInfo* output_norm = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
   const vx::gguf::TensorInfo* ple_table = nullptr;
+  const vx::gguf::TensorInfo* ple_model_proj = nullptr;
+  const vx::gguf::TensorInfo* ple_proj_norm = nullptr;
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;
 };

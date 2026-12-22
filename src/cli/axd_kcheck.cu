@@ -706,8 +706,16 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
     std::vector<int32_t> vtq_ar;
     int32_t vc = vtq_eng.prefill(v_toks, nullptr);
     vtq_ar.push_back(vc);
+    // Use M=2 linear HMMA.884 path as greedy reference (matches QP-m8n8k4 M=16 bit-for-bit, avoiding M=1 HFMA2 near-tie flips).
     while (vtq_ar.size() < 16) {
-      vc = vtq_eng.decode_one(vc, nullptr);
+      engine::TreeWindow tw1;
+      tw1.tokens = {vc, 0};
+      tw1.parent = {-1, 0};
+      int32_t am2[2] = {};
+      vtq_eng.evaluate_tree(tw1, am2, nullptr, nullptr);
+      const std::array<int32_t, 1> acc1 = {0};
+      vtq_eng.commit_tree_path(acc1);
+      vc = am2[0];
       vtq_ar.push_back(vc);
     }
     engine::HybridDenseEngine vtq_drafter(muse_vtq, vtq_plan, vcfg);
@@ -1072,6 +1080,772 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
         4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 16, true);
     run_tp2_parity("Gemma4-FITQ_T4-Exact", rw_gemma_fq, tp_link_mode, /*exact_fp32=*/true);
     run_tp2_parity("Gemma4-FITQ_T4-TC+Q8KV", rw_gemma_fq, tp_link_mode, /*exact_fp32=*/false);
+  }
+
+  // ---- Suite 7: Multi-Slot KV Isolation & Continuous Batching (`prefill_slot` + `decode_batch`) Parity ----
+  {
+    auto run_multislot_parity = [&](const char* label,
+                                    const ref::RawDenseWeights& rw,
+                                    bool use_tp2,
+                                    bool exact_fp32) {
+      constexpr int kSlots = 4;
+      constexpr int kSteps = 6;
+      const int V = rw.spec.n_vocab;
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+
+      plan::PlanOptions po_ref;
+      po_ref.max_context = 256;
+      po_ref.max_slots = 1;
+      po_ref.spec_window_m = 16;
+      po_ref.kv_fp8_or_q8 = !exact_fp32;
+      po_ref.drafter_vram_bytes = 0;
+      const auto sp_ref = plan::build_split_plan(rw.spec, hw1, po_ref);
+
+      plan::PlanOptions po_bat = po_ref;
+      po_bat.max_slots = kSlots;
+      if (use_tp2) {
+        po_bat.tp_world = 2;
+        po_bat.tp_nvlink = (tp_link_mode != engine::TpLinkMode::Host);
+      }
+      const auto sp_bat = plan::build_split_plan(rw.spec, hw1, po_bat);
+
+      engine::EngineConfig c_ref;
+      c_ref.device = device;
+      c_ref.max_context = 256;
+      c_ref.max_slots = 1;
+      c_ref.exact_fp32_fitq = exact_fp32;
+
+      engine::EngineConfig c_bat = c_ref;
+      c_bat.max_slots = kSlots;
+      if (use_tp2) {
+        c_bat.tp_devices = {device, tp_peer_device};
+        c_bat.tp_link_mode = tp_link_mode;
+        c_bat.tp_force_host_link = (tp_link_mode == engine::TpLinkMode::Host);
+      }
+
+      engine::HybridDenseEngine eng_ref(rw, sp_ref, c_ref);
+      engine::HybridDenseEngine eng_bat(rw, sp_bat, c_bat);
+
+      // Four distinct prompts crossing chunk<=16, chunk>16, and SWA sliding_window wrap-around!
+      const std::array<int, kSlots> p_lens = {13, 37, 64, 95};
+      std::array<std::vector<int32_t>, kSlots> prompts;
+      std::array<std::vector<int32_t>, kSlots> step_in_toks;
+      for (int s = 0; s < kSlots; ++s) {
+        prompts[static_cast<size_t>(s)].resize(static_cast<size_t>(p_lens[static_cast<size_t>(s)]));
+        for (int i = 0; i < p_lens[static_cast<size_t>(s)]; ++i) {
+          prompts[static_cast<size_t>(s)][static_cast<size_t>(i)] = static_cast<int32_t>((i * (s * 5 + 3) + s * 17 + 1) % V);
+        }
+        step_in_toks[static_cast<size_t>(s)].resize(kSteps);
+        for (int st = 0; st < kSteps; ++st) {
+          step_in_toks[static_cast<size_t>(s)][static_cast<size_t>(st)] = static_cast<int32_t>((st * 29 + s * 41 + 7) % V);
+        }
+      }
+
+      // Ground truth: 4 independent single-slot runs on `eng_ref`.
+      std::array<std::vector<float>, kSlots> ref_pf_logits;
+      std::array<int32_t, kSlots> ref_pf_am{};
+      std::array<std::array<std::vector<float>, kSteps>, kSlots> ref_dec_logits;
+      std::array<std::array<int32_t, kSteps>, kSlots> ref_dec_am{};
+      for (int s = 0; s < kSlots; ++s) {
+        eng_ref.reset_kv();
+        ref_pf_logits[static_cast<size_t>(s)].resize(static_cast<size_t>(V));
+        ref_pf_am[static_cast<size_t>(s)] =
+            eng_ref.prefill(prompts[static_cast<size_t>(s)], ref_pf_logits[static_cast<size_t>(s)].data());
+        for (int st = 0; st < kSteps; ++st) {
+          ref_dec_logits[static_cast<size_t>(s)][static_cast<size_t>(st)].resize(static_cast<size_t>(V));
+          ref_dec_am[static_cast<size_t>(s)][static_cast<size_t>(st)] = eng_ref.decode_one(
+              step_in_toks[static_cast<size_t>(s)][static_cast<size_t>(st)],
+              ref_dec_logits[static_cast<size_t>(s)][static_cast<size_t>(st)].data());
+        }
+      }
+
+      // Multi-slot prefill + dynamic continuous batching (`B=4` eager, permuted `B=4` capture, staggered `B=2`, `B=4` replay!)
+      double max_pf_kl = 0.0;
+      double max_dec_kl = 0.0;
+      double min_cos = 1.0;
+      int am_mm = 0;
+      std::vector<float> tmp_l(static_cast<size_t>(kSlots) * static_cast<size_t>(V));
+      std::vector<int32_t> tmp_am(static_cast<size_t>(kSlots), 0);
+
+      for (int s = 0; s < kSlots; ++s) {
+        const int32_t got_am = eng_bat.prefill_slot(s, prompts[static_cast<size_t>(s)], tmp_l.data());
+        max_pf_kl = std::max(max_pf_kl, kl_divergence_logits(ref_pf_logits[static_cast<size_t>(s)].data(), tmp_l.data(), V));
+        std::vector<float> got_v(tmp_l.begin(), tmp_l.begin() + V);
+        min_cos = std::min(min_cos, cosine_similarity(ref_pf_logits[static_cast<size_t>(s)], got_v));
+        if (got_am != ref_pf_am[static_cast<size_t>(s)]) ++am_mm;
+      }
+
+      std::array<int, kSlots> cur_step = {0, 0, 0, 0};
+      auto run_wave = [&](std::initializer_list<int> slots) {
+        std::vector<engine::BatchDecodeItem> items;
+        items.reserve(slots.size());
+        for (int s : slots) {
+          items.push_back(engine::BatchDecodeItem{
+              s, step_in_toks[static_cast<size_t>(s)][static_cast<size_t>(cur_step[static_cast<size_t>(s)])]});
+        }
+        eng_bat.decode_batch(items, tmp_am.data(), tmp_l.data());
+        for (size_t i = 0; i < items.size(); ++i) {
+          const int s = items[i].slot_id;
+          const int st = cur_step[static_cast<size_t>(s)]++;
+          const float* got_row = tmp_l.data() + i * static_cast<size_t>(V);
+          const auto& ref_row = ref_dec_logits[static_cast<size_t>(s)][static_cast<size_t>(st)];
+          max_dec_kl = std::max(max_dec_kl, kl_divergence_logits(ref_row.data(), got_row, V));
+          std::vector<float> got_v(got_row, got_row + V);
+          min_cos = std::min(min_cos, cosine_similarity(ref_row, got_v));
+          if (tmp_am[i] != ref_dec_am[static_cast<size_t>(s)][static_cast<size_t>(st)]) ++am_mm;
+        }
+      };
+
+      run_wave({0, 1, 2, 3});  // step 0: all 4 (eager)
+      run_wave({3, 1, 0, 2});  // step 1: permuted slot order (CUDA Graph capture!)
+      run_wave({0, 2});        // step 2: partial active batch B=2 (slots 1 & 3 untouched!)
+      run_wave({1, 3});        // step 2: catch up slots 1 & 3 (B=2 replay!)
+      run_wave({0, 1, 2, 3});  // step 3: B=4 replay
+      run_wave({2, 0, 3, 1});  // step 4: B=4 permuted replay
+      run_wave({0, 1, 2, 3});  // step 5: B=4 replay
+
+      // Also verify mid-flight `reset_kv_slot(2)` + re-`prefill_slot(2)` preserves slot 2 exact parity!
+      eng_bat.reset_kv_slot(2);
+      const int32_t re_am = eng_bat.prefill_slot(2, prompts[2], tmp_l.data());
+      max_pf_kl = std::max(max_pf_kl, kl_divergence_logits(ref_pf_logits[2].data(), tmp_l.data(), V));
+      if (re_am != ref_pf_am[2]) ++am_mm;
+
+      const bool ok_exact = (!exact_fp32) || ((max_pf_kl < 1e-6) && (max_dec_kl < 1e-6) && (am_mm == 0));
+      const bool ok = ok_exact && (max_pf_kl < 1e-4) && (max_dec_kl < 1e-4) && (min_cos > 0.999) &&
+                      (eng_bat.max_slots() == kSlots);
+      if (!ok) ++failures;
+      std::printf(" [%s] Multi-Slot (%s, 4 slots) %-22s | pf_KL=%.1e dec_KL=%.1e | cos=%.5f am_mm=%d\n",
+                  ok ? "PASS" : "FAIL", use_tp2 ? "TP=2" : "1-GPU", label,
+                  max_pf_kl, max_dec_kl, min_cos, am_mm);
+    };
+
+    const auto rw_ms_muse = ref::make_synthetic_muse_glimmer_fitq(
+        4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::VTQ_T4), 16, true);
+    const auto rw_ms_gemma = ref::make_synthetic_gemma4_fitq(
+        4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 16, true);
+    run_multislot_parity("Muse-VTQ_T4-Exact", rw_ms_muse, /*use_tp2=*/false, /*exact_fp32=*/true);
+    run_multislot_parity("Muse-VTQ_T4-TC+Q8KV", rw_ms_muse, /*use_tp2=*/false, /*exact_fp32=*/false);
+    run_multislot_parity("Gemma4-SWA-TC+Q8KV", rw_ms_gemma, /*use_tp2=*/false, /*exact_fp32=*/false);
+    if (tp_peer_device >= 0) {
+      run_multislot_parity("Muse-VTQ_T4-Exact", rw_ms_muse, /*use_tp2=*/true, /*exact_fp32=*/true);
+      run_multislot_parity("Muse-VTQ_T4-TC+Q8KV", rw_ms_muse, /*use_tp2=*/true, /*exact_fp32=*/false);
+      run_multislot_parity("Gemma4-SWA-TC+Q8KV", rw_ms_gemma, /*use_tp2=*/true, /*exact_fp32=*/false);
+    }
+
+    // ---- Suite 8: Zero-Copy Paged Prefix-Block Sharing + Chunked Prefill Interleaving Parity (1-GPU & TP=2) ----
+    auto run_paged_prefix_and_chunked = [&](const char* label, const ref::RawDenseWeights& rw, bool use_tp2) {
+      const int V = rw.spec.n_vocab;
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po;
+      po.max_context = 256;
+      po.max_slots = 4;
+      po.spec_window_m = 16;
+      po.kv_fp8_or_q8 = false;
+      po.drafter_vram_bytes = 0;
+      if (use_tp2) {
+        po.tp_world = 2;
+        po.tp_nvlink = (tp_link_mode != engine::TpLinkMode::Host);
+      }
+      const auto sp = plan::build_split_plan(rw.spec, hw1, po);
+      engine::EngineConfig cfg;
+      cfg.device = device;
+      cfg.max_context = 256;
+      cfg.max_slots = 4;
+      cfg.exact_fp32_fitq = true;
+      if (use_tp2) {
+        cfg.tp_devices = {device, tp_peer_device};
+        cfg.tp_link_mode = tp_link_mode;
+        cfg.tp_force_host_link = (tp_link_mode == engine::TpLinkMode::Host);
+      }
+      engine::HybridDenseEngine eng(rw, sp, cfg);
+
+      // Prompt A (64 tok = 4 full blocks); Prompt B (90 tok) shares exact first 52 tokens (>= 3 full blocks = 48 tok)!
+      std::vector<int32_t> pA(64), pB(90);
+      for (int i = 0; i < 64; ++i) pA[static_cast<size_t>(i)] = static_cast<int32_t>((i * 11 + 5) % V);
+      for (int i = 0; i < 52; ++i) pB[static_cast<size_t>(i)] = pA[static_cast<size_t>(i)];
+      for (int i = 52; i < 90; ++i) pB[static_cast<size_t>(i)] = static_cast<int32_t>((i * 17 + 23) % V);
+
+      // Ground-truth fresh unshared runs on Slot 2:
+      eng.reset_all_kv();
+      std::vector<float> refA_pf(static_cast<size_t>(V)), refA_d1(static_cast<size_t>(V)), refA_d2(static_cast<size_t>(V));
+      const int32_t refA_am0 = eng.prefill_slot(2, pA, refA_pf.data());
+      const int32_t refA_am1 = eng.decode_one(refA_am0, nullptr);  // keep slot 0 untouched; use decode_batch on slot 2!
+      (void)refA_am1;
+      eng.reset_all_kv();
+      const int32_t rA0 = eng.prefill_slot(2, pA, refA_pf.data());
+      int32_t rA1 = 0, rA2 = 0;
+      const std::array<engine::BatchDecodeItem, 1> ba1 = {engine::BatchDecodeItem{2, rA0}};
+      eng.decode_batch(ba1, &rA1, refA_d1.data());
+      const std::array<engine::BatchDecodeItem, 1> ba2 = {engine::BatchDecodeItem{2, rA1}};
+      eng.decode_batch(ba2, &rA2, refA_d2.data());
+
+      eng.reset_all_kv();
+      std::vector<float> refB_pf(static_cast<size_t>(V)), refB_d1(static_cast<size_t>(V));
+      const int32_t rB0 = eng.prefill_slot(2, pB, refB_pf.data());
+      int32_t rB1 = 0;
+      const std::array<engine::BatchDecodeItem, 1> bb1 = {engine::BatchDecodeItem{2, rB0}};
+      eng.decode_batch(bb1, &rB1, refB_d1.data());
+
+      // Shared prefix + Chunked Prefill interleaved with Slot 0 decode!
+      eng.reset_all_kv();
+      std::vector<float> gotA_pf(static_cast<size_t>(V));
+      const int32_t gA0 = eng.prefill_slot(0, pA, gotA_pf.data());
+      const int matched = eng.try_attach_shared_prefix_slot(1, pB, {}, /*swa_donor_slot=*/0, /*swa_donor_match_len=*/52);
+      const auto pool_mid = eng.kv_pool_stats();
+
+      // Chunk 1 of pB suffix (20 tokens, compute_last_logits=false):
+      const int rem_len = static_cast<int>(pB.size()) - matched;
+      const int c1 = std::min(20, rem_len - 1);
+      (void)eng.prefill_slot_chunk(1, std::span<const int32_t>(pB).subspan(static_cast<size_t>(matched), static_cast<size_t>(c1)),
+                                   /*compute_last_logits=*/false);
+      // Interleave 1 decode step on Slot 0 while Slot 1 is mid-prefill!
+      std::vector<float> gotA_d1(static_cast<size_t>(V));
+      int32_t gA1 = 0;
+      const std::array<engine::BatchDecodeItem, 1> stepA1 = {engine::BatchDecodeItem{0, gA0}};
+      eng.decode_batch(stepA1, &gA1, gotA_d1.data());
+
+      // Chunk 2 (final chunk) of pB suffix (compute_last_logits=true):
+      std::vector<float> gotB_pf(static_cast<size_t>(V));
+      const int32_t gB0 = eng.prefill_slot_chunk(
+          1, std::span<const int32_t>(pB).subspan(static_cast<size_t>(matched + c1)),
+          /*compute_last_logits=*/true, gotB_pf.data());
+
+      // Joint decode step across Slot 0 (step 2) + Slot 1 (step 1):
+      std::vector<float> joint_l(2 * static_cast<size_t>(V));
+      int32_t joint_am[2] = {};
+      const std::array<engine::BatchDecodeItem, 2> joint_items = {
+          engine::BatchDecodeItem{0, gA1}, engine::BatchDecodeItem{1, gB0}};
+      eng.decode_batch(joint_items, joint_am, joint_l.data());
+
+      const double kl_A1 = kl_divergence_logits(refA_d1.data(), gotA_d1.data(), V);
+      const double kl_A2 = kl_divergence_logits(refA_d2.data(), joint_l.data(), V);
+      const double kl_B0 = kl_divergence_logits(refB_pf.data(), gotB_pf.data(), V);
+      const double kl_B1 = kl_divergence_logits(refB_d1.data(), joint_l.data() + V, V);
+      const double max_kl = std::max({kl_A1, kl_A2, kl_B0, kl_B1});
+      const bool ok = (matched == 48) && (pool_mid.shared_blocks >= 3) && (max_kl < 1e-6) &&
+                      (gA0 == rA0) && (gA1 == rA1) && (joint_am[0] == rA2) && (gB0 == rB0) && (joint_am[1] == rB1);
+      if (!ok) ++failures;
+      std::printf(" [%s] Paged Prefix-Share + Chunked Prefill (%s) %-16s | matched=%d shared_blks=%d max_KL=%.1e\n",
+                  ok ? "PASS" : "FAIL", use_tp2 ? "TP=2" : "1-GPU", label, matched, pool_mid.shared_blocks, max_kl);
+    };
+
+    run_paged_prefix_and_chunked("Muse-VTQ_T4", rw_ms_muse, /*use_tp2=*/false);
+    run_paged_prefix_and_chunked("Gemma4-SWA", rw_ms_gemma, /*use_tp2=*/false);
+    if (tp_peer_device >= 0) {
+      run_paged_prefix_and_chunked("Muse-VTQ_T4", rw_ms_muse, /*use_tp2=*/true);
+      run_paged_prefix_and_chunked("Gemma4-SWA", rw_ms_gemma, /*use_tp2=*/true);
+    }
+
+    // ---- Suite 9: `--kv-q4` (4-bit Rademacher-FWHT Mid-Riser KV Cache) Exact CPU Golden + 1-GPU + TP=2 Parity ----
+    auto run_q4_kv_parity = [&](const char* label, const ref::RawDenseWeights& rw, double min_fp16_pf_cos) {
+      const int V = rw.spec.n_vocab;
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po_fp;
+      po_fp.max_context = 256;
+      po_fp.max_slots = 2;
+      po_fp.kv_fp8_or_q8 = false;
+      po_fp.kv_q4_fwht = false;
+      po_fp.drafter_vram_bytes = 0;
+      const auto sp_fp = plan::build_split_plan(rw.spec, hw1, po_fp);
+
+      plan::PlanOptions po_q4 = po_fp;
+      po_q4.kv_q4_fwht = true;
+      const auto sp_q4 = plan::build_split_plan(rw.spec, hw1, po_q4);
+
+      engine::EngineConfig c_fp;
+      c_fp.device = device;
+      c_fp.max_context = 256;
+      c_fp.max_slots = 2;
+      c_fp.kv_format_override = 0;
+      c_fp.exact_fp32_fitq = true;
+
+      engine::EngineConfig c_q4 = c_fp;
+      c_q4.kv_format_override = 2;
+
+      engine::HybridDenseEngine eng_fp(rw, sp_fp, c_fp);
+      engine::HybridDenseEngine eng_q4(rw, sp_q4, c_q4);
+
+      ref::GoldenCpuReference gold_q4(rw, 256, /*kv_int8=*/false);
+      gold_q4.set_kv_format(2);
+
+      std::vector<int32_t> p(48);
+      for (int i = 0; i < 48; ++i) p[static_cast<size_t>(i)] = static_cast<int32_t>((i * 13 + 7) % V);
+
+      std::vector<float> l_gold_q4(static_cast<size_t>(V));
+      for (size_t i = 0; i < p.size(); ++i) {
+        gold_q4.forward_token(p[i], l_gold_q4.data());
+      }
+
+      std::vector<float> l_fp(static_cast<size_t>(V)), l_q4(static_cast<size_t>(V));
+      (void)eng_fp.prefill_slot(0, p, l_fp.data());
+      int32_t t_q4 = eng_q4.prefill_slot(0, p, l_q4.data());
+      const double gold_pf_kl = kl_divergence_logits(l_gold_q4.data(), l_q4.data(), V);
+      const double gold_pf_cos = cosine_similarity(l_gold_q4, l_q4);
+      const double pf_vs_fp16_cos = cosine_similarity(l_fp, l_q4);
+
+      // Verify multi-slot decode_batch self-consistency under Q4-FWHT:
+      eng_q4.reset_all_kv();
+      (void)eng_q4.prefill_slot(0, p, nullptr);
+      (void)eng_q4.prefill_slot(1, p, nullptr);
+      std::vector<float> b_l(2 * static_cast<size_t>(V));
+      int32_t b_am[2] = {};
+      const std::array<engine::BatchDecodeItem, 2> bitems = {
+          engine::BatchDecodeItem{0, t_q4}, engine::BatchDecodeItem{1, t_q4}};
+      eng_q4.decode_batch(bitems, b_am, b_l.data());
+      const double batch_self_kl = kl_divergence_logits(b_l.data(), b_l.data() + V, V);
+
+      bool ok_tp2 = true;
+      double tp2_kl = 0.0;
+      double tp2_cos = 1.0;
+      if (tp_peer_device >= 0) {
+        plan::PlanOptions po_q4_tp2 = po_q4;
+        po_q4_tp2.tp_world = 2;
+        po_q4_tp2.tp_nvlink = (tp_link_mode != engine::TpLinkMode::Host);
+        const auto sp_q4_tp2 = plan::build_split_plan(rw.spec, hw1, po_q4_tp2);
+        engine::EngineConfig c_q4_tp2 = c_q4;
+        c_q4_tp2.tp_devices = {device, tp_peer_device};
+        c_q4_tp2.tp_link_mode = tp_link_mode;
+        c_q4_tp2.tp_force_host_link = (tp_link_mode == engine::TpLinkMode::Host);
+        engine::HybridDenseEngine eng_q4_tp2(rw, sp_q4_tp2, c_q4_tp2);
+
+        eng_q4.reset_all_kv();
+        std::vector<float> l1(static_cast<size_t>(V)), l2(static_cast<size_t>(V));
+        (void)eng_q4.prefill_slot(0, p, l1.data());
+        (void)eng_q4_tp2.prefill_slot(0, p, l2.data());
+        tp2_kl = std::max(tp2_kl, kl_divergence_logits(l1.data(), l2.data(), V));
+        tp2_cos = std::min(tp2_cos, cosine_similarity(l1, l2));
+        for (int s = 0; s < 4; ++s) {
+          const int32_t inp = static_cast<int32_t>((s * 23 + 3) % V);
+          (void)eng_q4.decode_one(inp, l1.data());
+          (void)eng_q4_tp2.decode_one(inp, l2.data());
+          tp2_kl = std::max(tp2_kl, kl_divergence_logits(l1.data(), l2.data(), V));
+          tp2_cos = std::min(tp2_cos, cosine_similarity(l1, l2));
+        }
+        ok_tp2 = (eng_q4_tp2.kv_format() == 2) && (tp2_kl < 1e-4) && (tp2_cos > 0.999);
+      }
+      const bool ok = (eng_q4.kv_format() == 2) &&
+                      (gold_pf_kl < 3e-4) && (gold_pf_cos > 0.995) &&
+                      (pf_vs_fp16_cos >= min_fp16_pf_cos) &&
+                      (batch_self_kl < 1e-6) && ok_tp2;
+      if (!ok) ++failures;
+      std::printf(
+          " [%s] Q4-FWHT 4-bit KV Cache %-16s | gold_KL=%.1e cos=%.5f | vs_FP16 cos=%.5f | batch_KL=%.1e | 1GPU_vs_TP2 KL=%.1e cos=%.5f\n",
+          ok ? "PASS" : "FAIL", label, gold_pf_kl, gold_pf_cos, pf_vs_fp16_cos, batch_self_kl, tp2_kl, tp2_cos);
+    };
+
+    run_q4_kv_parity("Muse-D128", rw_ms_muse, 0.80);
+    run_q4_kv_parity("Gemma4-D256/512", rw_ms_gemma, 0.985);
+
+    // ---- Suite 10: Gemma-4 Small (`E2B`/`E4B`) Per-Layer Embeddings (`ple_dim`) Exact Parity (1-GPU & TP=2) ----
+    {
+      const auto rw_ple = ref::make_synthetic_gemma4_ple_fitq(
+          4, 512, 1024, 256, 128, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 16, true);
+      const int V = rw_ple.spec.n_vocab;
+      ref::GoldenCpuReference gold_ple(rw_ple, 128, /*kv_int8=*/false);
+
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po1;
+      po1.max_context = 128;
+      po1.kv_fp8_or_q8 = false;
+      po1.drafter_vram_bytes = 0;
+      const auto sp1 = plan::build_split_plan(rw_ple.spec, hw1, po1);
+      engine::EngineConfig c1;
+      c1.device = device;
+      c1.max_context = 128;
+      c1.exact_fp32_fitq = true;
+      engine::HybridDenseEngine eng1(rw_ple, sp1, c1);
+
+      const std::vector<int32_t> toks = {4, 15, 29, 44, 71, 88, 102, 19, 63, 120, 5, 31, 47, 89, 12, 22, 55, 77};
+      std::vector<float> ref_l(static_cast<size_t>(V)), g1_l(static_cast<size_t>(V));
+      double max_kl1 = 0.0;
+      int mm1 = 0;
+      for (int32_t tk : toks) {
+        gold_ple.forward_token(tk, ref_l.data());
+        const int32_t gtop = eng1.decode_one(tk, g1_l.data());
+        const int32_t rtop = static_cast<int32_t>(std::max_element(ref_l.begin(), ref_l.end()) - ref_l.begin());
+        if (gtop != rtop) ++mm1;
+        max_kl1 = std::max(max_kl1, kl_divergence_logits(ref_l.data(), g1_l.data(), V));
+      }
+      eng1.reset_kv();
+      std::vector<float> pf1_l(static_cast<size_t>(V));
+      (void)eng1.prefill(toks, pf1_l.data());
+      const double pf_kl1 = kl_divergence_logits(ref_l.data(), pf1_l.data(), V);
+
+      double max_kl2 = 0.0;
+      int mm2 = 0;
+      if (tp_peer_device >= 0) {
+        plan::PlanOptions po2 = po1;
+        po2.tp_world = 2;
+        po2.tp_nvlink = (tp_link_mode != engine::TpLinkMode::Host);
+        const auto sp2 = plan::build_split_plan(rw_ple.spec, hw1, po2);
+        engine::EngineConfig c2 = c1;
+        c2.tp_devices = {device, tp_peer_device};
+        c2.tp_link_mode = tp_link_mode;
+        c2.tp_force_host_link = (tp_link_mode == engine::TpLinkMode::Host);
+        engine::HybridDenseEngine eng2(rw_ple, sp2, c2);
+        std::vector<float> pf2_l(static_cast<size_t>(V));
+        (void)eng2.prefill(toks, pf2_l.data());
+        max_kl2 = std::max(max_kl2, kl_divergence_logits(pf1_l.data(), pf2_l.data(), V));
+        for (int s = 0; s < 4; ++s) {
+          const int32_t tk = static_cast<int32_t>((s * 17 + 9) % V);
+          std::vector<float> d1(static_cast<size_t>(V)), d2(static_cast<size_t>(V));
+          const int32_t a1 = eng1.decode_one(tk, d1.data());
+          const int32_t a2 = eng2.decode_one(tk, d2.data());
+          if (a1 != a2) ++mm2;
+          max_kl2 = std::max(max_kl2, kl_divergence_logits(d1.data(), d2.data(), V));
+        }
+      }
+      const bool ok_ple = (max_kl1 < 1e-5) && (pf_kl1 < 1e-5) && (mm1 == 0) && (max_kl2 < 1e-5) && (mm2 == 0);
+      if (!ok_ple) ++failures;
+      std::printf(" [%s] Gemma-4 PLE (ple_dim=128) Parity: 1GPU_gold_KL=%.1e pf_KL=%.1e | TP2_KL=%.1e mm=%d/%d\n",
+                  ok_ple ? "PASS" : "FAIL", max_kl1, pf_kl1, max_kl2, mm1, mm2);
+    }
+
+    // ---- Suite 11: Runtime LoRA Exact Parity (1-GPU & TP=2) + Embeddings Extraction Parity ----
+    {
+      const auto& rw_l = rw_ms_muse;
+      const int V = rw_l.spec.n_vocab;
+      const int E = rw_l.spec.n_embd;
+
+      // Build deterministic rank-8 LoRA stack across ALL projections (wq, wk, wv, wo, ffn_gate, ffn_up, ffn_down)!
+      lora::LoraAdapterStack lstack;
+      lstack.layers.resize(static_cast<size_t>(rw_l.spec.n_layer));
+      std::mt19937 lrng(20261222);
+      std::normal_distribution<float> lnd(0.0f, 0.04f);
+      auto make_pair = [&](int in_d, int out_d) {
+        lora::LoraPair p;
+        p.rank = 8;
+        p.in_dim = in_d;
+        p.out_dim = out_d;
+        p.scale = 0.5f;
+        p.a_f32.resize(static_cast<size_t>(p.rank) * in_d);
+        p.b_f32.resize(static_cast<size_t>(out_d) * p.rank);
+        for (float& x : p.a_f32) x = lnd(lrng);
+        for (float& x : p.b_f32) x = lnd(lrng);
+        lstack.total_pairs += 1;
+        lstack.max_rank = std::max(lstack.max_rank, p.rank);
+        return p;
+      };
+      for (int l = 0; l < rw_l.spec.n_layer; ++l) {
+        const auto& ls = rw_l.spec.layers[static_cast<size_t>(l)];
+        auto& ll = lstack.layers[static_cast<size_t>(l)];
+        ll.wq.push_back(make_pair(E, ls.q_dim()));
+        ll.wk.push_back(make_pair(E, ls.kv_dim()));
+        if (!ls.k_eq_v) ll.wv.push_back(make_pair(E, ls.kv_dim()));
+        ll.wo.push_back(make_pair(ls.q_dim(), E));
+        ll.ffn_gate.push_back(make_pair(E, ls.n_ff));
+        ll.ffn_up.push_back(make_pair(E, ls.n_ff));
+        ll.ffn_down.push_back(make_pair(ls.n_ff, E));
+      }
+
+      ref::GoldenCpuReference gold_lora(rw_l, 128, /*kv_int8=*/false);
+      gold_lora.set_lora(&lstack);
+
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po1;
+      po1.max_context = 128;
+      po1.kv_fp8_or_q8 = false;
+      po1.drafter_vram_bytes = 0;
+      const auto sp1 = plan::build_split_plan(rw_l.spec, hw1, po1);
+      engine::EngineConfig c1;
+      c1.device = device;
+      c1.max_context = 128;
+      c1.exact_fp32_fitq = true;
+      c1.lora_stack = &lstack;
+      engine::HybridDenseEngine eng1(rw_l, sp1, c1);
+
+      const std::vector<int32_t> toks = {9, 27, 45, 63, 81, 14, 32, 50, 68, 86, 104, 122, 13, 31, 49, 67};
+      std::vector<float> ref_l(static_cast<size_t>(V)), g1_l(static_cast<size_t>(V));
+      double max_kl1 = 0.0;
+      int mm1 = 0;
+      for (int32_t tk : toks) {
+        gold_lora.forward_token(tk, ref_l.data());
+        const int32_t gtop = eng1.decode_one(tk, g1_l.data());
+        const int32_t rtop = static_cast<int32_t>(std::max_element(ref_l.begin(), ref_l.end()) - ref_l.begin());
+        if (gtop != rtop) ++mm1;
+        max_kl1 = std::max(max_kl1, kl_divergence_logits(ref_l.data(), g1_l.data(), V));
+      }
+      eng1.reset_kv();
+      std::vector<float> pf1_l(static_cast<size_t>(V));
+      (void)eng1.prefill(toks, pf1_l.data());
+      const double pf_kl1 = kl_divergence_logits(ref_l.data(), pf1_l.data(), V);
+
+      // Embeddings extraction (mean & last pooling, L2 normalized)
+      const auto emb1_mean = eng1.extract_embeddings(toks, /*mean_pool=*/true, /*l2_normalize=*/true, 0);
+      const auto emb1_last = eng1.extract_embeddings(toks, /*mean_pool=*/false, /*l2_normalize=*/true, 0);
+      double norm_m = 0.0, norm_l = 0.0;
+      for (float v : emb1_mean) norm_m += static_cast<double>(v) * v;
+      for (float v : emb1_last) norm_l += static_cast<double>(v) * v;
+      norm_m = std::sqrt(norm_m);
+      norm_l = std::sqrt(norm_l);
+
+      double max_kl2 = 0.0;
+      int mm2 = 0;
+      double emb_cos = 1.0;
+      if (tp_peer_device >= 0) {
+        plan::PlanOptions po2 = po1;
+        po2.tp_world = 2;
+        po2.tp_nvlink = (tp_link_mode != engine::TpLinkMode::Host);
+        const auto sp2 = plan::build_split_plan(rw_l.spec, hw1, po2);
+        engine::EngineConfig c2 = c1;
+        c2.tp_devices = {device, tp_peer_device};
+        c2.tp_link_mode = tp_link_mode;
+        c2.tp_force_host_link = (tp_link_mode == engine::TpLinkMode::Host);
+        engine::HybridDenseEngine eng2(rw_l, sp2, c2);
+
+        std::vector<float> pf2_l(static_cast<size_t>(V));
+        (void)eng2.prefill(toks, pf2_l.data());
+        max_kl2 = std::max(max_kl2, kl_divergence_logits(pf1_l.data(), pf2_l.data(), V));
+        eng1.reset_kv();
+        (void)eng1.prefill(toks, nullptr);
+        for (int s = 0; s < 4; ++s) {
+          const int32_t tk = static_cast<int32_t>((s * 19 + 4) % V);
+          std::vector<float> d1(static_cast<size_t>(V)), d2(static_cast<size_t>(V));
+          const int32_t a1 = eng1.decode_one(tk, d1.data());
+          const int32_t a2 = eng2.decode_one(tk, d2.data());
+          if (a1 != a2) ++mm2;
+          max_kl2 = std::max(max_kl2, kl_divergence_logits(d1.data(), d2.data(), V));
+        }
+        const auto emb2_mean = eng2.extract_embeddings(toks, /*mean_pool=*/true, /*l2_normalize=*/true, 0);
+        const auto emb2_last = eng2.extract_embeddings(toks, /*mean_pool=*/false, /*l2_normalize=*/true, 0);
+        emb_cos = std::min(cosine_similarity(emb1_mean, emb2_mean), cosine_similarity(emb1_last, emb2_last));
+      }
+      const bool ok_lora = (max_kl1 < 1e-5) && (pf_kl1 < 1e-5) && (mm1 == 0) && (max_kl2 < 1e-5) && (mm2 == 0);
+      const bool ok_emb = (emb1_mean.size() == static_cast<size_t>(E)) &&
+                          (std::fabs(norm_m - 1.0) < 1e-4) && (std::fabs(norm_l - 1.0) < 1e-4) && (emb_cos > 0.9999);
+      if (!ok_lora) ++failures;
+      if (!ok_emb) ++failures;
+      std::printf(" [%s] Runtime LoRA (rank=8, all 7 projs): 1GPU_gold_KL=%.1e pf_KL=%.1e | TP2_KL=%.1e mm=%d/%d\n",
+                  ok_lora ? "PASS" : "FAIL", max_kl1, pf_kl1, max_kl2, mm1, mm2);
+      std::printf(" [%s] Embeddings Extraction (mean & last, L2): norm=%.5f/%.5f | 1GPU_vs_TP2 cos=%.6f\n",
+                  ok_emb ? "PASS" : "FAIL", norm_m, norm_l, emb_cos);
+    }
+
+    // ---- Suite 11: Single-Pass Volta `M=17..32` `k_vtq_qp_tc_m32_sm70` Parity & Strict Batch-Invariance ----
+    {
+      const int N_m32 = 131;  // Exercises both 8-row Quadpair tiles (0..127) AND canonical 3-row tail (128..130)!
+      const int K_m32 = 512;
+      const int M_m32 = 32;
+      const int M_m24 = 24;
+      std::mt19937 rng32(7732);
+      std::normal_distribution<float> nd32(0.0f, 0.5f);
+      std::vector<float> w_f32(static_cast<size_t>(N_m32) * K_m32);
+      std::vector<float> x_f32(static_cast<size_t>(M_m32) * K_m32);
+      for (float& v : w_f32) v = nd32(rng32);
+      for (float& v : x_f32) v = nd32(rng32);
+
+      float *dx = nullptr, *dy32 = nullptr, *dy24 = nullptr, *dy16 = nullptr;
+      __half* dx_rot_f16 = nullptr;
+      (void)cudaMalloc(&dx, x_f32.size() * sizeof(float));
+      (void)cudaMalloc(&dx_rot_f16, x_f32.size() * sizeof(__half));
+      (void)cudaMalloc(&dy32, static_cast<size_t>(M_m32) * N_m32 * sizeof(float));
+      (void)cudaMalloc(&dy24, static_cast<size_t>(M_m24) * N_m32 * sizeof(float));
+      (void)cudaMalloc(&dy16, static_cast<size_t>(M_m32) * N_m32 * sizeof(float));
+      (void)cudaMemcpy(dx, x_f32.data(), x_f32.size() * sizeof(float), cudaMemcpyHostToDevice);
+      kern::gpu::launch_quantize_fitq_act(nullptr, dx, K_m32, M_m32, K_m32, nullptr, nullptr, nullptr, dx_rot_f16, /*vtq_r64=*/true);
+
+      const uint32_t m32_types[6] = {64, 65, 66, 67, 68, 69};
+      double min_cos_ref = 1.0;
+      double max_diff_24_32 = 0.0;
+      double min_cos_16_32 = 1.0;
+      for (uint32_t tp : m32_types) {
+        const size_t rb = vx::quant::row_bytes(tp, K_m32);
+        std::vector<uint8_t> w_q(static_cast<size_t>(N_m32) * rb);
+        double sqnr = 0.0;
+        (void)vtq128_encode_f32(device, static_cast<int>(tp), w_f32.data(), (N_m32 * K_m32) / 128, w_q.data(), &sqnr);
+        std::vector<uint8_t> w_qp(w_q.size());
+        kern::vtq_gpu::pack_vtq_qp(tp, w_q.data(), N_m32, rb, w_qp.data(), K_m32 / 128);
+        std::vector<float> y_ref(static_cast<size_t>(M_m32) * N_m32, 0.0f);
+        std::vector<float> rdeq(static_cast<size_t>(K_m32));
+        for (int r = 0; r < N_m32; ++r) {
+          vx::quant::dequant_row(tp, w_q.data() + static_cast<size_t>(r) * rb, K_m32, rdeq.data());
+          for (int m = 0; m < M_m32; ++m) {
+            double acc = 0.0;
+            for (int k = 0; k < K_m32; ++k) acc += static_cast<double>(rdeq[static_cast<size_t>(k)]) * x_f32[static_cast<size_t>(m) * K_m32 + k];
+            y_ref[static_cast<size_t>(m) * N_m32 + r] = static_cast<float>(acc);
+          }
+        }
+        uint8_t* dw_qp = nullptr;
+        (void)cudaMalloc(&dw_qp, w_qp.size() + 64);
+        (void)cudaMemset(dw_qp + w_qp.size(), 0, 64);
+        (void)cudaMemcpy(dw_qp, w_qp.data(), w_qp.size(), cudaMemcpyHostToDevice);
+
+        // Single-pass M=32 (`k_vtq_qp_tc_m32_sm70`) + M=24 (`k_vtq_qp_tc_m32_sm70`) + 2 x M=16 (`k_vtq_qp_tc_m16_sm70`):
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_m32, K_m32, dx, K_m32, nullptr, nullptr, nullptr,
+                                            M_m32, dy32, N_m32, false, false, true, dx_rot_f16, /*force_wmma_fp16=*/true,
+                                            nullptr, 0, /*fitq_sp=*/true);
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_m32, K_m32, dx, K_m32, nullptr, nullptr, nullptr,
+                                            M_m24, dy24, N_m32, false, false, true, dx_rot_f16, /*force_wmma_fp16=*/true,
+                                            nullptr, 0, /*fitq_sp=*/true);
+        for (int off = 0; off < M_m32; off += 16) {
+          kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_m32, K_m32,
+                                              dx + static_cast<size_t>(off) * K_m32, K_m32, nullptr, nullptr, nullptr,
+                                              16, dy16 + static_cast<size_t>(off) * N_m32, N_m32, false, false, true,
+                                              dx_rot_f16 + static_cast<size_t>(off) * K_m32, /*force_wmma_fp16=*/true,
+                                              nullptr, 0, /*fitq_sp=*/true);
+        }
+        std::vector<float> h32(y_ref.size()), h24(static_cast<size_t>(M_m24) * N_m32), h16(y_ref.size());
+        (void)cudaMemcpy(h32.data(), dy32, h32.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h24.data(), dy24, h24.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h16.data(), dy16, h16.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaFree(dw_qp);
+
+        min_cos_ref = std::min(min_cos_ref, cosine_similarity(y_ref, h32));
+        min_cos_16_32 = std::min(min_cos_16_32, cosine_similarity(h16, h32));
+        for (size_t i = 0; i < h24.size(); ++i) {
+          max_diff_24_32 = std::max(max_diff_24_32, static_cast<double>(std::fabs(h24[i] - h32[i])));
+        }
+      }
+      (void)cudaFree(dx); (void)cudaFree(dx_rot_f16);
+      (void)cudaFree(dy32); (void)cudaFree(dy24); (void)cudaFree(dy16);
+      const bool ok_m32 = (min_cos_ref > 0.99999) && (min_cos_16_32 > 0.999999) && (max_diff_24_32 == 0.0);
+      if (!ok_m32) ++failures;
+      std::printf(" [%s] Single-Pass Volta VTQ-QP M=17..32 (all 6 tiers, N=%d): ref_cos=%.7f | m16_vs_m32=%.7f | m24_vs_m32=%.1e\n",
+                  ok_m32 ? "PASS" : "FAIL", N_m32, min_cos_ref, min_cos_16_32, max_diff_24_32);
+    }
+
+    // ---- Suite 12: Multi-Slot Batched Speculative Verification (`evaluate_batch_spec` + `commit_batch_spec`, 1-GPU & TP=2) ----
+    auto run_batch_spec_parity = [&](const char* label, const ref::RawDenseWeights& rw, bool use_tp2) {
+      constexpr int kSlots = 4;
+      const int V = rw.spec.n_vocab;
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po;
+      po.max_context = 256;
+      po.max_slots = kSlots;
+      po.spec_window_m = 32;
+      po.kv_fp8_or_q8 = false;
+      po.drafter_vram_bytes = 0;
+      if (use_tp2) {
+        po.tp_world = 2;
+        po.tp_nvlink = (tp_link_mode != engine::TpLinkMode::Host);
+      }
+      const auto sp = plan::build_split_plan(rw.spec, hw1, po);
+      engine::EngineConfig cfg;
+      cfg.device = device;
+      cfg.max_context = 256;
+      cfg.max_slots = kSlots;
+      cfg.exact_fp32_fitq = true;
+      if (use_tp2) {
+        cfg.tp_devices = {device, tp_peer_device};
+        cfg.tp_link_mode = tp_link_mode;
+        cfg.tp_force_host_link = (tp_link_mode == engine::TpLinkMode::Host);
+      }
+      engine::HybridDenseEngine eng(rw, sp, cfg);
+
+      // Prompts sized around 16-token page boundaries (13, 15, 29, 31) so speculative chains cross KV page boundaries!
+      std::array<std::vector<int32_t>, kSlots> prompts;
+      const std::array<int, kSlots> plens = {13, 15, 29, 31};
+      for (int s = 0; s < kSlots; ++s) {
+        prompts[static_cast<size_t>(s)].resize(static_cast<size_t>(plens[static_cast<size_t>(s)]));
+        for (int i = 0; i < plens[static_cast<size_t>(s)]; ++i) {
+          prompts[static_cast<size_t>(s)][static_cast<size_t>(i)] = static_cast<int32_t>((s * 41 + i * 13 + 7) % V);
+        }
+      }
+
+      // Speculative chains of unequal lengths `K = {8, 6, 4, 2}` (total M = 20 <= 32) and partial accept counts `{5, 1, 4, 2}`:
+      const std::array<int, kSlots> chain_lens = {8, 6, 4, 2};
+      const std::array<int, kSlots> accept_lens = {5, 1, 4, 2};
+      std::array<std::vector<int32_t>, kSlots> chains;
+      std::array<int32_t, kSlots> post_toks = {19, 37, 53, 71};
+      for (int s = 0; s < kSlots; ++s) {
+        chains[static_cast<size_t>(s)].resize(static_cast<size_t>(chain_lens[static_cast<size_t>(s)]));
+        for (int j = 0; j < chain_lens[static_cast<size_t>(s)]; ++j) {
+          chains[static_cast<size_t>(s)][static_cast<size_t>(j)] = static_cast<int32_t>((s * 29 + j * 17 + 11) % V);
+        }
+      }
+
+      // Ground truth: isolated single-slot sequential AR per slot!
+      std::array<std::vector<std::vector<float>>, kSlots> ref_chain_logits;
+      std::array<std::vector<int32_t>, kSlots> ref_chain_am;
+      std::array<std::vector<float>, kSlots> ref_post_logits;
+      std::array<int32_t, kSlots> ref_post_am{};
+      for (int s = 0; s < kSlots; ++s) {
+        eng.reset_all_kv();
+        (void)eng.prefill_slot(0, prompts[static_cast<size_t>(s)], nullptr);
+        ref_chain_logits[static_cast<size_t>(s)].resize(static_cast<size_t>(chain_lens[static_cast<size_t>(s)]));
+        ref_chain_am[static_cast<size_t>(s)].resize(static_cast<size_t>(chain_lens[static_cast<size_t>(s)]));
+        for (int j = 0; j < chain_lens[static_cast<size_t>(s)]; ++j) {
+          ref_chain_logits[static_cast<size_t>(s)][static_cast<size_t>(j)].resize(static_cast<size_t>(V));
+          ref_chain_am[static_cast<size_t>(s)][static_cast<size_t>(j)] = eng.decode_one(
+              chains[static_cast<size_t>(s)][static_cast<size_t>(j)],
+              ref_chain_logits[static_cast<size_t>(s)][static_cast<size_t>(j)].data());
+        }
+        // Truncate back to `plens[s] + accept_lens[s]` and run post-commit follow-up token:
+        eng.reset_all_kv();
+        (void)eng.prefill_slot(0, prompts[static_cast<size_t>(s)], nullptr);
+        for (int j = 0; j < accept_lens[static_cast<size_t>(s)]; ++j) {
+          (void)eng.decode_one(chains[static_cast<size_t>(s)][static_cast<size_t>(j)], nullptr);
+        }
+        ref_post_logits[static_cast<size_t>(s)].resize(static_cast<size_t>(V));
+        ref_post_am[static_cast<size_t>(s)] = eng.decode_one(post_toks[static_cast<size_t>(s)],
+                                                             ref_post_logits[static_cast<size_t>(s)].data());
+      }
+
+      // Multi-slot batched spec evaluate + partial commit + post-commit decode_batch!
+      eng.reset_all_kv();
+      for (int s = 0; s < kSlots; ++s) {
+        (void)eng.prefill_slot(s, prompts[static_cast<size_t>(s)], nullptr);
+      }
+      int M_tot = 0;
+      std::vector<engine::BatchSpecItem> sitems;
+      for (int s = 0; s < kSlots; ++s) {
+        sitems.push_back(engine::BatchSpecItem{
+            s, chains[static_cast<size_t>(s)].data(), chain_lens[static_cast<size_t>(s)]});
+        M_tot += chain_lens[static_cast<size_t>(s)];
+      }
+      std::vector<int32_t> got_am(static_cast<size_t>(M_tot), 0);
+      std::vector<float> got_l(static_cast<size_t>(M_tot) * static_cast<size_t>(V), 0.0f);
+      eng.evaluate_batch_spec(sitems, got_am.data(), got_l.data(), nullptr, /*capture_taps=*/false);
+
+      double max_spec_kl = 0.0;
+      int am_mm = 0;
+      int off = 0;
+      for (int s = 0; s < kSlots; ++s) {
+        for (int j = 0; j < chain_lens[static_cast<size_t>(s)]; ++j) {
+          const float* gl = got_l.data() + static_cast<size_t>(off + j) * static_cast<size_t>(V);
+          max_spec_kl = std::max(max_spec_kl, kl_divergence_logits(
+                                                  ref_chain_logits[static_cast<size_t>(s)][static_cast<size_t>(j)].data(), gl, V));
+          if (got_am[static_cast<size_t>(off + j)] != ref_chain_am[static_cast<size_t>(s)][static_cast<size_t>(j)]) ++am_mm;
+        }
+        off += chain_lens[static_cast<size_t>(s)];
+      }
+
+      std::vector<engine::BatchSpecCommit> commits;
+      for (int s = 0; s < kSlots; ++s) {
+        commits.push_back(engine::BatchSpecCommit{
+            s, chains[static_cast<size_t>(s)].data(), accept_lens[static_cast<size_t>(s)]});
+      }
+      eng.commit_batch_spec(commits);
+
+      // Verify exact post-commit seq_lens and page-leak-free follow-up decode_batch!
+      bool lens_ok = true;
+      for (int s = 0; s < kSlots; ++s) {
+        if (eng.seq_len_slot(s) != plens[static_cast<size_t>(s)] + accept_lens[static_cast<size_t>(s)]) lens_ok = false;
+      }
+      std::vector<engine::BatchDecodeItem> pitems;
+      for (int s = 0; s < kSlots; ++s) pitems.push_back(engine::BatchDecodeItem{s, post_toks[static_cast<size_t>(s)]});
+      std::vector<int32_t> p_am(kSlots, 0);
+      std::vector<float> p_l(static_cast<size_t>(kSlots) * static_cast<size_t>(V), 0.0f);
+      eng.decode_batch(pitems, p_am.data(), p_l.data());
+
+      double max_post_kl = 0.0;
+      for (int s = 0; s < kSlots; ++s) {
+        max_post_kl = std::max(max_post_kl, kl_divergence_logits(
+                                                ref_post_logits[static_cast<size_t>(s)].data(),
+                                                p_l.data() + static_cast<size_t>(s) * static_cast<size_t>(V), V));
+        if (p_am[static_cast<size_t>(s)] != ref_post_am[static_cast<size_t>(s)]) ++am_mm;
+      }
+      const bool ok = lens_ok && (max_spec_kl < 1e-6) && (max_post_kl < 1e-6) && (am_mm == 0);
+      if (!ok) ++failures;
+      std::printf(" [%s] Multi-Slot Batched Spec (%s, M=%d, 4 slots) %-14s | spec_KL=%.1e post_KL=%.1e am_mm=%d\n",
+                  ok ? "PASS" : "FAIL", use_tp2 ? "TP=2" : "1-GPU", M_tot, label, max_spec_kl, max_post_kl, am_mm);
+    };
+    run_batch_spec_parity("Muse-VTQ_T4", rw_ms_muse, /*use_tp2=*/false);
+    run_batch_spec_parity("Gemma4-SWA", rw_ms_gemma, /*use_tp2=*/false);
+    if (tp_peer_device >= 0) {
+      run_batch_spec_parity("Muse-VTQ_T4", rw_ms_muse, /*use_tp2=*/true);
+      run_batch_spec_parity("Gemma4-SWA", rw_ms_gemma, /*use_tp2=*/true);
+    }
   }
 
   std::printf("================================================================================\n");

@@ -84,40 +84,68 @@ struct DFlashProposal {
   float step2_rank_prob[kStep2TopK] = {};
 };
 
+struct BatchTapIngestItem {
+  int32_t slot_id = 0;  // DFlash KV slot in [0, max_slots())
+  int32_t tap_row = 0;  // Source row index inside target engine's d_tap_bf16
+  int32_t pos = 0;      // Sequence position to write into DFlash KV
+};
+
+struct BatchDraftItem {
+  int32_t slot_id = 0;      // DFlash KV slot in [0, max_slots())
+  int32_t root_token = 0;   // Root accepted token at position committed_len_slot(slot_id)
+  int32_t verify_size = 2;  // Total block length in [2, block_size()] (drafts verify_size - 1 tokens)
+  float temperature = 0.0f;
+  uint64_t rng_seed = 0;
+};
+
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
 bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf);
-uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
+uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
+uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1, int max_slots = 1);
 
 class DFlashDrafter {
  public:
   DFlashDrafter(const vx::gguf::ModelFiles& mf,
                 engine::HybridDenseEngine& target,
                 int device = 0,
-                int max_context = 4096);
+                int max_context = 4096,
+                int max_slots = 1);
   ~DFlashDrafter();
   DFlashDrafter(const DFlashDrafter&) = delete;
   DFlashDrafter& operator=(const DFlashDrafter&) = delete;
 
   const DFlashSpec& spec() const;
   int tp_world() const;
+  int max_slots() const;
   int block_size() const;
   bool has_candidate_selector() const;
   int selector_top_k() const;
   int committed_len() const;
+  int committed_len_slot(int slot_id) const;
   double total_draft_ms() const;
   double last_propose_ms() const;
   uint64_t draft_calls() const;
 
   void reset_kv();
+  void reset_kv_slot(int slot_id);
+  void reset_all_kv();
   void truncate_kv(int new_len);
+  void truncate_kv_slot(int slot_id, int new_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
+  void copy_kv_prefix_slot(int dst_slot, int src_slot, int num_tokens);
 
   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
+  void ingest_contiguous_taps_slot(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
 
   void ingest_indexed_taps(const uint16_t* d_taps_bf16,
                            std::span<const int32_t> row_indices,
                            int start_pos,
                            bool sync_after = true);
+
+  // Ingests up to `kMaxSpecWindow` (32) verified target taps spanning multiple concurrent slots in ONE GPU/TP=2 pass.
+  void ingest_batch_taps(const uint16_t* d_taps_bf16,
+                         std::span<const BatchTapIngestItem> items,
+                         bool sync_after = true);
 
   void sync_stream();
 
@@ -135,6 +163,15 @@ class DFlashDrafter {
                      float* sparse_cand_probs_out = nullptr,
                      DFlashProposal* proposal_out = nullptr,
                      int max_draft_out = 0);
+
+  // Multi-Slot Batched DFlash-2 Proposal (`sum(verify_size) <= kMaxSpecWindow = 32`):
+  // Runs ALL concurrent slots in ONE single 5-layer CUDA-Graphed DFlash-2 forward pass + grid-B parallel selector!
+  // Writes concatenated drafted tokens (`sum(verify_size - 1)`) to `draft_tokens_out`, and optional
+  // `[sum(verify_size - 1), selector_top_k]` candidate IDs / softmax probs for lossless T > 0 verification.
+  void propose_batch(std::span<const BatchDraftItem> reqs,
+                     int32_t* draft_tokens_out,
+                     int32_t* sparse_cand_ids_out = nullptr,
+                     float* sparse_cand_probs_out = nullptr);
 
  private:
   struct Impl;

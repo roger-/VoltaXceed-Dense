@@ -12,6 +12,19 @@
 #include "core/error.h"
 #include "platform/platform.h"
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <winhttp.h>
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
@@ -178,7 +191,679 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   return img;
 }
 
-std::vector<uint8_t> load_image_bytes_from_source(std::string_view src, bool allow_local_files) {
+namespace {
+
+bool is_ssrf_safe_ipv4_bytes(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+  (void)d;
+  if (a == 0) return false;                              // 0.0.0.0/8 unspecified
+  if (a == 10) return false;                             // 10.0.0.0/8 private
+  if (a == 100 && (b >= 64 && b <= 127)) return false;   // 100.64.0.0/10 CGNAT
+  if (a == 127) return false;                            // 127.0.0.0/8 loopback
+  if (a == 169 && b == 254) return false;                // 169.254.0.0/16 link-local / cloud metadata IMDS
+  if (a == 172 && (b >= 16 && b <= 31)) return false;    // 172.16.0.0/12 private
+  if (a == 192 && b == 0 && c == 0) return false;        // 192.0.0.0/24 IETF protocol
+  if (a == 192 && b == 0 && c == 2) return false;        // 192.0.2.0/24 TEST-NET-1
+  if (a == 192 && b == 168) return false;                // 192.168.0.0/16 private
+  if (a == 198 && (b == 18 || b == 19)) return false;    // 198.18.0.0/15 benchmarking
+  if (a == 198 && b == 51 && c == 100) return false;     // 198.51.100.0/24 TEST-NET-2
+  if (a == 203 && b == 0 && c == 113) return false;      // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return false;                            // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return true;
+}
+
+bool parse_ipv4_strict(std::string_view s, std::array<uint8_t, 4>& out) {
+  size_t pos = 0;
+  for (int part = 0; part < 4; ++part) {
+    if (pos >= s.size()) return false;
+    const size_t dot = s.find('.', pos);
+    const std::string_view seg = (dot == std::string_view::npos) ? s.substr(pos) : s.substr(pos, dot - pos);
+    if (part < 3 && dot == std::string_view::npos) return false;
+    if (part == 3 && dot != std::string_view::npos) return false;
+    if (seg.empty() || seg.size() > 3) return false;
+    if (seg.size() > 1 && seg[0] == '0') return false;
+    int val = 0;
+    for (char ch : seg) {
+      if (ch < '0' || ch > '9') return false;
+      val = val * 10 + (ch - '0');
+    }
+    if (val < 0 || val > 255) return false;
+    out[static_cast<size_t>(part)] = static_cast<uint8_t>(val);
+    pos = dot + 1;
+  }
+  return true;
+}
+
+bool parse_ipv6_strict(std::string_view s, std::array<uint8_t, 16>& out) {
+  out.fill(0);
+  if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+    s = s.substr(1, s.size() - 2);
+  }
+  const size_t pct = s.find('%');
+  if (pct != std::string_view::npos) s = s.substr(0, pct);
+  if (s.empty()) return false;
+
+  std::vector<uint16_t> left;
+  std::vector<uint16_t> right;
+  bool seen_double_colon = false;
+  size_t pos = 0;
+  if (s.starts_with("::")) {
+    seen_double_colon = true;
+    pos = 2;
+    if (pos == s.size()) return true;  // "::"
+  }
+
+  while (pos < s.size()) {
+    const size_t colon = s.find(':', pos);
+    const std::string_view seg = (colon == std::string_view::npos) ? s.substr(pos) : s.substr(pos, colon - pos);
+    if (seg.empty()) return false;
+    if (seg.find('.') != std::string_view::npos) {
+      if (colon != std::string_view::npos) return false;
+      std::array<uint8_t, 4> v4{};
+      if (!parse_ipv4_strict(seg, v4)) return false;
+      auto& dst = seen_double_colon ? right : left;
+      dst.push_back(static_cast<uint16_t>((static_cast<uint16_t>(v4[0]) << 8) | v4[1]));
+      dst.push_back(static_cast<uint16_t>((static_cast<uint16_t>(v4[2]) << 8) | v4[3]));
+      break;
+    }
+    if (seg.size() > 4) return false;
+    uint16_t v = 0;
+    for (char ch : seg) {
+      uint16_t d = 0;
+      if (ch >= '0' && ch <= '9') d = static_cast<uint16_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') d = static_cast<uint16_t>(10 + (ch - 'a'));
+      else if (ch >= 'A' && ch <= 'F') d = static_cast<uint16_t>(10 + (ch - 'A'));
+      else return false;
+      v = static_cast<uint16_t>((v << 4) | d);
+    }
+    (seen_double_colon ? right : left).push_back(v);
+    if (colon == std::string_view::npos) break;
+    pos = colon + 1;
+    if (pos < s.size() && s[pos] == ':') {
+      if (seen_double_colon) return false;
+      seen_double_colon = true;
+      ++pos;
+      if (pos == s.size()) break;
+    } else if (pos == s.size()) {
+      return false;
+    }
+  }
+
+  if (seen_double_colon) {
+    if (left.size() + right.size() >= 8) return false;
+    const size_t zeros = 8 - left.size() - right.size();
+    size_t idx = 0;
+    for (uint16_t w : left) {
+      out[idx * 2] = static_cast<uint8_t>(w >> 8);
+      out[idx * 2 + 1] = static_cast<uint8_t>(w & 0xFFu);
+      ++idx;
+    }
+    idx += zeros;
+    for (uint16_t w : right) {
+      out[idx * 2] = static_cast<uint8_t>(w >> 8);
+      out[idx * 2 + 1] = static_cast<uint8_t>(w & 0xFFu);
+      ++idx;
+    }
+    return true;
+  }
+  if (left.size() != 8) return false;
+  for (size_t i = 0; i < 8; ++i) {
+    out[i * 2] = static_cast<uint8_t>(left[i] >> 8);
+    out[i * 2 + 1] = static_cast<uint8_t>(left[i] & 0xFFu);
+  }
+  return true;
+}
+
+bool is_ssrf_safe_ipv6_bytes(const std::array<uint8_t, 16>& b) {
+  bool all_zero = true;
+  for (int i = 0; i < 15; ++i) {
+    if (b[static_cast<size_t>(i)] != 0) { all_zero = false; break; }
+  }
+  if (all_zero && (b[15] == 0 || b[15] == 1)) return false;  // :: unspecified or ::1 loopback
+  // IPv4-mapped `::ffff:a.b.c.d`
+  bool v4_mapped = true;
+  for (int i = 0; i < 10; ++i) {
+    if (b[static_cast<size_t>(i)] != 0) { v4_mapped = false; break; }
+  }
+  if (v4_mapped && b[10] == 0xFFu && b[11] == 0xFFu) {
+    return is_ssrf_safe_ipv4_bytes(b[12], b[13], b[14], b[15]);
+  }
+  // NAT64 well-known prefix `64:ff9b::/96`
+  if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B &&
+      b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0) {
+    return is_ssrf_safe_ipv4_bytes(b[12], b[13], b[14], b[15]);
+  }
+  if ((b[0] & 0xFEu) == 0xFCu) return false;                           // fc00::/7 ULA private
+  if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return false;          // fe80::/10 link-local
+  if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return false;          // fec0::/10 deprecated site-local
+  if (b[0] == 0xFFu) return false;                                     // ff00::/8 multicast
+  if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return false;  // 2001:db8::/32 documentation
+  return true;
+}
+
+std::string ascii_lower_str(std::string_view sv) {
+  std::string out(sv);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+std::string resolve_and_verify_public_ip(const std::string& host, uint16_t port) {
+#if defined(_WIN32)
+  static bool wsa_ok = []() {
+    WSADATA wsa{};
+    return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+  }();
+  (void)wsa_ok;
+#endif
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  const std::string port_s = std::to_string(port);
+  if (::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) {
+    vx::fail("vision: DNS resolution failed for remote image host '{}'", host);
+  }
+  struct AddrGuard {
+    addrinfo* p;
+    ~AddrGuard() { if (p) ::freeaddrinfo(p); }
+  } guard{res};
+
+  std::string first_safe_ip;
+  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+    char ip_buf[INET6_ADDRSTRLEN] = {};
+    if (ai->ai_family == AF_INET) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(ai->ai_addr);
+      const auto* bytes = reinterpret_cast<const uint8_t*>(&sin->sin_addr);
+      if (!is_ssrf_safe_ipv4_bytes(bytes[0], bytes[1], bytes[2], bytes[3])) {
+        vx::fail("vision: remote image URL blocked by SSRF guard (resolved to non-public IPv4)");
+      }
+      if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf)) && first_safe_ip.empty()) {
+        first_safe_ip = ip_buf;
+      }
+    } else if (ai->ai_family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ai->ai_addr);
+      std::array<uint8_t, 16> b{};
+      std::memcpy(b.data(), &sin6->sin6_addr, 16);
+      if (!is_ssrf_safe_ipv6_bytes(b)) {
+        vx::fail("vision: remote image URL blocked by SSRF guard (resolved to non-public IPv6)");
+      }
+      if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf)) && first_safe_ip.empty()) {
+        first_safe_ip = ip_buf;
+      }
+    }
+  }
+  if (first_safe_ip.empty()) {
+    vx::fail("vision: DNS returned no usable public IP for '{}'", host);
+  }
+  return first_safe_ip;
+}
+
+std::vector<uint8_t> fetch_remote_image_once(const std::string& full_url,
+                                             const std::string& host,
+                                             uint16_t port,
+                                             const std::string& path,
+                                             bool is_https,
+                                             const std::string& resolved_ip,
+                                             std::string& redirect_url_out) {
+  redirect_url_out.clear();
+#if defined(_WIN32)
+  (void)full_url;
+  (void)resolved_ip;
+  auto utf8_to_wide = [](std::string_view s) -> std::wstring {
+    if (s.empty()) return {};
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+  };
+  auto wide_to_utf8 = [](const std::wstring& w) -> std::string {
+    if (w.empty()) return {};
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+  };
+
+  struct HGuard {
+    HINTERNET h = nullptr;
+    ~HGuard() { if (h) ::WinHttpCloseHandle(h); }
+  };
+  HGuard hSession{::WinHttpOpen(L"VoltaXceed-Dense/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+  if (!hSession.h) vx::fail("vision: WinHttpOpen failed");
+  ::WinHttpSetTimeouts(hSession.h, 15000, 15000, 15000, 15000);
+
+  const std::wstring whost = utf8_to_wide(host);
+  const std::wstring wpath = utf8_to_wide(path);
+  HGuard hConnect{::WinHttpConnect(hSession.h, whost.c_str(), static_cast<INTERNET_PORT>(port), 0)};
+  if (!hConnect.h) vx::fail("vision: WinHttpConnect failed for '{}'", host);
+
+  const DWORD req_flags = is_https ? WINHTTP_FLAG_SECURE : 0;
+  HGuard hRequest{::WinHttpOpenRequest(hConnect.h, L"GET", wpath.c_str(), nullptr,
+                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags)};
+  if (!hRequest.h) vx::fail("vision: WinHttpOpenRequest failed");
+
+  DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+  ::WinHttpSetOption(hRequest.h, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
+
+  if (!::WinHttpSendRequest(hRequest.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+      !::WinHttpReceiveResponse(hRequest.h, nullptr)) {
+    vx::fail("vision: remote image HTTP request failed (WinHTTP error {})", static_cast<unsigned>(::GetLastError()));
+  }
+
+  DWORD status_code = 0;
+  DWORD sc_len = sizeof(status_code);
+  ::WinHttpQueryHeaders(hRequest.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sc_len, WINHTTP_NO_HEADER_INDEX);
+  if (status_code >= 300 && status_code < 400) {
+    DWORD loc_bytes = 0;
+    ::WinHttpQueryHeaders(hRequest.h, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                          WINHTTP_NO_OUTPUT_BUFFER, &loc_bytes, WINHTTP_NO_HEADER_INDEX);
+    if (loc_bytes > 0 && loc_bytes < 16384) {
+      std::wstring wloc(loc_bytes / sizeof(wchar_t), L'\0');
+      if (::WinHttpQueryHeaders(hRequest.h, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                wloc.data(), &loc_bytes, WINHTTP_NO_HEADER_INDEX)) {
+        while (!wloc.empty() && wloc.back() == L'\0') wloc.pop_back();
+        redirect_url_out = wide_to_utf8(wloc);
+        return {};
+      }
+    }
+    vx::fail("vision: remote image redirect missing Location header (HTTP {})", static_cast<unsigned>(status_code));
+  }
+  if (status_code != 200) {
+    vx::fail("vision: remote image fetch returned HTTP {}", static_cast<unsigned>(status_code));
+  }
+
+  std::vector<uint8_t> out;
+  while (true) {
+    DWORD avail = 0;
+    if (!::WinHttpQueryDataAvailable(hRequest.h, &avail)) {
+      vx::fail("vision: WinHttpQueryDataAvailable failed");
+    }
+    if (avail == 0) break;
+    if (out.size() + static_cast<size_t>(avail) > kMaxImagePayloadBytes) {
+      vx::fail("vision: remote image exceeds {} MiB limit",
+               static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
+    }
+    const size_t old_sz = out.size();
+    out.resize(old_sz + static_cast<size_t>(avail));
+    DWORD got = 0;
+    if (!::WinHttpReadData(hRequest.h, out.data() + old_sz, avail, &got)) {
+      vx::fail("vision: WinHttpReadData failed");
+    }
+    out.resize(old_sz + static_cast<size_t>(got));
+    if (got == 0) break;
+  }
+  return out;
+#else
+  // Prefer dynamically loaded `libcurl.so.4` (supports HTTPS/TLS + pinned `CURLOPT_RESOLVE` anti-DNS-rebinding!).
+  static void* curl_lib = []() -> void* {
+    void* h = ::dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = ::dlopen("libcurl.so", RTLD_LAZY | RTLD_LOCAL);
+    return h;
+  }();
+
+  if (curl_lib) {
+    using CurlEasyInit = void* (*)();
+    using CurlEasyCleanup = void (*)(void*);
+    using CurlEasySetopt = int (*)(void*, int, ...);
+    using CurlEasyPerform = int (*)(void*);
+    using CurlEasyGetinfo = int (*)(void*, int, ...);
+    using CurlSlistAppend = void* (*)(void*, const char*);
+    using CurlSlistFree = void (*)(void*);
+    auto fn_init = reinterpret_cast<CurlEasyInit>(::dlsym(curl_lib, "curl_easy_init"));
+    auto fn_cleanup = reinterpret_cast<CurlEasyCleanup>(::dlsym(curl_lib, "curl_easy_cleanup"));
+    auto fn_setopt = reinterpret_cast<CurlEasySetopt>(::dlsym(curl_lib, "curl_easy_setopt"));
+    auto fn_perform = reinterpret_cast<CurlEasyPerform>(::dlsym(curl_lib, "curl_easy_perform"));
+    auto fn_getinfo = reinterpret_cast<CurlEasyGetinfo>(::dlsym(curl_lib, "curl_easy_getinfo"));
+    auto fn_slist_append = reinterpret_cast<CurlSlistAppend>(::dlsym(curl_lib, "curl_slist_append"));
+    auto fn_slist_free = reinterpret_cast<CurlSlistFree>(::dlsym(curl_lib, "curl_slist_free_all"));
+
+    if (fn_init && fn_cleanup && fn_setopt && fn_perform && fn_getinfo) {
+      void* curl = fn_init();
+      if (!curl) vx::fail("vision: curl_easy_init failed");
+      void* resolve_list = nullptr;
+      struct CurlGuard {
+        void* c;
+        CurlEasyCleanup clean;
+        void** slist;
+        CurlSlistFree sfree;
+        ~CurlGuard() {
+          if (c && clean) clean(c);
+          if (slist && *slist && sfree) sfree(*slist);
+        }
+      } guard{curl, fn_cleanup, &resolve_list, fn_slist_free};
+
+      struct WriteCtx {
+        std::vector<uint8_t> buf;
+        bool too_large = false;
+      } wctx;
+      auto write_cb = +[](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
+        auto* ctx = static_cast<WriteCtx*>(userdata);
+        const size_t total = size * nmemb;
+        if (ctx->buf.size() + total > kMaxImagePayloadBytes) {
+          ctx->too_large = true;
+          return 0;
+        }
+        ctx->buf.insert(ctx->buf.end(), reinterpret_cast<const uint8_t*>(ptr),
+                        reinterpret_cast<const uint8_t*>(ptr) + total);
+        return total;
+      };
+
+      constexpr int kOptUrl = 10002;
+      constexpr int kOptWriteFn = 20011;
+      constexpr int kOptWriteData = 10001;
+      constexpr int kOptFollowLoc = 52;
+      constexpr int kOptTimeout = 13;
+      constexpr int kOptConnectTimeout = 78;
+      constexpr int kOptNoSignal = 99;
+      constexpr int kOptUserAgent = 10018;
+      constexpr int kOptResolve = 10203;
+      constexpr int kInfoResponseCode = 0x200002;
+      constexpr int kInfoRedirectUrl = 0x10001f;
+
+      fn_setopt(curl, kOptUrl, full_url.c_str());
+      fn_setopt(curl, kOptWriteFn, write_cb);
+      fn_setopt(curl, kOptWriteData, &wctx);
+      fn_setopt(curl, kOptFollowLoc, 0L);
+      fn_setopt(curl, kOptTimeout, 15L);
+      fn_setopt(curl, kOptConnectTimeout, 10L);
+      fn_setopt(curl, kOptNoSignal, 1L);
+      fn_setopt(curl, kOptUserAgent, "VoltaXceed-Dense/0.1");
+      if (fn_slist_append && fn_slist_free && !resolved_ip.empty()) {
+        const std::string resolve_entry = host + ":" + std::to_string(port) + ":" + resolved_ip;
+        resolve_list = fn_slist_append(nullptr, resolve_entry.c_str());
+        if (resolve_list) fn_setopt(curl, kOptResolve, resolve_list);
+      }
+
+      const int rc = fn_perform(curl);
+      if (wctx.too_large) {
+        vx::fail("vision: remote image exceeds {} MiB limit",
+                 static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
+      }
+      if (rc != 0) {
+        vx::fail("vision: libcurl failed fetching remote image (code={})", rc);
+      }
+      long status_code = 0;
+      fn_getinfo(curl, kInfoResponseCode, &status_code);
+      if (status_code >= 300 && status_code < 400) {
+        char* redir = nullptr;
+        if (fn_getinfo(curl, kInfoRedirectUrl, &redir) == 0 && redir && redir[0] != '\0') {
+          redirect_url_out = redir;
+          return {};
+        }
+        vx::fail("vision: remote image redirect missing Location (HTTP {})", status_code);
+      }
+      if (status_code != 200) {
+        vx::fail("vision: remote image fetch returned HTTP {}", status_code);
+      }
+      return std::move(wctx.buf);
+    }
+  }
+
+  // Fallback when `libcurl.so.4` is unavailable: POSIX TCP HTTP/1.1 client (HTTP only).
+  if (is_https) {
+    vx::fail("vision: HTTPS image fetch on Linux requires libcurl.so.4");
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_NUMERICHOST;
+  addrinfo* res = nullptr;
+  const std::string port_s = std::to_string(port);
+  if (::getaddrinfo(resolved_ip.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) {
+    vx::fail("vision: failed to prepare socket for '{}'", resolved_ip);
+  }
+  const int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  if (fd < 0) {
+    ::freeaddrinfo(res);
+    vx::fail("vision: socket() failed for remote image fetch");
+  }
+  timeval tv{};
+  tv.tv_sec = 15;
+  tv.tv_usec = 0;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  const int crc = ::connect(fd, res->ai_addr, res->ai_addrlen);
+  ::freeaddrinfo(res);
+  if (crc != 0) {
+    ::close(fd);
+    vx::fail("vision: TCP connect failed for '{}:{}'", host, port);
+  }
+
+  const std::string req_str =
+      "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: VoltaXceed-Dense/0.1\r\nConnection: close\r\n\r\n";
+  size_t sent = 0;
+  while (sent < req_str.size()) {
+    const ssize_t n = ::send(fd, req_str.data() + sent, req_str.size() - sent, MSG_NOSIGNAL);
+    if (n <= 0) {
+      ::close(fd);
+      vx::fail("vision: failed sending HTTP request to '{}'", host);
+    }
+    sent += static_cast<size_t>(n);
+  }
+
+  std::string raw;
+  char buf[8192];
+  while (true) {
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n == 0) break;
+    if (n < 0) {
+      ::close(fd);
+      vx::fail("vision: timeout or read error fetching remote image from '{}'", host);
+    }
+    if (raw.size() + static_cast<size_t>(n) > kMaxImagePayloadBytes + 65536u) {
+      ::close(fd);
+      vx::fail("vision: remote image exceeds {} MiB limit",
+               static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
+    }
+    raw.append(buf, static_cast<size_t>(n));
+  }
+  ::close(fd);
+
+  const size_t sep = raw.find("\r\n\r\n");
+  if (sep == std::string::npos) vx::fail("vision: malformed HTTP response from '{}'", host);
+  const std::string_view hdrs(raw.data(), sep);
+  const size_t nl = hdrs.find("\r\n");
+  const std::string_view status_line = (nl == std::string_view::npos) ? hdrs : hdrs.substr(0, nl);
+  const size_t sp = status_line.find(' ');
+  const int status_code = (sp != std::string_view::npos) ? std::atoi(std::string(status_line.substr(sp + 1)).c_str()) : 0;
+  if (status_code >= 300 && status_code < 400) {
+    const std::string low_hdrs = ascii_lower_str(hdrs);
+    const size_t lp = low_hdrs.find("\r\nlocation:");
+    if (lp != std::string::npos) {
+      size_t v0 = lp + 11;
+      while (v0 < hdrs.size() && (hdrs[v0] == ' ' || hdrs[v0] == '\t')) ++v0;
+      const size_t v1 = hdrs.find("\r\n", v0);
+      redirect_url_out = std::string(hdrs.substr(v0, (v1 == std::string_view::npos) ? std::string_view::npos : (v1 - v0)));
+      return {};
+    }
+    vx::fail("vision: remote HTTP redirect missing Location");
+  }
+  if (status_code != 200) {
+    vx::fail("vision: remote image fetch returned HTTP {}", status_code);
+  }
+  const std::string_view body(raw.data() + sep + 4, raw.size() - sep - 4);
+  if (body.size() > kMaxImagePayloadBytes) {
+    vx::fail("vision: remote image exceeds {} MiB limit",
+             static_cast<unsigned long long>(kMaxImagePayloadBytes >> 20));
+  }
+  return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(body.data()),
+                              reinterpret_cast<const uint8_t*>(body.data()) + body.size());
+#endif
+}
+
+std::vector<uint8_t> fetch_remote_image_bytes(std::string_view initial_url) {
+  std::string cur_url(initial_url);
+  for (int hop = 0; hop <= 3; ++hop) {
+    std::string host, path, err;
+    uint16_t port = 0;
+    bool is_https = false;
+    if (!validate_remote_image_url(cur_url, host, port, path, is_https, err)) {
+      vx::fail("vision: {}", err);
+    }
+    const std::string resolved_ip = resolve_and_verify_public_ip(host, port);
+    std::string redir;
+    auto data = fetch_remote_image_once(cur_url, host, port, path, is_https, resolved_ip, redir);
+    if (redir.empty()) return data;
+    if (redir.starts_with("/")) {
+      cur_url = (is_https ? "https://" : "http://") + host + ":" + std::to_string(port) + redir;
+    } else {
+      cur_url = std::move(redir);
+    }
+  }
+  vx::fail("vision: too many redirects while fetching remote image URL");
+}
+
+}  // namespace
+
+bool is_ssrf_safe_ip_string(std::string_view ip) {
+  while (!ip.empty() && (ip.front() == ' ' || ip.front() == '\t')) ip.remove_prefix(1);
+  while (!ip.empty() && (ip.back() == ' ' || ip.back() == '\t')) ip.remove_suffix(1);
+  if (ip.empty()) return false;
+  std::array<uint8_t, 4> v4{};
+  if (parse_ipv4_strict(ip, v4)) {
+    return is_ssrf_safe_ipv4_bytes(v4[0], v4[1], v4[2], v4[3]);
+  }
+  std::array<uint8_t, 16> v6{};
+  if (parse_ipv6_strict(ip, v6)) {
+    return is_ssrf_safe_ipv6_bytes(v6);
+  }
+  return false;
+}
+
+bool validate_remote_image_url(std::string_view url,
+                               std::string& host_out,
+                               uint16_t& port_out,
+                               std::string& path_out,
+                               bool& is_https_out,
+                               std::string& err_out) {
+  host_out.clear();
+  port_out = 0;
+  path_out = "/";
+  is_https_out = false;
+  err_out.clear();
+
+  for (unsigned char ch : url) {
+    if (ch < 0x21 || ch == 0x7F) {
+      err_out = "remote image URL contains control or whitespace characters";
+      return false;
+    }
+  }
+  const std::string low = ascii_lower_str(url);
+  size_t off = 0;
+  if (low.starts_with("https://")) {
+    is_https_out = true;
+    port_out = 443;
+    off = 8;
+  } else if (low.starts_with("http://")) {
+    is_https_out = false;
+    port_out = 80;
+    off = 7;
+  } else {
+    err_out = "remote image URL must start with http:// or https://";
+    return false;
+  }
+
+  const size_t slash = url.find('/', off);
+  const size_t qmark = url.find('?', off);
+  const size_t auth_end = std::min(slash, qmark);
+  const std::string_view authority = (auth_end == std::string_view::npos) ? url.substr(off) : url.substr(off, auth_end - off);
+  if (authority.empty()) {
+    err_out = "remote image URL missing host";
+    return false;
+  }
+  if (authority.find('@') != std::string_view::npos) {
+    err_out = "remote image URL must not contain userinfo credentials";
+    return false;
+  }
+  if (auth_end != std::string_view::npos) {
+    const std::string_view rest = url.substr(auth_end);
+    const size_t hash = rest.find('#');
+    const std::string_view cleaned = (hash == std::string_view::npos) ? rest : rest.substr(0, hash);
+    path_out = cleaned.starts_with("/") ? std::string(cleaned) : ("/" + std::string(cleaned));
+  }
+
+  std::string_view host_sv = authority;
+  std::string_view port_sv;
+  if (authority.front() == '[') {
+    const size_t rb = authority.find(']');
+    if (rb == std::string_view::npos) {
+      err_out = "malformed IPv6 host in remote image URL";
+      return false;
+    }
+    host_sv = authority.substr(1, rb - 1);
+    if (rb + 1 < authority.size()) {
+      if (authority[rb + 1] != ':') {
+        err_out = "malformed port after IPv6 host";
+        return false;
+      }
+      port_sv = authority.substr(rb + 2);
+    }
+  } else {
+    const size_t colon = authority.rfind(':');
+    if (colon != std::string_view::npos) {
+      host_sv = authority.substr(0, colon);
+      port_sv = authority.substr(colon + 1);
+    }
+  }
+
+  if (host_sv.empty()) {
+    err_out = "remote image URL has empty host";
+    return false;
+  }
+  if (!port_sv.empty()) {
+    int p = 0;
+    for (char c : port_sv) {
+      if (c < '0' || c > '9') {
+        err_out = "invalid port in remote image URL";
+        return false;
+      }
+      p = p * 10 + (c - '0');
+      if (p > 65535) {
+        err_out = "port out of range in remote image URL";
+        return false;
+      }
+    }
+    if (p <= 0) {
+      err_out = "port out of range in remote image URL";
+      return false;
+    }
+    port_out = static_cast<uint16_t>(p);
+  }
+
+  const std::string low_host = ascii_lower_str(host_sv);
+  if (low_host == "localhost" || low_host.ends_with(".localhost") ||
+      low_host.ends_with(".local") || low_host.ends_with(".internal")) {
+    err_out = "remote image URL blocked by SSRF guard (local/internal hostname)";
+    return false;
+  }
+
+  // If host is a literal IPv4/IPv6 address, enforce public-IP check immediately.
+  std::array<uint8_t, 4> v4{};
+  std::array<uint8_t, 16> v6{};
+  if (parse_ipv4_strict(host_sv, v4)) {
+    if (!is_ssrf_safe_ipv4_bytes(v4[0], v4[1], v4[2], v4[3])) {
+      err_out = "remote image URL blocked by SSRF guard (private/loopback IPv4)";
+      return false;
+    }
+  } else if (parse_ipv6_strict(host_sv, v6)) {
+    if (!is_ssrf_safe_ipv6_bytes(v6)) {
+      err_out = "remote image URL blocked by SSRF guard (private/loopback IPv6)";
+      return false;
+    }
+  }
+
+  host_out = std::string(host_sv);
+  return true;
+}
+
+std::vector<uint8_t> load_image_bytes_from_source(std::string_view src,
+                                                  bool allow_local_files,
+                                                  bool allow_remote_urls) {
   while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
     src.remove_prefix(1);
   }
@@ -216,12 +901,15 @@ std::vector<uint8_t> load_image_bytes_from_source(std::string_view src, bool all
     return base64_decode(src.substr(comma + 1));
   }
 
-  if (!allow_local_files) {
-    vx::fail("local/remote image URLs disabled; send base64 data URI or pass --allow-local-images");
+  if (starts_with_ci(src, "http://") || starts_with_ci(src, "https://")) {
+    if (!allow_remote_urls) {
+      vx::fail("local/remote image URLs disabled; send base64 data URI or pass --allow-remote-images");
+    }
+    return fetch_remote_image_bytes(src);
   }
 
-  if (starts_with_ci(src, "http://") || starts_with_ci(src, "https://")) {
-    vx::fail("vision: remote HTTP(S) image URLs are not fetched directly; pass a data:image/...;base64 URI or local file path");
+  if (!allow_local_files) {
+    vx::fail("local/remote image URLs disabled; send base64 data URI or pass --allow-local-images");
   }
 
   std::string path_str(src);
@@ -248,8 +936,8 @@ std::vector<uint8_t> load_image_bytes_from_source(std::string_view src, bool all
   return raw;
 }
 
-RgbImage load_image_from_source(std::string_view src, bool allow_local_files) {
-  const auto raw = load_image_bytes_from_source(src, allow_local_files);
+RgbImage load_image_from_source(std::string_view src, bool allow_local_files, bool allow_remote_urls) {
+  const auto raw = load_image_bytes_from_source(src, allow_local_files, allow_remote_urls);
   return decode_image_bytes(raw);
 }
 

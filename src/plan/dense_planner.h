@@ -39,6 +39,7 @@ struct PlanOptions {
   int max_context = 8192;
   int spec_window_m = 16;
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
+  bool kv_q4_fwht = false;               // 4-bit FWHT-128 KV (`--kv-q4`): ~49% smaller KV VRAM than INT8 (~74% vs FP16)!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   uint64_t mmproj_vram_bytes = 0;                      // Mandatory pre-FFN Vision Encoder VRAM reserve
@@ -53,7 +54,28 @@ struct PlanOptions {
   int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 = 2-GPU NVLink/P2P TP=2)
   bool tp_nvlink = true;      // True when TP peers communicate over NVLink P2P
   bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP=2 target)
+  int max_slots = 1;          // Concurrent KV cache slots for multi-request continuous batching (1..32)
+  int kv_pool_tokens = 0;     // Optional dynamic Global Paged KV pool token budget (0 = max_slots * max_context)
+  uint64_t lora_vram_bytes = 0;  // Per-GPU FP32 VRAM bytes for loaded LoRA adapters + scratch
+  int prefill_chunk_tokens = 512;  // Baseline prefill chunk size used by both planner and engines
 };
+
+// Shared per-slot SWA ring & total KV allocation token formula used identically by planner and 1-GPU / TP=2 engines.
+inline int compute_swa_ring_cap_tokens(int sliding_window, int max_context, int prefill_chunk_tokens = 512) {
+  const int win = std::max(1, sliding_window);
+  const int chunk = std::max(1, prefill_chunk_tokens);
+  const int eff_win = (max_context > 0) ? std::min(win, max_context) : win;
+  const int eff_chunk = (max_context > 0) ? std::min(chunk, max_context) : chunk;
+  return std::max(1, eff_win + eff_chunk);
+}
+
+inline int compute_swa_kv_alloc_tokens(int sliding_window,
+                                       int max_context,
+                                       int prefill_chunk_tokens = 512,
+                                       int max_spec_window = 32) {
+  return compute_swa_ring_cap_tokens(sliding_window, max_context, prefill_chunk_tokens) +
+         std::max(16, max_spec_window) + 8;
+}
 
 struct LayerSlicePlan {
   int layer_idx = 0;
@@ -83,6 +105,7 @@ struct SplitPlan {
 
   uint64_t pinned_attn_vram_bytes = 0;
   uint64_t pinned_head_vram_bytes = 0;
+  uint64_t ple_lora_vram_bytes = 0;  // FP32 PLE GPU weights + loaded LoRA adapter weights/scratch
   uint64_t static_ffn_vram_bytes = 0;
   uint64_t vram_cpu_gate_router_bytes = 0;  // VRAM used to hold `W_gate` of CPU-spilled channels for GeGLU routing
   uint64_t total_vram_used_bytes = 0;
@@ -110,6 +133,8 @@ struct SplitPlan {
 
   int tp_world = 1;
   bool tp_nvlink = false;
+  int max_slots = 1;
+  int kv_pool_tokens = 0;
 
   std::vector<LayerSlicePlan> layers;
 };
@@ -125,6 +150,81 @@ VisionVramBudget estimate_vision_vram_budget(uint64_t mmproj_file_bytes,
                                              vision::VisionOffloadMode mode,
                                              int explicit_vram_layers = -1,
                                              int total_vision_layers = 50);
+
+struct GpuCandidate {
+  int device_id = 0;
+  std::string name;
+  int cc_major = 0;
+  int cc_minor = 0;
+  int sm_count = 0;
+  uint64_t vram_total_bytes = 0;
+  uint64_t vram_free_bytes = 0;
+  double hbm_bw_gbs = 0.0;
+  bool is_wddm = false;
+};
+
+struct GpuPairLink {
+  int dev_a = 0;
+  int dev_b = 0;
+  bool p2p_supported = false;
+  bool p2p_atomic = false;
+  bool nvlink_active = false;
+  int nvlink_lanes = 0;
+  double p2p_bi_gbs = 0.0;
+  vx::probe::PairTopo topo = vx::probe::PairTopo::Sys;
+};
+
+struct TopologySelection {
+  std::vector<int> devices;                // 1 or 2 selected CUDA device indices
+  int tp_world = 1;
+  bool tp_p2p = false;
+  bool tp_nvlink = false;
+  std::string link_label = "single-gpu";   // "NVLink-P2P", "PCIe-P2P", "PCIe-Host-LL8", or "single-gpu"
+  std::string reason;
+};
+
+struct ServingTopologyPlan {
+  int tp_world = 1;
+  bool tp_p2p = false;
+  bool tp_nvlink = false;
+  int max_slots = 1;           // Target KV cache concurrent slots [1..32]
+  int dflash_slots = 0;        // Multi-Slot Batched DFlash-2 KV slots [0..min(max_slots, 16)]
+  int batch_spec_m_cap = 32;   // Max flattened verification batch size per step (32 on Full-VRAM sm_70/sm_80+, 16 on hybrid)
+  bool use_batched_spec = true;
+  bool prefer_q4_kv_hint = false;
+  std::string summary;
+};
+
+// Automatically picks the optimal 1-GPU or 2-GPU subset from visible/candidate GPUs
+// based on model VRAM fit, symmetric VRAM capacity, and P2P/NVLink interconnect topology.
+TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
+                                              const std::vector<GpuCandidate>& gpus,
+                                              const std::vector<GpuPairLink>& links,
+                                              const PlanOptions& base_opts,
+                                              uint64_t drafter_vram_tp1 = 0,
+                                              uint64_t drafter_vram_tp2 = 0,
+                                              bool allow_tp2 = true,
+                                              uint64_t lora_vram_tp2 = 0);
+
+// Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
+// GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.
+ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& model,
+                                                const HardwareEnvelope& hw,
+                                                const PlanOptions& base_opts,
+                                                int requested_max_slots,
+                                                int requested_dflash_slots,
+                                                bool has_dflash,
+                                                uint64_t dflash_base_vram_bytes,
+                                                uint64_t dflash_kv_per_slot_bytes,
+                                                bool tp_p2p_active);
+
+// Chooses per-slot speculative chain length `K_b` (`1..block_size`) for active batch size `B >= 2`
+// so aggregate throughput increases monotonically across `B = 1..32` on any topology.
+int choose_batch_spec_window(int active_batch_size,
+                             const ServingTopologyPlan& topo,
+                             int drafter_block_size,
+                             bool slot_has_dflash,
+                             bool slot_has_suffix_hit);
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 HardwareEnvelope make_preset_card(std::string_view card_slug);
