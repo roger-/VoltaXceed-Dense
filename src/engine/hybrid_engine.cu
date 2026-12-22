@@ -54,6 +54,54 @@ inline void host_spin_wait_event(cudaEvent_t ev) {
   AXD_CU_CK(cudaEventSynchronize(ev));
 }
 
+struct DeviceArena {
+  uint8_t* base = nullptr;
+  size_t total = 0;
+  size_t cursor = 0;
+  int dev = -1;
+
+  DeviceArena() = default;
+  ~DeviceArena() { free_all(); }
+  DeviceArena(const DeviceArena&) = delete;
+  DeviceArena& operator=(const DeviceArena&) = delete;
+
+  static inline size_t align256(size_t n) { return (n + 255ull) & ~size_t(255); }
+  void reserve(size_t n) {
+    if (n > 0) total += align256(n);
+  }
+  void alloc(bool zero_all) {
+    if (total == 0) return;
+    (void)cudaGetDevice(&dev);
+    AXD_CU_CK(cudaMalloc(&base, total));
+    if (zero_all) AXD_CU_CK(cudaMemset(base, 0, total));
+    cursor = 0;
+  }
+  uint8_t* take(size_t n) {
+    if (n == 0) return nullptr;
+    const size_t step = align256(n);
+    if (cursor + step > total) {
+      vx::fail("HybridDenseEngine DeviceArena overflow ({} + {} > {})", cursor, step, total);
+    }
+    uint8_t* p = base + cursor;
+    cursor += step;
+    return p;
+  }
+  void free_all() {
+    if (base) {
+      int prev_dev = -1;
+      if (dev >= 0) {
+        (void)cudaGetDevice(&prev_dev);
+        if (prev_dev != dev) (void)cudaSetDevice(dev);
+      }
+      (void)cudaFree(base);
+      if (dev >= 0 && prev_dev >= 0 && prev_dev != dev) (void)cudaSetDevice(prev_dev);
+      base = nullptr;
+    }
+    total = cursor = 0;
+    dev = -1;
+  }
+};
+
 void* cuda_alloc_padded(size_t nbytes) {
   if (nbytes == 0) return nullptr;
   void* p = nullptr;
@@ -62,18 +110,30 @@ void* cuda_alloc_padded(size_t nbytes) {
   return p;
 }
 
-float* upload_fp32_vec(const std::vector<float>& v) {
+float* upload_fp32_vec(const std::vector<float>& v, DeviceArena* arena = nullptr) {
   if (v.empty()) return nullptr;
+  const size_t bytes = v.size() * sizeof(float);
   void* d = nullptr;
-  AXD_CU_CK(cudaMalloc(&d, v.size() * sizeof(float)));
-  AXD_CU_CK(cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
+  if (arena) {
+    d = arena->take(bytes);
+  } else {
+    AXD_CU_CK(cudaMalloc(&d, bytes));
+  }
+  AXD_CU_CK(cudaMemcpy(d, v.data(), bytes, cudaMemcpyHostToDevice));
   return static_cast<float*>(d);
 }
 
-uint8_t* upload_raw_rows(const uint8_t* src, size_t bytes) {
+uint8_t* upload_raw_rows(const uint8_t* src, size_t bytes, DeviceArena* arena = nullptr) {
   if (!src || bytes == 0) return nullptr;
-  uint8_t* d = static_cast<uint8_t*>(cuda_alloc_padded(bytes));
-  AXD_CU_CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+  uint8_t* d = nullptr;
+  if (arena) {
+    d = arena->take(bytes + 64);
+    AXD_CU_CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+    AXD_CU_CK(cudaMemset(d + bytes, 0, 64));
+  } else {
+    d = static_cast<uint8_t*>(cuda_alloc_padded(bytes));
+    AXD_CU_CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+  }
   return d;
 }
 
@@ -89,7 +149,8 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
                                std::span<const std::pair<const uint8_t*, int>> segs,
                                size_t src_rb,
                                int ncols,
-                               bool& out_is_sp) {
+                               bool& out_is_sp,
+                               DeviceArena* arena = nullptr) {
   int total_rows = 0;
   for (const auto& sg : segs) total_rows += sg.second;
   if (total_rows <= 0 || src_rb == 0) {
@@ -115,12 +176,18 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
     }
     out_is_sp = false;
   }
-  return upload_raw_rows(host_buf.data(), total_bytes);
+  return upload_raw_rows(host_buf.data(), total_bytes, arena);
 }
 
-uint8_t* upload_fitq_sp_matrix(uint32_t type, const uint8_t* src, int nrows, size_t src_rb, int ncols, bool& out_is_sp) {
+uint8_t* upload_fitq_sp_matrix(uint32_t type,
+                               const uint8_t* src,
+                               int nrows,
+                               size_t src_rb,
+                               int ncols,
+                               bool& out_is_sp,
+                               DeviceArena* arena = nullptr) {
   const std::pair<const uint8_t*, int> one{src, nrows};
-  return upload_fitq_sp_concat(type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, ncols, out_is_sp);
+  return upload_fitq_sp_concat(type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, ncols, out_is_sp, arena);
 }
 
 struct alignas(16) DecodeStepMeta {
@@ -443,6 +510,8 @@ struct HybridDenseEngine::Impl {
   bool pf_cpu_slot_busy[2] = {false, false};
 
   // Ping-pong VRAM & Host Prefill staging buffers (2 slots)
+  DeviceArena kv_arena;
+  DeviceArena w_arena;
   size_t max_dma_slab_bytes = 0;
   size_t max_cpu_slab_bytes = 0;
   uint8_t* d_dma_pingpong[2] = {nullptr, nullptr};
@@ -659,9 +728,19 @@ struct HybridDenseEngine::Impl {
     }
     max_batch = std::min(kPrefillChunkSize, max_batch_cap);
     if (plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0) {
-      const uint64_t raw_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
-                                     ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
-                                     : 0ull;
+      const uint64_t plan_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
+                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
+                                      : 0ull;
+      // Clamp against live GPU free VRAM so co-resident engines (e.g. Companion Drafter after a TP=2 or 70B target)
+      // never promote `max_batch` beyond actual remaining physical HBM.
+      uint64_t live_spare = plan_spare;
+      size_t live_free_b = 0, live_total_b = 0;
+      if (cudaMemGetInfo(&live_free_b, &live_total_b) == cudaSuccess) {
+        live_spare = (static_cast<uint64_t>(live_free_b) > plan.total_vram_used_bytes)
+                         ? (static_cast<uint64_t>(live_free_b) - plan.total_vram_used_bytes)
+                         : 0ull;
+      }
+      const uint64_t raw_spare = std::min(plan_spare, live_spare);
       // plan.total_vram_used_bytes already includes plan.mmproj_vram_bytes; deduct any additional post-init reserve.
       const uint64_t extra_post_reserve =
           (cfg.reserved_vram_after_engine > plan.mmproj_vram_bytes)
@@ -714,6 +793,8 @@ struct HybridDenseEngine::Impl {
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
       const uint64_t extra_wmma_unpack =
           wmma_preview ? (static_cast<uint64_t>(pre_max_ff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
+      // `OPT-7` DeviceArena eliminates ~500-650 MiB of per-layer 2 MiB VMM rounding, so 256 MiB cushion is ample
+      // and avoids blocking `max_batch=4096` promotion on 70B 32K `--kv-q4` (32 GB V100).
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
 
       for (int cand : {4096, 2048, 1024}) {
@@ -785,6 +866,70 @@ struct HybridDenseEngine::Impl {
     layers.resize(spec.n_layer);
     auto align64 = [](size_t x) { return (x + 63ull) & ~size_t(63); };
 
+    // Single-Slab Zero-VMM-Fragmentation Pre-Pass (`OPT-7`):
+    // Eliminates ~500-700 MiB of NVIDIA CUDA 2 MiB VMM page-rounding waste across 60-80 layers
+    // by allocating all layer KV caches + scales in 1 contiguous `kv_arena` and all layer weights + norms
+    // in 1 contiguous `w_arena` (256-byte coalesced alignment + exact 64-byte padded zero tails).
+    for (int l = 0; l < spec.n_layer; ++l) {
+      const auto& ls = spec.layers[l];
+      const auto& lw = rw.layers[l];
+      const auto& lp = plan.layers[l];
+
+      const auto res_f32 = [&](const std::vector<float>& v) {
+        if (!v.empty()) w_arena.reserve(v.size() * sizeof(float));
+      };
+      res_f32(lw.attn_norm);
+      res_f32(lw.q_norm);
+      res_f32(lw.k_norm);
+      res_f32(lw.post_attn_norm);
+      res_f32(lw.ffn_norm);
+      res_f32(lw.post_ffn_norm);
+      if (lw.has_layer_scalar) w_arena.reserve(sizeof(float));
+      res_f32(lw.bq);
+      res_f32(lw.bk);
+      res_f32(lw.bv);
+
+      int qkvg_r = ls.q_dim() + ls.kv_dim();
+      if (!ls.k_eq_v) qkvg_r += ls.kv_dim();
+      if (ls.has_attn_gate && lw.wgate.ptr()) qkvg_r += ls.q_dim();
+      if (qkvg_r > 0 && lw.wq.row_bytes() > 0) {
+        w_arena.reserve(static_cast<size_t>(qkvg_r) * lw.wq.row_bytes() + 64);
+      }
+      if (spec.n_embd > 0 && lw.wo.row_bytes() > 0) {
+        w_arena.reserve(static_cast<size_t>(spec.n_embd) * lw.wo.row_bytes() + 64);
+      }
+
+      const int kv_cap_l = ls.is_sliding
+                               ? plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, max_batch, kMaxSpecWindow)
+                               : (global_scratch_base + kMaxSpecWindow + 8);
+      const size_t total_kv_toks = ls.is_sliding
+                                       ? (static_cast<size_t>(kv_cap_l) * static_cast<size_t>(num_slots))
+                                       : static_cast<size_t>(kv_cap_l);
+      const size_t kv_bytes = total_kv_toks * kv_format_row_bytes(ls.kv_dim(), kv_fmt);
+      kv_arena.reserve(kv_bytes);
+      kv_arena.reserve(kv_bytes);
+      if (kv_fmt != kern::gpu::kKvFmtFp16) {
+        const size_t sc_bytes = total_kv_toks * static_cast<size_t>(ls.n_head_kv) * sizeof(__half);
+        kv_arena.reserve(sc_bytes);
+        kv_arena.reserve(sc_bytes);
+      }
+
+      const int nv = lp.vram_neurons();
+      const int nc = lp.cpu_neurons();
+      const uint32_t ft = lw.ffn_gate.type;
+      const size_t rb_gu_l = lw.ffn_gate.row_bytes();
+      if (nv > 0) {
+        if (rb_gu_l > 0) w_arena.reserve(static_cast<size_t>(2 * nv) * rb_gu_l + 64);
+        const size_t rb_dn_v = vx::quant::row_bytes(ft, nv);
+        if (spec.n_embd > 0 && rb_dn_v > 0) w_arena.reserve(static_cast<size_t>(spec.n_embd) * rb_dn_v + 64);
+      }
+      if (nc > 0 && lp.cpu_gate_in_vram && vx::quant::fitq::is_fitq(static_cast<int>(ft)) && (spec.n_embd % 128 == 0)) {
+        if (rb_gu_l > 0) w_arena.reserve(static_cast<size_t>(nc) * rb_gu_l + 64);
+      }
+    }
+    kv_arena.alloc(/*zero_all=*/true);
+    w_arena.alloc(/*zero_all=*/false);
+
     // Scratch buffers if any layer enables VRAM-Gated GeGLU Sparse transposed W_down^T
     std::vector<float> down_f32_row;
     std::vector<float> down_T_f32;
@@ -804,18 +949,18 @@ struct HybridDenseEngine::Impl {
       max_kv_dim = std::max(max_kv_dim, ls.kv_dim());
       max_n_ff = std::max(max_n_ff, ls.n_ff);
 
-      rt.d_attn_norm = upload_fp32_vec(lw.attn_norm);
-      rt.d_q_norm = upload_fp32_vec(lw.q_norm);
-      rt.d_k_norm = upload_fp32_vec(lw.k_norm);
-      rt.d_post_attn_norm = upload_fp32_vec(lw.post_attn_norm);
-      rt.d_ffn_norm = upload_fp32_vec(lw.ffn_norm);
-      rt.d_post_ffn_norm = upload_fp32_vec(lw.post_ffn_norm);
+      rt.d_attn_norm = upload_fp32_vec(lw.attn_norm, &w_arena);
+      rt.d_q_norm = upload_fp32_vec(lw.q_norm, &w_arena);
+      rt.d_k_norm = upload_fp32_vec(lw.k_norm, &w_arena);
+      rt.d_post_attn_norm = upload_fp32_vec(lw.post_attn_norm, &w_arena);
+      rt.d_ffn_norm = upload_fp32_vec(lw.ffn_norm, &w_arena);
+      rt.d_post_ffn_norm = upload_fp32_vec(lw.post_ffn_norm, &w_arena);
       if (lw.has_layer_scalar) {
-        rt.d_layer_scalar = upload_fp32_vec({lw.layer_scalar});
+        rt.d_layer_scalar = upload_fp32_vec({lw.layer_scalar}, &w_arena);
       }
-      rt.d_bq = upload_fp32_vec(lw.bq);
-      rt.d_bk = upload_fp32_vec(lw.bk);
-      rt.d_bv = upload_fp32_vec(lw.bv);
+      rt.d_bq = upload_fp32_vec(lw.bq, &w_arena);
+      rt.d_bk = upload_fp32_vec(lw.bk, &w_arena);
+      rt.d_bv = upload_fp32_vec(lw.bv, &w_arena);
 
       rt.attn_type = lw.wq.type;
       rt.rb_qkv_in = lw.wq.row_bytes();
@@ -828,12 +973,11 @@ struct HybridDenseEngine::Impl {
         if (ls.has_attn_gate && lw.wgate.ptr()) qkvg_segs.emplace_back(lw.wgate.ptr(), ls.q_dim());
         rt.qkvg_rows = 0;
         for (const auto& sg : qkvg_segs) rt.qkvg_rows += sg.second;
-        rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp);
+        rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp, &w_arena);
       }
-      rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, lw.wo.ptr(), spec.n_embd, rt.rb_wo_in, ls.q_dim(), rt.wo_is_sp);
+      rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, lw.wo.ptr(), spec.n_embd, rt.rb_wo_in, ls.q_dim(), rt.wo_is_sp, &w_arena);
 
-      // Allocate SWA ring buffers per slot using the exact shared planner formula (`compute_swa_kv_alloc_tokens`)
-      // and a unified Paged KV Pool (`total_global_blocks * 16 + 40`) for Global layers!
+      // Slice pre-zeroed `kv_arena` for per-slot SWA rings + unified Paged Global KV Pool (0 VMM rounding waste!):
       rt.swa_ring_cap = ls.is_sliding
                             ? plan::compute_swa_ring_cap_tokens(ls.sliding_window, cfg.max_context, max_batch)
                             : 0;
@@ -844,16 +988,12 @@ struct HybridDenseEngine::Impl {
                                        ? (static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(num_slots))
                                        : static_cast<size_t>(rt.kv_cap_tokens);
       const size_t kv_bytes = total_kv_toks * kv_format_row_bytes(ls.kv_dim(), kv_fmt);
-      AXD_CU_CK(cudaMalloc(&rt.d_k_cache, kv_bytes));
-      AXD_CU_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
-      AXD_CU_CK(cudaMemset(rt.d_k_cache, 0, kv_bytes));
-      AXD_CU_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
+      rt.d_k_cache = kv_arena.take(kv_bytes);
+      rt.d_v_cache = kv_arena.take(kv_bytes);
       if (kv_fmt != kern::gpu::kKvFmtFp16) {
         const size_t sc_bytes = total_kv_toks * static_cast<size_t>(ls.n_head_kv) * sizeof(__half);
-        AXD_CU_CK(cudaMalloc(&rt.d_k_scale, sc_bytes));
-        AXD_CU_CK(cudaMalloc(&rt.d_v_scale, sc_bytes));
-        AXD_CU_CK(cudaMemset(rt.d_k_scale, 0, sc_bytes));
-        AXD_CU_CK(cudaMemset(rt.d_v_scale, 0, sc_bytes));
+        rt.d_k_scale = reinterpret_cast<__half*>(kv_arena.take(sc_bytes));
+        rt.d_v_scale = reinterpret_cast<__half*>(kv_arena.take(sc_bytes));
       }
 
       // Gemma-4 PLE per-layer weights:
@@ -918,7 +1058,7 @@ struct HybridDenseEngine::Impl {
         };
         rt.d_gate_up_vram = upload_fitq_sp_concat(
             rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_segs, 2),
-            rt.rb_gu, spec.n_embd, rt.gu_vram_is_sp);
+            rt.rb_gu, spec.n_embd, rt.gu_vram_is_sp, &w_arena);
         std::vector<uint8_t> down_tmp(static_cast<size_t>(spec.n_embd) * rt.rb_down_vram);
         for (int i = 0; i < spec.n_embd; ++i) {
           std::memcpy(down_tmp.data() + static_cast<size_t>(i) * rt.rb_down_vram,
@@ -926,7 +1066,7 @@ struct HybridDenseEngine::Impl {
                       rt.rb_down_vram);
         }
         rt.d_down_vram = upload_fitq_sp_matrix(
-            rt.ffn_type, down_tmp.data(), spec.n_embd, rt.rb_down_vram, rt.n_vram, rt.down_vram_is_sp);
+            rt.ffn_type, down_tmp.data(), spec.n_embd, rt.rb_down_vram, rt.n_vram, rt.down_vram_is_sp, &w_arena);
       }
       if (rt.n_dma > 0 || rt.n_cpu > 0) {
         any_non_sp_gpu_slice = true;
@@ -985,7 +1125,7 @@ struct HybridDenseEngine::Impl {
         if (rt.cpu_gate_in_vram) {
           // Upload `W_gate_cpu` (`[n_cpu, n_embd]`) directly to VRAM in FITQ-SP for GPU GeGLU gate routing!
           rt.d_gate_cpu_router = upload_fitq_sp_matrix(
-              rt.ffn_type, lw.ffn_gate.ptr() + row_off, rt.n_cpu, rt.rb_gu, spec.n_embd, rt.router_is_sp);
+              rt.ffn_type, lw.ffn_gate.ptr() + row_off, rt.n_cpu, rt.rb_gu, spec.n_embd, rt.router_is_sp, &w_arena);
 
           // Only Viterbi-re-encode `down_T_fitq` if NOT using direct rotated 8-bit `unpack_cpu_i8`!
           if (!unpack_cpu_i8) {
@@ -1196,6 +1336,11 @@ struct HybridDenseEngine::Impl {
       }
     }
 
+    if (kv_arena.cursor != kv_arena.total || w_arena.cursor != w_arena.total) {
+      vx::fail("HybridDenseEngine: DeviceArena size mismatch (kv {}/{}, w {}/{})",
+               kv_arena.cursor, kv_arena.total, w_arena.cursor, w_arena.total);
+    }
+
     if (max_dma_slab_bytes > 0) {
       for (int i = 0; i < 2; ++i) {
         d_dma_pingpong[i] = static_cast<uint8_t*>(cuda_alloc_padded(max_dma_slab_bytes));
@@ -1328,13 +1473,24 @@ struct HybridDenseEngine::Impl {
                   : 0ull;
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
           const size_t cap_b = (max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20);
-          if (avail_after_reserve > static_cast<uint64_t>(cap_b) + (96ull << 20)) {
-            if (cudaMalloc(&d_w_full_f16, cap_b) == cudaSuccess) {
-              w_full_f16_bytes = cap_b;
-            } else {
+          constexpr uint64_t kHeadroom = 64ull << 20;
+          const size_t min_scratch = std::min<size_t>(cap_b, 32ull << 20);
+          if (min_scratch > 0 && avail_after_reserve > kHeadroom + min_scratch) {
+            const uint64_t avail_net = avail_after_reserve - kHeadroom;
+            const uint64_t max_safe =
+                (avail_net >= (16ull << 20)) ? (avail_net & ~((16ull << 20) - 1ull)) : avail_net;
+            size_t try_b = std::min<size_t>(cap_b, static_cast<size_t>(max_safe));
+            while (try_b >= min_scratch) {
+              if (cudaMalloc(&d_w_full_f16, try_b) == cudaSuccess) {
+                w_full_f16_bytes = try_b;
+                break;
+              }
               (void)cudaGetLastError();
               d_w_full_f16 = nullptr;
               w_full_f16_bytes = 0;
+              const size_t next_b = (try_b >= (32ull << 20)) ? ((try_b / 2) & ~((16ull << 20) - 1ull)) : 0;
+              if (next_b >= try_b) break;
+              try_b = next_b;
             }
           }
         }
@@ -1396,13 +1552,6 @@ struct HybridDenseEngine::Impl {
     auto chf = [](void* p) { if (p) (void)cudaFreeHost(p); };
 
     for (auto& rt : layers) {
-      cf(rt.d_attn_norm); cf(rt.d_q_norm); cf(rt.d_k_norm);
-      cf(rt.d_post_attn_norm); cf(rt.d_ffn_norm); cf(rt.d_post_ffn_norm);
-      cf(rt.d_layer_scalar); cf(rt.d_bq); cf(rt.d_bk); cf(rt.d_bv);
-      cf(rt.d_qkvg); cf(rt.d_wo);
-      cf(rt.d_k_cache); cf(rt.d_v_cache); cf(rt.d_k_scale); cf(rt.d_v_scale);
-      cf(rt.d_gate_up_vram); cf(rt.d_down_vram);
-      cf(rt.d_gate_cpu_router);
       cf(rt.d_ple_inp_gate); cf(rt.d_ple_proj); cf(rt.d_ple_post_norm);
       auto free_lora_vec = [&](std::vector<LoraGpuPair>& vec) {
         for (auto& gp : vec) { cf(gp.d_a); cf(gp.d_b); }
@@ -1427,6 +1576,8 @@ struct HybridDenseEngine::Impl {
         kern::cpu::free_numa_bytes(na.ptr, na.bytes);
       }
     }
+    kv_arena.free_all();
+    w_arena.free_all();
     cf(d_output_norm); cf(d_output_head);
     cf(d_page_tables); chf(h_page_tables_pin);
     cf(d_ple_model_proj); cf(d_ple_proj_norm); cf(d_ple_tok); cf(d_ple_all); cf(d_ple_gate); chf(h_ple_tok_pin);
@@ -1959,9 +2110,6 @@ struct HybridDenseEngine::Impl {
         const bool packed_qkvg = is_prefill_chunk && (M >= 32) && (d_w_full_f16 != nullptr) &&
                                  (d_gate_buf != nullptr) && (rt.qkvg_rows <= 2 * max_n_ff) &&
                                  !layer_attn_lora &&
-                                 !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
-                                 spec.rope_neox && !ls.rope_proportional &&
-                                 !rt.d_bq && !rt.d_bk && !rt.d_bv && !ls.has_v_norm &&
                                  (!ls.has_attn_gate || (is_trellis128_type(rt.attn_type) && (ls.q_dim() % 128 == 0)));
         if (l == 0) {
           maybe_prefetch_vtq_strip0(rt.attn_type, rt.d_qkvg, rt.qkvg_rows, spec.n_embd,
@@ -2045,7 +2193,7 @@ struct HybridDenseEngine::Impl {
 
         const float* q_prep_in = packed_qkvg ? d_gate_buf : nullptr;
         const float* k_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim()) : d_k_raw;
-        const float* v_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : (ls.k_eq_v ? nullptr : d_v_raw);
+        const float* v_prep_in = ls.k_eq_v ? nullptr : (packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : d_v_raw);
         const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows : 0;
 
         const int32_t* d_layer_slots =
@@ -2076,6 +2224,15 @@ struct HybridDenseEngine::Impl {
         const int prep_items = M * (ls.n_head + ls.n_head_kv);
         const int prep_grid = std::min(1024, (prep_items + 7) / 8);
 
+        const bool need_attn_out_for_lora = !rt.lora_wo.empty();
+        const bool can_fuse_attn_vtq =
+            (!ls.has_attn_gate) && attn_vtq && rt.wo_is_sp &&
+            (!need_attn_out_for_lora) && (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
+            need_wmma_f16_rot(M) && (d_x_rot_f16 != nullptr) &&
+            (ls.head_dim == 128 || ls.head_dim == 256 || ls.head_dim == 512);
+        __half* attn_vtq_rot_dst = can_fuse_attn_vtq ? d_x_rot_f16 : nullptr;
+        bool attn_vtq_fused = false;
+
         auto dispatch_attn_kv = [&]<int KVF>() {
           pt0();
           kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
@@ -2094,20 +2251,21 @@ struct HybridDenseEngine::Impl {
 
           pt0();
           if (is_batch_decode) {
-            kern::gpu::launch_flash_batch_decode<KVF>(
+            attn_vtq_fused = kern::gpu::launch_flash_batch_decode<KVF>(
                 compute_stream, d_q, rt.d_k_cache, rt.d_v_cache,
                 M, ls.n_head, ls.n_head_kv, ls.head_dim,
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap, rt.kv_cap_tokens,
                 eff_d_positions, eff_d_batch_slots, d_attn_out, rt.d_k_scale, rt.d_v_scale,
-                layer_pt, layer_pt_stride);
+                layer_pt, layer_pt_stride, attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
           } else {
-            kern::gpu::launch_flash_attention<KVF>(
+            attn_vtq_fused = kern::gpu::launch_flash_attention<KVF>(
                 compute_stream, d_q, layer_k_cache, layer_v_cache,
                 M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_layer_slots, eff_d_tree_mask,
                 d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
-                layer_pt, layer_pt_stride, layer_kv_slot_id);
+                layer_pt, layer_pt_stride, layer_kv_slot_id,
+                attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
           }
           pt1(ls.is_sliding ? 4 : 5);  // FlashAttn SWA(4) vs Global(5)
         };
@@ -2120,9 +2278,9 @@ struct HybridDenseEngine::Impl {
         }
 
         pt0();
-        const bool need_attn_out_for_lora = !rt.lora_wo.empty();
         if (ls.has_attn_gate) {
-          const float* gate_src = packed_qkvg ? (d_gate_buf + ls.q_dim() + 2 * ls.kv_dim()) : d_attn_gate;
+          const float* gate_src =
+              packed_qkvg ? (d_gate_buf + ls.q_dim() + (ls.k_eq_v ? 1 : 2) * ls.kv_dim()) : d_attn_gate;
           const int gate_ld = packed_qkvg ? rt.qkvg_rows : 0;
           if (attn_fq && (ls.q_dim() % 128 == 0)) {
             const bool need_xq = !skip_int8_xq_for_sp();
@@ -2139,7 +2297,7 @@ struct HybridDenseEngine::Impl {
                 d_attn_out, d_attn_gate, gtot);
             if (attn_fq) quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, attn_vtq);
           }
-        } else if (attn_fq) {
+        } else if (attn_fq && !attn_vtq_fused) {
           quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, attn_vtq);
         }
         pt1(6);  // AttnGate+Rot
@@ -2356,9 +2514,7 @@ struct HybridDenseEngine::Impl {
           const auto& nls = spec.layers[l + 1];
           const bool nxt_packed = is_prefill_chunk && (M >= 32) && (d_w_full_f16 != nullptr) &&
                                   (d_gate_buf != nullptr) && (nxt.qkvg_rows <= 2 * max_n_ff) &&
-                                  !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
-                                  spec.rope_neox && !nls.rope_proportional &&
-                                  !nxt.d_bq && !nxt.d_bk && !nxt.d_bv && !nls.has_v_norm &&
+                                  !nxt.has_attn_lora() &&
                                   (!nls.has_attn_gate || (is_trellis128_type(nxt.attn_type) && (nls.q_dim() % 128 == 0)));
           maybe_prefetch_vtq_strip0(nxt.attn_type, nxt.d_qkvg, nxt.qkvg_rows, spec.n_embd,
                                     nxt_packed ? nxt.qkvg_rows : nls.q_dim(),

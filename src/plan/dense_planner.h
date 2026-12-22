@@ -42,6 +42,7 @@ struct PlanOptions {
   bool kv_q4_fwht = false;               // 4-bit FWHT-128 KV (`--kv-q4`): ~49% smaller KV VRAM than INT8 (~74% vs FP16)!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
+  bool drafter_loaded = false;                         // True when a file drafter (DFlash/Companion) is loaded in VRAM regardless of spec_window_m
   uint64_t mmproj_vram_bytes = 0;                      // Mandatory pre-FFN Vision Encoder VRAM reserve
   uint64_t mmproj_optional_vram_bytes = 0;             // Optional Vision Encoder VRAM claimed from spare VRAM AFTER text FFN
   uint64_t mmproj_offload_activation_bytes = 0;        // Extra transient vision activation headroom reserved before FFN when text already offloads
@@ -195,6 +196,19 @@ struct ServingTopologyPlan {
   std::string summary;
 };
 
+enum class DrafterTopologyKind {
+  AutoLegacy = 0,  // Infers shardable DFlash when 0 < drafter_vram_tp2 < drafter_vram_tp1
+  None = 1,
+  Companion = 2,   // Rank-0 AR Companion drafter (never shards, never needs full Rank-0 target head)
+  DFlashTp1 = 3,   // Unshardable or VXD_DFLASH_TP1=1 DFlash (needs Rank-0 full head in TP=2)
+  DFlashTp2 = 4,   // Shardable DFlash (shards iff effective P2P is active; else Rank-0 full DFlash + full head)
+};
+
+// Unified VRAM reservation for a co-resident Companion AR drafter (weights + baseline KV/M=512 workspace).
+// Used identically by `--devices auto` topology selection and final SplitPlan / engine creation.
+inline constexpr uint64_t kCompanionDrafterWorkspaceReserveBytes = 256ull * 1024 * 1024;
+uint64_t estimate_companion_drafter_vram_bytes(const model::DenseModelSpec& drafter_spec);
+
 // Automatically picks the optimal 1-GPU or 2-GPU subset from visible/candidate GPUs
 // based on model VRAM fit, symmetric VRAM capacity, and P2P/NVLink interconnect topology.
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
@@ -204,7 +218,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               uint64_t drafter_vram_tp1 = 0,
                                               uint64_t drafter_vram_tp2 = 0,
                                               bool allow_tp2 = true,
-                                              uint64_t lora_vram_tp2 = 0);
+                                              uint64_t lora_vram_tp2 = 0,
+                                              DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
+                                              bool tp_link_force_p2p = false);
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.
@@ -228,6 +244,11 @@ int choose_batch_spec_window(int active_batch_size,
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 HardwareEnvelope make_preset_card(std::string_view card_slug);
+// Derives the remaining Rank-0 VRAM envelope available for a co-resident Companion Drafter after the target model
+// is placed (preserving the target's `drafter_vram_bytes` reservation for the companion and preventing stale
+// full-card `max_batch=4096` workspace over-allocation OOMs on tight 16 GB TP=2 / 32 GB 1-GPU setups).
+HardwareEnvelope remaining_vram_envelope_for_companion(const HardwareEnvelope& base_hw,
+                                                       const SplitPlan& target_plan);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 

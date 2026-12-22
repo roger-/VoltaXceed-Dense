@@ -1848,6 +1848,553 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
     }
   }
 
+  // ---- Suite 13: Phase-1 Multi-Model Optimizations (Gemma-4 d=256/512 Fast QKV/Attn, Fused Attn->VTQ FWHT, N=28672 Split-K) ----
+  {
+    // 13a) Fast Zero-SMEM `k_qkv_prep_fast` (d=128 Llama-3, d=256 Gemma-4 SWA+v_norm, d=512 Gemma-4 Global k_eq_v+p-RoPE,
+    //      all with packed strided QKV input!) vs generic `k_qkv_prep_and_cache_write` across FP16 / INT8 / Q4-FWHT!
+    bool ok_qkv_all = true;
+    double worst_q_err = 0.0;
+    int worst_kv_lsb = 0;
+
+    auto run_qkv_case = [&]<int KVF>(int D, int rope_dim, bool rope_prop, bool k_eq_v, bool has_v_norm,
+                                     bool has_qk_norm, float l3_factor) {
+      const int M_q = 4;
+      const int n_h = 4;
+      const int n_hkv = 2;
+      const int q_dim = n_h * D;
+      const int kv_dim = n_hkv * D;
+      const int packed_ld = q_dim + (k_eq_v ? kv_dim : (2 * kv_dim));
+      const int kv_cap = 32;
+
+      std::vector<float> h_packed(static_cast<size_t>(M_q) * packed_ld);
+      std::vector<float> h_qn(static_cast<size_t>(D)), h_kn(static_cast<size_t>(D));
+      for (float& v : h_packed) v = nd(rng) * 4.0f;
+      for (int i = 0; i < D; ++i) {
+        h_qn[static_cast<size_t>(i)] = 0.8f + nd(rng);
+        h_kn[static_cast<size_t>(i)] = 0.8f + nd(rng);
+      }
+      const std::vector<int32_t> h_pos = {0, 7, 15, 23};
+
+      float *d_pk = nullptr, *d_q_fast = nullptr, *d_q_ref = nullptr, *d_qn = nullptr, *d_kn = nullptr;
+      int32_t* d_pos = nullptr;
+      const size_t kv_bytes = (KVF == kern::gpu::kKvFmtQ4Fwht)
+                                  ? (static_cast<size_t>(kv_cap) * kv_dim / 2)
+                                  : (static_cast<size_t>(kv_cap) * kv_dim * ((KVF == kern::gpu::kKvFmtInt8) ? 1u : 2u));
+      const size_t sc_elems = static_cast<size_t>(kv_cap) * n_hkv;
+      void *d_kf = nullptr, *d_vf = nullptr, *d_kr = nullptr, *d_vr = nullptr;
+      __half *d_ksf = nullptr, *d_vsf = nullptr, *d_ksr = nullptr, *d_vsr = nullptr;
+
+      (void)cudaMalloc(&d_pk, h_packed.size() * sizeof(float));
+      (void)cudaMalloc(&d_q_fast, static_cast<size_t>(M_q) * q_dim * sizeof(float));
+      (void)cudaMalloc(&d_q_ref, static_cast<size_t>(M_q) * q_dim * sizeof(float));
+      (void)cudaMalloc(&d_qn, h_qn.size() * sizeof(float));
+      (void)cudaMalloc(&d_kn, h_kn.size() * sizeof(float));
+      (void)cudaMalloc(&d_pos, h_pos.size() * sizeof(int32_t));
+      (void)cudaMalloc(&d_kf, kv_bytes); (void)cudaMalloc(&d_vf, kv_bytes);
+      (void)cudaMalloc(&d_kr, kv_bytes); (void)cudaMalloc(&d_vr, kv_bytes);
+      (void)cudaMalloc(&d_ksf, sc_elems * sizeof(__half)); (void)cudaMalloc(&d_vsf, sc_elems * sizeof(__half));
+      (void)cudaMalloc(&d_ksr, sc_elems * sizeof(__half)); (void)cudaMalloc(&d_vsr, sc_elems * sizeof(__half));
+
+      (void)cudaMemcpy(d_pk, h_packed.data(), h_packed.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_qn, h_qn.data(), h_qn.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_kn, h_kn.data(), h_kn.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemset(d_kf, 0, kv_bytes); (void)cudaMemset(d_vf, 0, kv_bytes);
+      (void)cudaMemset(d_kr, 0, kv_bytes); (void)cudaMemset(d_vr, 0, kv_bytes);
+      (void)cudaMemset(d_ksf, 0, sc_elems * sizeof(__half)); (void)cudaMemset(d_vsf, 0, sc_elems * sizeof(__half));
+      (void)cudaMemset(d_ksr, 0, sc_elems * sizeof(__half)); (void)cudaMemset(d_vsr, 0, sc_elems * sizeof(__half));
+
+      const float* d_k_in = d_pk + q_dim;
+      const float* d_v_in = k_eq_v ? nullptr : (d_pk + q_dim + kv_dim);
+      const int grid = (M_q * (n_h + n_hkv) + 7) / 8;
+
+      kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
+          nullptr, grid, d_q_fast, d_k_in, d_v_in, nullptr, nullptr, nullptr,
+          has_qk_norm ? d_qn : nullptr, has_qk_norm ? d_kn : nullptr,
+          M_q, n_h, n_hkv, D, rope_dim, 10000.0f, /*rope_neox=*/true, rope_prop, 1e-6f, /*norm_add_unit=*/false,
+          k_eq_v, has_v_norm, /*is_sliding=*/false, kv_cap, d_pos, nullptr,
+          d_kf, d_vf, d_ksf, d_vsf, d_pk, packed_ld, packed_ld, l3_factor, 1.0f, 4.0f, 8192);
+      kern::gpu::k_qkv_prep_and_cache_write<KVF><<<grid, 256, 0, nullptr>>>(
+          d_pk, d_q_ref, d_k_in, d_v_in, nullptr, nullptr, nullptr,
+          has_qk_norm ? d_qn : nullptr, has_qk_norm ? d_kn : nullptr,
+          M_q, n_h, n_hkv, D, rope_dim, 10000.0f, /*rope_neox=*/true, rope_prop, 1e-6f, /*norm_add_unit=*/false,
+          k_eq_v, has_v_norm, /*is_sliding=*/false, kv_cap, d_pos, nullptr,
+          d_kr, d_vr, d_ksr, d_vsr, packed_ld, packed_ld, l3_factor, 1.0f, 4.0f, 8192);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<float> h_qf(static_cast<size_t>(M_q) * q_dim), h_qr(static_cast<size_t>(M_q) * q_dim);
+      (void)cudaMemcpy(h_qf.data(), d_q_fast, h_qf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_qr.data(), d_q_ref, h_qr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      for (size_t i = 0; i < h_qf.size(); ++i) {
+        worst_q_err = std::max(worst_q_err, static_cast<double>(std::fabs(h_qf[i] - h_qr[i])));
+      }
+
+      std::vector<uint8_t> h_kf(kv_bytes), h_kr(kv_bytes), h_vf(kv_bytes), h_vr(kv_bytes);
+      (void)cudaMemcpy(h_kf.data(), d_kf, kv_bytes, cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_kr.data(), d_kr, kv_bytes, cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_vf.data(), d_vf, kv_bytes, cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_vr.data(), d_vr, kv_bytes, cudaMemcpyDeviceToHost);
+      if constexpr (KVF == kern::gpu::kKvFmtFp16) {
+        const auto* pf_k = reinterpret_cast<const uint16_t*>(h_kf.data());
+        const auto* pr_k = reinterpret_cast<const uint16_t*>(h_kr.data());
+        const auto* pf_v = reinterpret_cast<const uint16_t*>(h_vf.data());
+        const auto* pr_v = reinterpret_cast<const uint16_t*>(h_vr.data());
+        for (size_t i = 0; i < kv_bytes / 2; ++i) {
+          worst_q_err = std::max(worst_q_err, static_cast<double>(std::fabs(vx::quant::vtq::f16_to_f32(pf_k[i]) - vx::quant::vtq::f16_to_f32(pr_k[i]))));
+          worst_q_err = std::max(worst_q_err, static_cast<double>(std::fabs(vx::quant::vtq::f16_to_f32(pf_v[i]) - vx::quant::vtq::f16_to_f32(pr_v[i]))));
+        }
+      } else if constexpr (KVF == kern::gpu::kKvFmtInt8) {
+        for (size_t i = 0; i < kv_bytes; ++i) {
+          worst_kv_lsb = std::max(worst_kv_lsb, std::abs(static_cast<int>(static_cast<int8_t>(h_kf[i])) - static_cast<int>(static_cast<int8_t>(h_kr[i]))));
+          worst_kv_lsb = std::max(worst_kv_lsb, std::abs(static_cast<int>(static_cast<int8_t>(h_vf[i])) - static_cast<int>(static_cast<int8_t>(h_vr[i]))));
+        }
+      } else {
+        for (size_t i = 0; i < kv_bytes; ++i) {
+          worst_kv_lsb = std::max(worst_kv_lsb, std::abs(static_cast<int>(h_kf[i] & 0xFu) - static_cast<int>(h_kr[i] & 0xFu)));
+          worst_kv_lsb = std::max(worst_kv_lsb, std::abs(static_cast<int>((h_kf[i] >> 4) & 0xFu) - static_cast<int>((h_kr[i] >> 4) & 0xFu)));
+          worst_kv_lsb = std::max(worst_kv_lsb, std::abs(static_cast<int>(h_vf[i] & 0xFu) - static_cast<int>(h_vr[i] & 0xFu)));
+          worst_kv_lsb = std::max(worst_kv_lsb, std::abs(static_cast<int>((h_vf[i] >> 4) & 0xFu) - static_cast<int>((h_vr[i] >> 4) & 0xFu)));
+        }
+      }
+
+      (void)cudaFree(d_pk); (void)cudaFree(d_q_fast); (void)cudaFree(d_q_ref);
+      (void)cudaFree(d_qn); (void)cudaFree(d_kn); (void)cudaFree(d_pos);
+      (void)cudaFree(d_kf); (void)cudaFree(d_vf); (void)cudaFree(d_kr); (void)cudaFree(d_vr);
+      (void)cudaFree(d_ksf); (void)cudaFree(d_vsf); (void)cudaFree(d_ksr); (void)cudaFree(d_vsr);
+    };
+
+    auto run_qkv_all_fmts = [&](int D, int rope_dim, bool rope_prop, bool k_eq_v, bool has_v_norm,
+                                bool has_qk_norm, float l3_factor) {
+      run_qkv_case.template operator()<kern::gpu::kKvFmtFp16>(D, rope_dim, rope_prop, k_eq_v, has_v_norm, has_qk_norm, l3_factor);
+      run_qkv_case.template operator()<kern::gpu::kKvFmtInt8>(D, rope_dim, rope_prop, k_eq_v, has_v_norm, has_qk_norm, l3_factor);
+      run_qkv_case.template operator()<kern::gpu::kKvFmtQ4Fwht>(D, rope_dim, rope_prop, k_eq_v, has_v_norm, has_qk_norm, l3_factor);
+    };
+    run_qkv_all_fmts(128, 128, false, false, false, false, 8.0f);  // Llama-3.3-70B (no QK-norm, smoothstep RoPE)
+    run_qkv_all_fmts(256, 256, false, false, true,  true,  1.0f);  // Gemma-4 Local SWA (d=256, v_norm)
+    run_qkv_all_fmts(512, 128, true,  true,  true,  true,  1.0f);  // Gemma-4 Global (d=512, k_eq_v, p-RoPE=128)
+    ok_qkv_all = (worst_q_err < 2e-3) && (worst_kv_lsb <= 1);
+    if (!ok_qkv_all) ++failures;
+    std::printf(" [%s] Zero-SMEM k_qkv_prep_fast (d=128/256/512, k_eq_v, v_norm, p-RoPE, FP16/INT8/Q4): max_err=%.2e, max_lsb=%d\n",
+                ok_qkv_all ? "PASS" : "FAIL", worst_q_err, worst_kv_lsb);
+
+    // 13b) Fast `HEAD_DIM = 128 / 256 / 512` Attention + Bit-Exact Fused `AttnOut -> VTQ 2x64 FWHT` Epilogue
+    //      across BOTH `launch_flash_attention` (tree/decode) AND `launch_flash_batch_decode` (multi-slot)!
+    double worst_attn_err = 0.0;
+    int fused_bit_mismatches = 0;
+    int sentinel_corrupts = 0;
+
+    auto run_attn_fuse_case = [&]<int KVF>(int D, bool same_kv_buf) {
+      const int M_a = 4;
+      const int prefix = 24;
+      const int n_h = 4;
+      const int n_hkv = 2;
+      const int q_dim = n_h * D;
+      const int kv_dim = n_hkv * D;
+      const int cap = 64;
+      const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+      std::vector<float> h_q(static_cast<size_t>(M_a) * q_dim);
+      std::vector<float> h_k(static_cast<size_t>(cap) * kv_dim);
+      std::vector<float> h_v(static_cast<size_t>(cap) * kv_dim);
+      for (float& x : h_q) x = nd(rng) * 3.0f;
+      for (float& x : h_k) x = nd(rng) * 3.0f;
+      for (float& x : h_v) x = nd(rng) * 3.0f;
+
+      const size_t kv_bytes = (KVF == kern::gpu::kKvFmtQ4Fwht)
+                                  ? (static_cast<size_t>(cap) * kv_dim / 2)
+                                  : (static_cast<size_t>(cap) * kv_dim * ((KVF == kern::gpu::kKvFmtInt8) ? 1u : 2u));
+      const size_t sc_elems = static_cast<size_t>(cap) * n_hkv;
+      std::vector<int32_t> h_init_pos(static_cast<size_t>(cap));
+      for (int t = 0; t < cap; ++t) h_init_pos[static_cast<size_t>(t)] = t;
+      const std::vector<int32_t> h_tree_pos = {prefix, prefix + 1, prefix + 2, prefix + 3};
+      const std::vector<uint32_t> h_tmask = {0x1u, 0x3u, 0x7u, 0xFu};
+      const std::vector<int32_t> h_bpos = {19, 11, 27, 15};
+      const std::vector<int32_t> h_bslots = {0, 0, 0, 0};
+
+      float *dq = nullptr, *dk_tmp = nullptr, *dv_tmp = nullptr, *dq_dummy = nullptr;
+      float *da_ref = nullptr, *da_fast = nullptr, *da_sent = nullptr;
+      __half *drot_ref = nullptr, *drot_fast = nullptr, *drot_only = nullptr;
+      void *dkc = nullptr, *dvc = nullptr;
+      __half *dks = nullptr, *dvs = nullptr;
+      int32_t *d_ipos = nullptr, *d_tpos = nullptr, *d_bpos = nullptr, *d_bslots = nullptr;
+      uint32_t* d_tmask = nullptr;
+
+      (void)cudaMalloc(&dq, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&dq_dummy, static_cast<size_t>(cap) * q_dim * sizeof(float));
+      (void)cudaMalloc(&dk_tmp, h_k.size() * sizeof(float));
+      (void)cudaMalloc(&dv_tmp, h_v.size() * sizeof(float));
+      (void)cudaMalloc(&da_ref, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&da_fast, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&da_sent, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&drot_ref, h_q.size() * sizeof(__half));
+      (void)cudaMalloc(&drot_fast, h_q.size() * sizeof(__half));
+      (void)cudaMalloc(&drot_only, h_q.size() * sizeof(__half));
+      (void)cudaMalloc(&dkc, kv_bytes);
+      (void)cudaMalloc(&dvc, kv_bytes);
+      (void)cudaMalloc(&dks, sc_elems * sizeof(__half));
+      (void)cudaMalloc(&dvs, sc_elems * sizeof(__half));
+      (void)cudaMalloc(&d_ipos, h_init_pos.size() * sizeof(int32_t));
+      (void)cudaMalloc(&d_tpos, h_tree_pos.size() * sizeof(int32_t));
+      (void)cudaMalloc(&d_bpos, h_bpos.size() * sizeof(int32_t));
+      (void)cudaMalloc(&d_bslots, h_bslots.size() * sizeof(int32_t));
+      (void)cudaMalloc(&d_tmask, h_tmask.size() * sizeof(uint32_t));
+
+      (void)cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemset(dq_dummy, 0, static_cast<size_t>(cap) * q_dim * sizeof(float));
+      (void)cudaMemcpy(dk_tmp, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dv_tmp, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_ipos, h_init_pos.data(), h_init_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_tpos, h_tree_pos.data(), h_tree_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_bpos, h_bpos.data(), h_bpos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_bslots, h_bslots.data(), h_bslots.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_tmask, h_tmask.data(), h_tmask.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+
+      // Populate KV cache cleanly in format `KVF` (`rope_dim=0`, no norm)
+      const int pgrid = (cap * (n_h + n_hkv) + 7) / 8;
+      kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
+          nullptr, pgrid, dq_dummy, dk_tmp, dv_tmp, nullptr, nullptr, nullptr, nullptr, nullptr,
+          cap, n_h, n_hkv, D, /*rope_dim=*/0, 10000.0f, true, false, 1e-6f, false,
+          false, false, false, cap, d_ipos, nullptr, dkc, dvc, dks, dvs);
+
+      const void* v_ptr = same_kv_buf ? dkc : dvc;
+      const __half* vs_ptr = same_kv_buf ? dks : dvs;
+      const dim3 agrid(static_cast<unsigned>(n_h), static_cast<unsigned>(M_a));
+      const std::vector<float> h_sentinel(h_q.size(), -98765.0f);
+
+      auto verify_outputs = [&]() {
+        (void)cudaDeviceSynchronize();
+        std::vector<float> ha_ref(h_q.size()), ha_fast(h_q.size()), ha_sent(h_q.size());
+        std::vector<uint16_t> hr_ref(h_q.size()), hr_fast(h_q.size()), hr_only(h_q.size());
+        (void)cudaMemcpy(ha_ref.data(), da_ref, ha_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ha_fast.data(), da_fast, ha_fast.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(ha_sent.data(), da_sent, ha_sent.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hr_ref.data(), drot_ref, hr_ref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hr_fast.data(), drot_fast, hr_fast.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hr_only.data(), drot_only, hr_only.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < ha_ref.size(); ++i) {
+          worst_attn_err = std::max(worst_attn_err, static_cast<double>(std::fabs(ha_ref[i] - ha_fast[i])));
+          if (hr_ref[i] != hr_fast[i] || hr_ref[i] != hr_only[i]) ++fused_bit_mismatches;
+          if (ha_sent[i] != -98765.0f) ++sentinel_corrupts;
+        }
+      };
+
+      // (1) Tree / Decode FlashAttention (`launch_flash_attention`)
+      kern::gpu::k_flash_tree_attention<KVF><<<agrid, 256, 0, nullptr>>>(
+          dq, dkc, v_ptr, M_a, prefix, n_h, n_hkv, D, attn_scale, 0.0f, false, 0, cap,
+          d_tpos, nullptr, d_tmask, da_ref, dks, vs_ptr);
+      const bool f1 = kern::gpu::launch_flash_attention<KVF>(
+          nullptr, dq, dkc, v_ptr, M_a, prefix, n_h, n_hkv, D, attn_scale, 0.0f, false, 0, cap,
+          d_tpos, nullptr, d_tmask, da_fast, dks, vs_ptr, nullptr, nullptr, 0, 0, drot_fast, /*write_attn_out=*/true);
+      kern::gpu::launch_quantize_fitq_act(nullptr, da_fast, q_dim, M_a, q_dim, nullptr, nullptr, nullptr, drot_ref, /*vtq_r64=*/true);
+      (void)cudaMemcpy(da_sent, h_sentinel.data(), h_sentinel.size() * sizeof(float), cudaMemcpyHostToDevice);
+      const bool f2 = kern::gpu::launch_flash_attention<KVF>(
+          nullptr, dq, dkc, v_ptr, M_a, prefix, n_h, n_hkv, D, attn_scale, 0.0f, false, 0, cap,
+          d_tpos, nullptr, d_tmask, da_sent, dks, vs_ptr, nullptr, nullptr, 0, 0, drot_only, /*write_attn_out=*/false);
+      if (!f1 || !f2) ++fused_bit_mismatches;
+      verify_outputs();
+
+      // (2) Multi-Slot Batch Decode (`launch_flash_batch_decode`)
+      kern::gpu::k_flash_batch_decode<KVF><<<agrid, 256, 0, nullptr>>>(
+          dq, dkc, v_ptr, n_h, n_hkv, D, attn_scale, 0.0f, false, 0, cap, cap,
+          d_bpos, d_bslots, da_ref, dks, vs_ptr);
+      const bool b1 = kern::gpu::launch_flash_batch_decode<KVF>(
+          nullptr, dq, dkc, v_ptr, M_a, n_h, n_hkv, D, attn_scale, 0.0f, false, 0, cap, cap,
+          d_bpos, d_bslots, da_fast, dks, vs_ptr, nullptr, 0, drot_fast, /*write_attn_out=*/true);
+      kern::gpu::launch_quantize_fitq_act(nullptr, da_fast, q_dim, M_a, q_dim, nullptr, nullptr, nullptr, drot_ref, /*vtq_r64=*/true);
+      (void)cudaMemcpy(da_sent, h_sentinel.data(), h_sentinel.size() * sizeof(float), cudaMemcpyHostToDevice);
+      const bool b2 = kern::gpu::launch_flash_batch_decode<KVF>(
+          nullptr, dq, dkc, v_ptr, M_a, n_h, n_hkv, D, attn_scale, 0.0f, false, 0, cap, cap,
+          d_bpos, d_bslots, da_sent, dks, vs_ptr, nullptr, 0, drot_only, /*write_attn_out=*/false);
+      if (!b1 || !b2) ++fused_bit_mismatches;
+      verify_outputs();
+
+      (void)cudaFree(dq); (void)cudaFree(dq_dummy); (void)cudaFree(dk_tmp); (void)cudaFree(dv_tmp);
+      (void)cudaFree(da_ref); (void)cudaFree(da_fast); (void)cudaFree(da_sent);
+      (void)cudaFree(drot_ref); (void)cudaFree(drot_fast); (void)cudaFree(drot_only);
+      (void)cudaFree(dkc); (void)cudaFree(dvc); (void)cudaFree(dks); (void)cudaFree(dvs);
+      (void)cudaFree(d_ipos); (void)cudaFree(d_tpos); (void)cudaFree(d_bpos); (void)cudaFree(d_bslots); (void)cudaFree(d_tmask);
+    };
+
+    for (int D : {128, 256, 512}) {
+      run_attn_fuse_case.template operator()<kern::gpu::kKvFmtFp16>(D, false);
+      run_attn_fuse_case.template operator()<kern::gpu::kKvFmtInt8>(D, false);
+      run_attn_fuse_case.template operator()<kern::gpu::kKvFmtQ4Fwht>(D, false);
+    }
+    run_attn_fuse_case.template operator()<kern::gpu::kKvFmtInt8>(512, /*same_kv_buf=*/true);
+    run_attn_fuse_case.template operator()<kern::gpu::kKvFmtFp16>(512, /*same_kv_buf=*/true);
+    const bool ok_attn_fuse = (worst_attn_err < 2e-4) && (fused_bit_mismatches == 0) && (sentinel_corrupts == 0);
+    if (!ok_attn_fuse) ++failures;
+    std::printf(" [%s] Fast FlashAttn d=128/256/512 + Bit-Exact Fused VTQ 2x64 FWHT (Tree+Batch, FP16/INT8/Q4): err=%.2e, fuse_mm=%d, sent=%d\n",
+                ok_attn_fuse ? "PASS" : "FAIL", worst_attn_err, fused_bit_mismatches, sentinel_corrupts);
+
+    // 13c) Multi-Wave & High-Watermark `VoltaSplitKScratch` (`N = 5120` active S=2 Split-K + `N = 8192/25600/28672` S=1 bounds)
+    {
+      bool ok_hi_sk = true;
+      double min_cos_hi = 1.0;
+      double max_invar_hi = 0.0;
+      const int K_hi = 3072;  // nb=24, nb_split=3 -> exercises S=2 (N=5120) and S=1 bounds (N=8192/25600/28672) on 80-SM V100 sk_mode=0!
+      const int M_hi = 24;
+      const uint32_t tp_hi = vx::quant::vtq::kVTQ_T4;
+      const size_t rb_hi = vx::quant::row_bytes(tp_hi, K_hi);
+
+      std::vector<float> x_hi(static_cast<size_t>(M_hi) * K_hi);
+      for (float& v : x_hi) v = nd(rng) * 4.0f;
+      float* dx_hi = nullptr;
+      __half* dxr_hi = nullptr;
+      (void)cudaMalloc(&dx_hi, x_hi.size() * sizeof(float));
+      (void)cudaMalloc(&dxr_hi, x_hi.size() * sizeof(__half));
+      (void)cudaMemcpy(dx_hi, x_hi.data(), x_hi.size() * sizeof(float), cudaMemcpyHostToDevice);
+      kern::gpu::launch_quantize_fitq_act(nullptr, dx_hi, K_hi, M_hi, K_hi, nullptr, nullptr, nullptr, dxr_hi, /*vtq_r64=*/true);
+
+      for (int N_hi : {5120, 8192, 25600, 28672}) {
+        // Synthesize compact repeating 256-row VTQ_T4 tiles across N_hi rows so host setup runs in < 5 ms!
+        const int base_rows = 256;
+        std::vector<float> w_base_f(static_cast<size_t>(base_rows) * K_hi);
+        for (float& v : w_base_f) v = nd(rng);
+        std::vector<uint8_t> w_base_q(static_cast<size_t>(base_rows) * rb_hi);
+        double sqnr_b = 0.0;
+        (void)vtq128_encode_f32(device, static_cast<int>(tp_hi), w_base_f.data(), (base_rows * K_hi) / 128, w_base_q.data(), &sqnr_b);
+
+        std::vector<float> y_base_ref(static_cast<size_t>(M_hi) * base_rows, 0.0f);
+        std::vector<float> rdeq(static_cast<size_t>(K_hi));
+        for (int r = 0; r < base_rows; ++r) {
+          vx::quant::dequant_row(tp_hi, w_base_q.data() + static_cast<size_t>(r) * rb_hi, K_hi, rdeq.data());
+          for (int m = 0; m < M_hi; ++m) {
+            double acc = 0.0;
+            for (int k = 0; k < K_hi; ++k) acc += static_cast<double>(rdeq[static_cast<size_t>(k)]) * x_hi[static_cast<size_t>(m) * K_hi + k];
+            y_base_ref[static_cast<size_t>(m) * base_rows + r] = static_cast<float>(acc);
+          }
+        }
+        std::vector<uint8_t> w_base_qp(w_base_q.size());
+        kern::vtq_gpu::pack_vtq_qp(tp_hi, w_base_q.data(), base_rows, rb_hi, w_base_qp.data(), K_hi / 128);
+        std::vector<uint8_t> w_full_qp(static_cast<size_t>(N_hi) * rb_hi);
+        for (int r0 = 0; r0 < N_hi; r0 += base_rows) {
+          std::memcpy(w_full_qp.data() + static_cast<size_t>(r0) * rb_hi, w_base_qp.data(), w_base_qp.size());
+        }
+
+        uint8_t* dw_hi = nullptr;
+        float *dy1 = nullptr, *dy8 = nullptr, *dy16 = nullptr, *dy24 = nullptr;
+        (void)cudaMalloc(&dw_hi, w_full_qp.size() + 64);
+        (void)cudaMemset(dw_hi + w_full_qp.size(), 0, 64);
+        (void)cudaMemcpy(dw_hi, w_full_qp.data(), w_full_qp.size(), cudaMemcpyHostToDevice);
+        (void)cudaMalloc(&dy1, static_cast<size_t>(N_hi) * sizeof(float));
+        (void)cudaMalloc(&dy8, static_cast<size_t>(8) * N_hi * sizeof(float));
+        (void)cudaMalloc(&dy16, static_cast<size_t>(16) * N_hi * sizeof(float));
+        (void)cudaMalloc(&dy24, static_cast<size_t>(M_hi) * N_hi * sizeof(float));
+
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp_hi, dw_hi, rb_hi, N_hi, K_hi, dx_hi, K_hi,
+                                            nullptr, nullptr, nullptr, 1, dy1, N_hi, false, false, true, dxr_hi, true, nullptr, 0, true);
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp_hi, dw_hi, rb_hi, N_hi, K_hi, dx_hi, K_hi,
+                                            nullptr, nullptr, nullptr, 8, dy8, N_hi, false, false, true, dxr_hi, true, nullptr, 0, true);
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp_hi, dw_hi, rb_hi, N_hi, K_hi, dx_hi, K_hi,
+                                            nullptr, nullptr, nullptr, 16, dy16, N_hi, false, false, true, dxr_hi, true, nullptr, 0, true);
+        kern::gpu::launch_dense_linear_cuda(nullptr, tp_hi, dw_hi, rb_hi, N_hi, K_hi, dx_hi, K_hi,
+                                            nullptr, nullptr, nullptr, M_hi, dy24, N_hi, false, false, true, dxr_hi, true, nullptr, 0, true);
+        const cudaError_t cerr = cudaDeviceSynchronize();
+        if (cerr != cudaSuccess) ok_hi_sk = false;
+
+        std::vector<float> h1(static_cast<size_t>(N_hi)), h8(static_cast<size_t>(8) * N_hi);
+        std::vector<float> h16(static_cast<size_t>(16) * N_hi), h24(static_cast<size_t>(M_hi) * N_hi);
+        (void)cudaMemcpy(h1.data(), dy1, h1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h8.data(), dy8, h8.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h16.data(), dy16, h16.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h24.data(), dy24, h24.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        std::vector<float> y_full_ref(static_cast<size_t>(M_hi) * N_hi);
+        for (int m = 0; m < M_hi; ++m) {
+          for (int r0 = 0; r0 < N_hi; r0 += base_rows) {
+            std::memcpy(y_full_ref.data() + static_cast<size_t>(m) * N_hi + r0,
+                        y_base_ref.data() + static_cast<size_t>(m) * base_rows,
+                        static_cast<size_t>(base_rows) * sizeof(float));
+          }
+        }
+        std::vector<float> ref1(y_full_ref.begin(), y_full_ref.begin() + N_hi);
+        std::vector<float> ref16(y_full_ref.begin(), y_full_ref.begin() + static_cast<size_t>(16) * N_hi);
+        min_cos_hi = std::min({min_cos_hi, cosine_similarity(ref1, h1),
+                               cosine_similarity(ref16, h16), cosine_similarity(y_full_ref, h24)});
+        for (size_t i = 0; i < h8.size(); ++i) {
+          max_invar_hi = std::max(max_invar_hi, static_cast<double>(std::fabs(h8[i] - h16[i])));
+        }
+
+        (void)cudaFree(dw_hi); (void)cudaFree(dy1); (void)cudaFree(dy8); (void)cudaFree(dy16); (void)cudaFree(dy24);
+      }
+      (void)cudaFree(dx_hi); (void)cudaFree(dxr_hi);
+      ok_hi_sk = ok_hi_sk && (min_cos_hi > 0.99999) && (max_invar_hi == 0.0);
+      if (!ok_hi_sk) ++failures;
+      std::printf(" [%s] Multi-Wave & High-Watermark Volta Split-K (N=5120/8192/25600/28672 VTQ_T4, K=%d, M=1/8/16/24): min_cos=%.7f, m8_vs_m16=%.1e\n",
+                  ok_hi_sk ? "PASS" : "FAIL", K_hi, min_cos_hi, max_invar_hi);
+    }
+
+    // 13d) End-to-End Gemma-4 `VTQ_T4` (`d=256` SWA + `d=512` Global `k_eq_v` + `p-RoPE` + Fused `Attn->VTQ` + Packed QKV Prefill M=36)
+    {
+      auto g4_vtq = ref::make_synthetic_gemma4_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
+                                                    /*fitq_type=*/vx::quant::vtq::kVTQ_T4, /*swa_window=*/8, /*use_gpu_encoder=*/true);
+      plan::SplitPlan p_vram{};
+      p_vram.layers.resize(4);
+      for (int l = 0; l < 4; ++l) {
+        p_vram.layers[static_cast<size_t>(l)].layer_idx = l;
+        p_vram.layers[static_cast<size_t>(l)].attn_in_vram = true;
+        p_vram.layers[static_cast<size_t>(l)].total_ffn_blocks128 = 12;
+        p_vram.layers[static_cast<size_t>(l)].vram_ffn_blocks128 = 12;
+      }
+      ref::GoldenCpuReference gold(g4_vtq, 128, /*kv_int8=*/true);
+      engine::EngineConfig gcfg;
+      gcfg.device = device;
+      gcfg.max_context = 128;
+      gcfg.allow_imma = true;
+      gcfg.force_wmma_fp16 = true;
+      engine::HybridDenseEngine eng_g4(g4_vtq, p_vram, gcfg);
+
+      // 36 tokens >= 32 triggers `packed_qkvg` prefill GEMM on Gemma-4 `d=256` Local & `d=512` Global `k_eq_v`!
+      std::vector<int32_t> g_toks(36);
+      for (int i = 0; i < 36; ++i) g_toks[static_cast<size_t>(i)] = (i * 19 + 5) % 256;
+      std::vector<float> ref_l(256), ar_l(256), pf_l(256);
+      double max_ar_kl = 0.0;
+      for (int32_t tk : g_toks) {
+        gold.forward_token(tk, ref_l.data());
+        (void)eng_g4.decode_one(tk, ar_l.data());
+        max_ar_kl = std::max(max_ar_kl, kl_divergence_logits(ref_l.data(), ar_l.data(), 256));
+      }
+      eng_g4.reset_kv();
+      const int32_t pf_top = eng_g4.prefill(g_toks, pf_l.data());
+      const int32_t ref_top = static_cast<int32_t>(std::max_element(ref_l.begin(), ref_l.end()) - ref_l.begin());
+      const double pf_kl = kl_divergence_logits(ref_l.data(), pf_l.data(), 256);
+
+      // Verify M=1 AR vs B=16 SpecTree lossless parity with Fused Attn->VTQ active!
+      eng_g4.reset_kv();
+      std::vector<int32_t> ar_seq;
+      int32_t tok = eng_g4.prefill(g_toks, nullptr);
+      ar_seq.push_back(tok);
+      while (ar_seq.size() < 12) {
+        tok = eng_g4.decode_one(tok, nullptr);
+        ar_seq.push_back(tok);
+      }
+      engine::HybridDenseEngine draft_g4(g4_vtq, p_vram, gcfg);
+      spec::SpecConfig scfg;
+      scfg.window_size = 16;
+      scfg.draft_chain_len = 6;
+      scfg.temperature = 0.0f;
+      const auto sres = spec::generate_speculative(eng_g4, &draft_g4, g_toks, 12, -1, scfg);
+      int g4_mm = 0;
+      for (size_t i = 0; i < ar_seq.size(); ++i) {
+        if (i >= sres.tokens.size() || ar_seq[i] != sres.tokens[i]) ++g4_mm;
+      }
+      const bool kv_sync_ok = (eng_g4.seq_len() == draft_g4.seq_len());
+      const bool ok_g4_vtq = (max_ar_kl < 1.5e-3) && (pf_kl < 1.5e-3) && (pf_top == ref_top) && (g4_mm == 0) && kv_sync_ok;
+      if (!ok_g4_vtq) ++failures;
+      std::printf(" [%s] End-to-End Gemma-4 VTQ_T4 (d=256/512 Fused Attn->VTQ + Packed Prefill M=36 + SpecTree): ar_KL=%.2e, pf_KL=%.2e, spec_mm=%d/12, kv_sync=%d/%d\n",
+                  ok_g4_vtq ? "PASS" : "FAIL", max_ar_kl, pf_kl, g4_mm, draft_g4.seq_len(), eng_g4.seq_len());
+    }
+
+    // 13e) Native Volta `m8n8k4` Large FlashPrefill (`HEAD_DIM = 256` SWA ring-wrap & `HEAD_DIM = 512` Global, `M = 64`, prefix = 88)
+    //      verified against reference `k_flash_tree_attention` across FP16 / INT8 / Q4-FWHT!
+    {
+      double worst_pf_large_err = 0.0;
+      auto run_pf_large = [&]<int KVF>(int D, bool is_swa) {
+        const int M_pf = 64;
+        const int pref = 88;
+        const int tot_t = pref + M_pf;  // 152 > ring_cap(128): genuinely wraps SWA ring while keeping all keys [48..151] intact!
+        const int n_h = 8;
+        const int n_hkv = 2;
+        const int q_dim = n_h * D;
+        const int kv_dim = n_hkv * D;
+        const int swa_win = is_swa ? 40 : 0;
+        const int ring_cap = is_swa ? 128 : (tot_t + 8);
+        const float ascale = 1.0f / std::sqrt(static_cast<float>(D));
+
+        std::vector<float> h_q(static_cast<size_t>(M_pf) * q_dim);
+        std::vector<float> h_k(static_cast<size_t>(tot_t) * kv_dim);
+        std::vector<float> h_v(static_cast<size_t>(tot_t) * kv_dim);
+        for (float& x : h_q) x = nd(rng) * 3.0f;
+        for (float& x : h_k) x = nd(rng) * 3.0f;
+        for (float& x : h_v) x = nd(rng) * 3.0f;
+        std::vector<int32_t> h_all_pos(static_cast<size_t>(tot_t));
+        for (int t = 0; t < tot_t; ++t) h_all_pos[static_cast<size_t>(t)] = t;
+        std::vector<int32_t> h_q_pos(static_cast<size_t>(M_pf));
+        for (int m = 0; m < M_pf; ++m) h_q_pos[static_cast<size_t>(m)] = pref + m;
+
+        const size_t kv_bytes = (KVF == kern::gpu::kKvFmtQ4Fwht)
+                                    ? (static_cast<size_t>(ring_cap) * kv_dim / 2)
+                                    : (static_cast<size_t>(ring_cap) * kv_dim * ((KVF == kern::gpu::kKvFmtInt8) ? 1u : 2u));
+        const size_t sc_elems = static_cast<size_t>(ring_cap) * n_hkv;
+
+        float *dq = nullptr, *dq_init = nullptr, *dk_in = nullptr, *dv_in = nullptr, *do_pf = nullptr, *do_ref = nullptr;
+        void *dkc = nullptr, *dvc = nullptr;
+        __half *dks = nullptr, *dvs = nullptr;
+        int32_t *d_all_pos = nullptr, *d_q_pos = nullptr;
+
+        (void)cudaMalloc(&dq, h_q.size() * sizeof(float));
+        (void)cudaMalloc(&dq_init, static_cast<size_t>(tot_t) * q_dim * sizeof(float));
+        (void)cudaMalloc(&dk_in, h_k.size() * sizeof(float));
+        (void)cudaMalloc(&dv_in, h_v.size() * sizeof(float));
+        (void)cudaMalloc(&do_pf, h_q.size() * sizeof(float));
+        (void)cudaMalloc(&do_ref, h_q.size() * sizeof(float));
+        (void)cudaMalloc(&dkc, kv_bytes); (void)cudaMalloc(&dvc, kv_bytes);
+        (void)cudaMalloc(&dks, sc_elems * sizeof(__half)); (void)cudaMalloc(&dvs, sc_elems * sizeof(__half));
+        (void)cudaMalloc(&d_all_pos, h_all_pos.size() * sizeof(int32_t));
+        (void)cudaMalloc(&d_q_pos, h_q_pos.size() * sizeof(int32_t));
+
+        (void)cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemset(dq_init, 0, static_cast<size_t>(tot_t) * q_dim * sizeof(float));
+        (void)cudaMemcpy(dk_in, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dv_in, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_all_pos, h_all_pos.data(), h_all_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_q_pos, h_q_pos.data(), h_q_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        // Two-pass collision-free KV population (prefix [0..87] then chunk [88..151] wrapping slots [0..23] safely!)
+        const int pgrid1 = (pref * (n_h + n_hkv) + 7) / 8;
+        kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
+            nullptr, pgrid1, dq_init, dk_in, dv_in, nullptr, nullptr, nullptr, nullptr, nullptr,
+            pref, n_h, n_hkv, D, /*rope_dim=*/0, 10000.0f, true, false, 1e-6f, false,
+            false, false, is_swa, ring_cap, d_all_pos, nullptr, dkc, dvc, dks, dvs);
+        const int pgrid2 = (M_pf * (n_h + n_hkv) + 7) / 8;
+        kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
+            nullptr, pgrid2,
+            dq_init + static_cast<size_t>(pref) * q_dim,
+            dk_in + static_cast<size_t>(pref) * kv_dim,
+            dv_in + static_cast<size_t>(pref) * kv_dim,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            M_pf, n_h, n_hkv, D, /*rope_dim=*/0, 10000.0f, true, false, 1e-6f, false,
+            false, false, is_swa, ring_cap, d_all_pos + pref, nullptr, dkc, dvc, dks, dvs);
+
+        const bool pf_ret = kern::gpu::launch_flash_attention<KVF>(
+            nullptr, dq, dkc, dvc, M_pf, pref, n_h, n_hkv, D, ascale, /*softcap=*/0.0f,
+            is_swa, swa_win, ring_cap, d_q_pos, nullptr, nullptr, do_pf, dks, dvs);
+        if (pf_ret) worst_pf_large_err = 999.0;  // Prefill path must return false!
+
+        const dim3 rgrid(static_cast<unsigned>(n_h), static_cast<unsigned>(M_pf));
+        kern::gpu::k_flash_tree_attention<KVF><<<rgrid, 256, 0, nullptr>>>(
+            dq, dkc, dvc, M_pf, pref, n_h, n_hkv, D, ascale, /*softcap=*/0.0f,
+            is_swa, swa_win, ring_cap, d_q_pos, nullptr, nullptr, do_ref, dks, dvs);
+        (void)cudaDeviceSynchronize();
+
+        std::vector<float> h_pf(h_q.size()), h_ref(h_q.size());
+        (void)cudaMemcpy(h_pf.data(), do_pf, h_pf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(h_ref.data(), do_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < h_pf.size(); ++i) {
+          worst_pf_large_err = std::max(worst_pf_large_err, static_cast<double>(std::fabs(h_pf[i] - h_ref[i])));
+        }
+
+        (void)cudaFree(dq); (void)cudaFree(dq_init); (void)cudaFree(dk_in); (void)cudaFree(dv_in);
+        (void)cudaFree(do_pf); (void)cudaFree(do_ref);
+        (void)cudaFree(dkc); (void)cudaFree(dvc); (void)cudaFree(dks); (void)cudaFree(dvs);
+        (void)cudaFree(d_all_pos); (void)cudaFree(d_q_pos);
+      };
+
+      run_pf_large.template operator()<kern::gpu::kKvFmtFp16>(256, /*is_swa=*/true);
+      run_pf_large.template operator()<kern::gpu::kKvFmtInt8>(256, /*is_swa=*/true);
+      run_pf_large.template operator()<kern::gpu::kKvFmtQ4Fwht>(256, /*is_swa=*/true);
+      run_pf_large.template operator()<kern::gpu::kKvFmtFp16>(512, /*is_swa=*/false);
+      run_pf_large.template operator()<kern::gpu::kKvFmtInt8>(512, /*is_swa=*/false);
+      run_pf_large.template operator()<kern::gpu::kKvFmtQ4Fwht>(512, /*is_swa=*/false);
+
+      const bool ok_pf_large = (worst_pf_large_err < 3e-3);
+      if (!ok_pf_large) ++failures;
+      std::printf(" [%s] Native Volta m8n8k4 Large FlashPrefill (d=256 SWA ring-wrap & d=512 Global, M=64, pref=88, FP16/INT8/Q4): max_err=%.2e\n",
+                  ok_pf_large ? "PASS" : "FAIL", worst_pf_large_err);
+    }
+  }
+
   std::printf("================================================================================\n");
   std::printf(" kcheck summary: %d failure(s)\n", failures);
   std::printf("================================================================================\n");

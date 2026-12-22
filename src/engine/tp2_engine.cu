@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,54 @@ inline constexpr bool is_trellis128_type(uint32_t t) {
   return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
 }
 
+struct Tp2DeviceArena {
+  uint8_t* base = nullptr;
+  size_t total = 0;
+  size_t cursor = 0;
+  int dev = -1;
+
+  Tp2DeviceArena() = default;
+  ~Tp2DeviceArena() { free_all(); }
+  Tp2DeviceArena(const Tp2DeviceArena&) = delete;
+  Tp2DeviceArena& operator=(const Tp2DeviceArena&) = delete;
+
+  static inline size_t align256(size_t n) { return (n + 255ull) & ~size_t(255); }
+  void reserve(size_t n) {
+    if (n > 0) total += align256(n);
+  }
+  void alloc(bool zero_all) {
+    if (total == 0) return;
+    (void)cudaGetDevice(&dev);
+    AXD_TP2_CK(cudaMalloc(&base, total));
+    if (zero_all) AXD_TP2_CK(cudaMemset(base, 0, total));
+    cursor = 0;
+  }
+  uint8_t* take(size_t n) {
+    if (n == 0) return nullptr;
+    const size_t step = align256(n);
+    if (cursor + step > total) {
+      vx::fail("Tp2DenseEngine DeviceArena overflow ({} + {} > {})", cursor, step, total);
+    }
+    uint8_t* p = base + cursor;
+    cursor += step;
+    return p;
+  }
+  void free_all() {
+    if (base) {
+      int prev_dev = -1;
+      if (dev >= 0) {
+        (void)cudaGetDevice(&prev_dev);
+        if (prev_dev != dev) (void)cudaSetDevice(dev);
+      }
+      (void)cudaFree(base);
+      if (dev >= 0 && prev_dev >= 0 && prev_dev != dev) (void)cudaSetDevice(prev_dev);
+      base = nullptr;
+    }
+    total = cursor = 0;
+    dev = -1;
+  }
+};
+
 void* cuda_alloc_padded(size_t nbytes) {
   if (nbytes == 0) return nullptr;
   void* p = nullptr;
@@ -55,20 +105,32 @@ void* cuda_alloc_padded(size_t nbytes) {
   return p;
 }
 
-float* upload_fp32_slice(const std::vector<float>& v, size_t off = 0, size_t len = 0) {
+float* upload_fp32_slice(const std::vector<float>& v, size_t off = 0, size_t len = 0, Tp2DeviceArena* arena = nullptr) {
   if (v.empty()) return nullptr;
   const size_t n = (len > 0) ? len : (v.size() - off);
   if (n == 0 || off + n > v.size()) return nullptr;
+  const size_t bytes = n * sizeof(float);
   void* d = nullptr;
-  AXD_TP2_CK(cudaMalloc(&d, n * sizeof(float)));
-  AXD_TP2_CK(cudaMemcpy(d, v.data() + off, n * sizeof(float), cudaMemcpyHostToDevice));
+  if (arena) {
+    d = arena->take(bytes);
+  } else {
+    AXD_TP2_CK(cudaMalloc(&d, bytes));
+  }
+  AXD_TP2_CK(cudaMemcpy(d, v.data() + off, bytes, cudaMemcpyHostToDevice));
   return static_cast<float*>(d);
 }
 
-uint8_t* upload_raw_rows(const uint8_t* src, size_t bytes) {
+uint8_t* upload_raw_rows(const uint8_t* src, size_t bytes, Tp2DeviceArena* arena = nullptr) {
   if (!src || bytes == 0) return nullptr;
-  uint8_t* d = static_cast<uint8_t*>(cuda_alloc_padded(bytes));
-  AXD_TP2_CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+  uint8_t* d = nullptr;
+  if (arena) {
+    d = arena->take(bytes + 64);
+    AXD_TP2_CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+    AXD_TP2_CK(cudaMemset(d + bytes, 0, 64));
+  } else {
+    d = static_cast<uint8_t*>(cuda_alloc_padded(bytes));
+    AXD_TP2_CK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+  }
   return d;
 }
 
@@ -76,7 +138,8 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
                                std::span<const std::pair<const uint8_t*, int>> segs,
                                size_t src_rb,
                                int ncols,
-                               bool& out_is_sp) {
+                               bool& out_is_sp,
+                               Tp2DeviceArena* arena = nullptr) {
   int total_rows = 0;
   for (const auto& sg : segs) total_rows += sg.second;
   if (total_rows <= 0 || src_rb == 0) {
@@ -102,12 +165,18 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
     }
     out_is_sp = false;
   }
-  return upload_raw_rows(host_buf.data(), total_bytes);
+  return upload_raw_rows(host_buf.data(), total_bytes, arena);
 }
 
-uint8_t* upload_fitq_sp_matrix(uint32_t type, const uint8_t* src, int nrows, size_t src_rb, int ncols, bool& out_is_sp) {
+uint8_t* upload_fitq_sp_matrix(uint32_t type,
+                               const uint8_t* src,
+                               int nrows,
+                               size_t src_rb,
+                               int ncols,
+                               bool& out_is_sp,
+                               Tp2DeviceArena* arena = nullptr) {
   const std::pair<const uint8_t*, int> one{src, nrows};
-  return upload_fitq_sp_concat(type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, ncols, out_is_sp);
+  return upload_fitq_sp_concat(type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, ncols, out_is_sp, arena);
 }
 
 struct alignas(16) Tp2StepMeta {
@@ -260,6 +329,28 @@ static __global__ void __launch_bounds__(256) k_tp2_pack_layer_tap_bf16(
   }
 }
 
+static __global__ void k_tp2_ll16_link_probe(uint4* __restrict__ peer_inbox,
+                                             const uint4* __restrict__ my_inbox,
+                                             uint4 send_pkt,
+                                             uint4 expect_pkt,
+                                             uint32_t* __restrict__ out_ok) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  kern::tp2::tp2_st_u4_vol(peer_inbox, send_pkt);
+  const unsigned long long t_end = kern::tp2::tp2_gtime() + 150ull * 1000 * 1000;  // 150 ms max probe timeout
+  uint4 rv{};
+  uint32_t spins = 0;
+  while ((rv = kern::tp2::tp2_ld_u4_vol(my_inbox)).w != expect_pkt.w) {
+    if ((++spins & 4095u) == 0u && kern::tp2::tp2_gtime() > t_end) {
+      *out_ok = 0u;
+      return;
+    }
+  }
+  *out_ok = (rv.x == expect_pkt.x && rv.y == expect_pkt.y &&
+             rv.z == expect_pkt.z && rv.w == expect_pkt.w)
+                ? 1u
+                : 0u;
+}
+
 }  // namespace
 
 struct HybridDenseEngine::Tp2Impl::State {
@@ -354,6 +445,8 @@ struct HybridDenseEngine::Tp2Impl::State {
     uint8_t* d_output_head = nullptr;
 
     std::vector<LayerRuntime> layers;
+    Tp2DeviceArena kv_arena;
+    Tp2DeviceArena w_arena;
     Tp2LayerKvCommitDesc* d_kv_commit_descs = nullptr;
     int32_t* d_all_tree_slots_swa = nullptr;
 
@@ -683,9 +776,21 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     max_batch = std::min(kPrefillChunkSize, max_batch_cap);
     {
-      const uint64_t raw_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
-                                     ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
-                                     : 0ull;
+      const uint64_t plan_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
+                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
+                                      : 0ull;
+      uint64_t live_spare = plan_spare;
+      for (int r = 0; r < 2; ++r) {
+        AXD_TP2_CK(cudaSetDevice(rk[r].dev));
+        size_t live_free_b = 0, live_total_b = 0;
+        if (cudaMemGetInfo(&live_free_b, &live_total_b) == cudaSuccess) {
+          const uint64_t r_spare = (static_cast<uint64_t>(live_free_b) > plan.total_vram_used_bytes)
+                                       ? (static_cast<uint64_t>(live_free_b) - plan.total_vram_used_bytes)
+                                       : 0ull;
+          live_spare = std::min(live_spare, r_spare);
+        }
+      }
+      const uint64_t raw_spare = std::min(plan_spare, live_spare);
       const uint64_t extra_post_reserve =
           (cfg.reserved_vram_after_engine > plan.mmproj_vram_bytes)
               ? (cfg.reserved_vram_after_engine - plan.mmproj_vram_bytes)
@@ -730,6 +835,7 @@ struct HybridDenseEngine::Tp2Impl::State {
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
       const uint64_t extra_wmma_unpack =
           wmma_preview ? (static_cast<uint64_t>(pre_max_ff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
+      // `OPT-7` Tp2DeviceArena eliminates per-layer 2 MiB VMM rounding; 256 MiB cushion preserves full 4096 promotion.
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
       for (int cand : {4096, 2048, 1024}) {
         const int eff_cand = std::min({cand, max_batch_cap, std::max(kPrefillChunkSize, cfg.max_context)});
@@ -825,6 +931,77 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
       }
 
+      // Single-Slab Zero-VMM-Fragmentation Pre-Pass (`OPT-7`) per TP rank:
+      for (int l = 0; l < spec.n_layer; ++l) {
+        const auto& ls = spec.layers[l];
+        const auto& lw = rw.layers[l];
+        const int nh_l = ls.n_head / 2;
+        const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
+        const int nhkv_l = kvs ? (ls.n_head_kv / 2) : ls.n_head_kv;
+        const int ql = nh_l * ls.head_dim;
+        const int kvl = nhkv_l * ls.head_dim;
+
+        auto res_f32 = [&](const std::vector<float>& v, size_t off = 0, size_t len = 0) {
+          if (v.empty()) return;
+          const size_t n = (len > 0) ? len : (v.size() - off);
+          if (n > 0 && off + n <= v.size()) rs.w_arena.reserve(n * sizeof(float));
+        };
+        res_f32(lw.attn_norm);
+        res_f32(lw.q_norm);
+        res_f32(lw.k_norm);
+        res_f32(lw.post_attn_norm);
+        res_f32(lw.ffn_norm);
+        res_f32(lw.post_ffn_norm);
+        if (lw.has_layer_scalar) rs.w_arena.reserve(sizeof(float));
+        const size_t q_off_s = static_cast<size_t>(r * ql);
+        const size_t kv_off_s = kvs ? static_cast<size_t>(r * kvl) : 0ull;
+        if (!lw.bq.empty()) res_f32(lw.bq, q_off_s, static_cast<size_t>(ql));
+        if (!lw.bk.empty()) res_f32(lw.bk, kv_off_s, static_cast<size_t>(kvl));
+        if (!lw.bv.empty()) res_f32(lw.bv, kv_off_s, static_cast<size_t>(kvl));
+
+        int qkvg_r = ql + kvl;
+        if (!ls.k_eq_v) qkvg_r += kvl;
+        if (ls.has_attn_gate && lw.wgate.ptr()) qkvg_r += ql;
+        if (qkvg_r > 0 && lw.wq.row_bytes() > 0) {
+          rs.w_arena.reserve(static_cast<size_t>(qkvg_r) * lw.wq.row_bytes() + 64);
+        }
+        const size_t rb_wo_l = vx::quant::row_bytes(lw.wq.type, ql);
+        if (spec.n_embd > 0 && rb_wo_l > 0) {
+          rs.w_arena.reserve(static_cast<size_t>(spec.n_embd) * rb_wo_l + 64);
+        }
+
+        const int kv_cap_l = ls.is_sliding
+                                 ? plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, max_batch, kMaxSpecWindow)
+                                 : (global_scratch_base + kMaxSpecWindow + 8);
+        const size_t total_kv_toks = ls.is_sliding
+                                         ? (static_cast<size_t>(kv_cap_l) * static_cast<size_t>(num_slots))
+                                         : static_cast<size_t>(kv_cap_l);
+        const size_t kv_bytes = total_kv_toks * tp2_kv_row_bytes(kvl, kv_fmt);
+        rs.kv_arena.reserve(kv_bytes);
+        rs.kv_arena.reserve(kv_bytes);
+        if (kv_fmt != kern::gpu::kKvFmtFp16) {
+          const size_t sc_bytes = total_kv_toks * static_cast<size_t>(nhkv_l) * sizeof(__half);
+          rs.kv_arena.reserve(sc_bytes);
+          rs.kv_arena.reserve(sc_bytes);
+        }
+
+        const uint32_t ft = lw.ffn_gate.type;
+        const int ffn_unit = is_trellis128_type(ft) ? 128 : 32;
+        const int tot_blks = ls.n_ff / ffn_unit;
+        const int blk0 = (tot_blks + 1) / 2;
+        const int blk1 = tot_blks - blk0;
+        const int ff_l = (r == 0) ? (blk0 * ffn_unit) : (blk1 * ffn_unit);
+        if (ff_l > 0 && lw.ffn_gate.row_bytes() > 0) {
+          rs.w_arena.reserve(static_cast<size_t>(2 * ff_l) * lw.ffn_gate.row_bytes() + 64);
+        }
+        const size_t rb_dn_l = vx::quant::row_bytes(ft, ff_l);
+        if (spec.n_embd > 0 && rb_dn_l > 0) {
+          rs.w_arena.reserve(static_cast<size_t>(spec.n_embd) * rb_dn_l + 64);
+        }
+      }
+      rs.kv_arena.alloc(/*zero_all=*/true);
+      rs.w_arena.alloc(/*zero_all=*/false);
+
       // Shard and upload all transformer layers
       rs.layers.resize(static_cast<size_t>(spec.n_layer));
       bool any_attn_gate = false;
@@ -845,18 +1022,18 @@ struct HybridDenseEngine::Tp2Impl::State {
         rs.max_kv_local = std::max(rs.max_kv_local, rt.kv_local);
         if (ls.has_attn_gate) any_attn_gate = true;
 
-        rt.d_attn_norm = upload_fp32_slice(lw.attn_norm);
-        rt.d_q_norm = upload_fp32_slice(lw.q_norm);
-        rt.d_k_norm = upload_fp32_slice(lw.k_norm);
-        rt.d_post_attn_norm = upload_fp32_slice(lw.post_attn_norm);
-        rt.d_ffn_norm = upload_fp32_slice(lw.ffn_norm);
-        rt.d_post_ffn_norm = upload_fp32_slice(lw.post_ffn_norm);
+        rt.d_attn_norm = upload_fp32_slice(lw.attn_norm, 0, 0, &rs.w_arena);
+        rt.d_q_norm = upload_fp32_slice(lw.q_norm, 0, 0, &rs.w_arena);
+        rt.d_k_norm = upload_fp32_slice(lw.k_norm, 0, 0, &rs.w_arena);
+        rt.d_post_attn_norm = upload_fp32_slice(lw.post_attn_norm, 0, 0, &rs.w_arena);
+        rt.d_ffn_norm = upload_fp32_slice(lw.ffn_norm, 0, 0, &rs.w_arena);
+        rt.d_post_ffn_norm = upload_fp32_slice(lw.post_ffn_norm, 0, 0, &rs.w_arena);
         if (lw.has_layer_scalar) {
-          rt.d_layer_scalar = upload_fp32_slice({lw.layer_scalar});
+          rt.d_layer_scalar = upload_fp32_slice({lw.layer_scalar}, 0, 0, &rs.w_arena);
         }
-        if (!lw.bq.empty()) rt.d_bq = upload_fp32_slice(lw.bq, static_cast<size_t>(q_off), static_cast<size_t>(rt.q_local));
-        if (!lw.bk.empty()) rt.d_bk = upload_fp32_slice(lw.bk, static_cast<size_t>(kv_off), static_cast<size_t>(rt.kv_local));
-        if (!lw.bv.empty()) rt.d_bv = upload_fp32_slice(lw.bv, static_cast<size_t>(kv_off), static_cast<size_t>(rt.kv_local));
+        if (!lw.bq.empty()) rt.d_bq = upload_fp32_slice(lw.bq, static_cast<size_t>(q_off), static_cast<size_t>(rt.q_local), &rs.w_arena);
+        if (!lw.bk.empty()) rt.d_bk = upload_fp32_slice(lw.bk, static_cast<size_t>(kv_off), static_cast<size_t>(rt.kv_local), &rs.w_arena);
+        if (!lw.bv.empty()) rt.d_bv = upload_fp32_slice(lw.bv, static_cast<size_t>(kv_off), static_cast<size_t>(rt.kv_local), &rs.w_arena);
 
         rt.attn_type = lw.wq.type;
         rt.rb_qkv_in = lw.wq.row_bytes();
@@ -872,7 +1049,7 @@ struct HybridDenseEngine::Tp2Impl::State {
           }
           rt.qkvg_rows_local = 0;
           for (const auto& sg : qkvg_segs) rt.qkvg_rows_local += sg.second;
-          rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp);
+          rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp, &rs.w_arena);
         }
 
         // Row-parallel Wo column slice `[q_off, q_off + q_local)`
@@ -886,10 +1063,10 @@ struct HybridDenseEngine::Tp2Impl::State {
                         lw.wo.ptr() + static_cast<size_t>(i) * full_wo_rb + wo_col_off_b,
                         rt.rb_wo_local);
           }
-          rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, wo_tmp.data(), spec.n_embd, rt.rb_wo_local, rt.q_local, rt.wo_is_sp);
+          rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, wo_tmp.data(), spec.n_embd, rt.rb_wo_local, rt.q_local, rt.wo_is_sp, &rs.w_arena);
         }
 
-        // Local sharded KV cache: per-slot SWA rings (shared planner formula) + unified Paged Global KV Pool!
+        // Slice pre-zeroed `rs.kv_arena` for per-slot SWA rings + unified Paged Global KV Pool:
         rt.swa_ring_cap = ls.is_sliding
                               ? plan::compute_swa_ring_cap_tokens(ls.sliding_window, cfg.max_context, max_batch)
                               : 0;
@@ -900,16 +1077,12 @@ struct HybridDenseEngine::Tp2Impl::State {
                                          ? (static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(num_slots))
                                          : static_cast<size_t>(rt.kv_cap_tokens);
         const size_t kv_bytes = total_kv_toks * tp2_kv_row_bytes(rt.kv_local, kv_fmt);
-        AXD_TP2_CK(cudaMalloc(&rt.d_k_cache, kv_bytes));
-        AXD_TP2_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
-        AXD_TP2_CK(cudaMemset(rt.d_k_cache, 0, kv_bytes));
-        AXD_TP2_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
+        rt.d_k_cache = rs.kv_arena.take(kv_bytes);
+        rt.d_v_cache = rs.kv_arena.take(kv_bytes);
         if (kv_fmt != kern::gpu::kKvFmtFp16) {
           const size_t sc_bytes = total_kv_toks * static_cast<size_t>(rt.n_head_kv_local) * sizeof(__half);
-          AXD_TP2_CK(cudaMalloc(&rt.d_k_scale, sc_bytes));
-          AXD_TP2_CK(cudaMalloc(&rt.d_v_scale, sc_bytes));
-          AXD_TP2_CK(cudaMemset(rt.d_k_scale, 0, sc_bytes));
-          AXD_TP2_CK(cudaMemset(rt.d_v_scale, 0, sc_bytes));
+          rt.d_k_scale = reinterpret_cast<__half*>(rs.kv_arena.take(sc_bytes));
+          rt.d_v_scale = reinterpret_cast<__half*>(rs.kv_arena.take(sc_bytes));
         }
 
         // Column-parallel Gate+Up & Row-parallel Down FFN sharding
@@ -929,7 +1102,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         };
         rt.d_gate_up = upload_fitq_sp_concat(
             rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_segs, 2),
-            rt.rb_gu, spec.n_embd, rt.gu_is_sp);
+            rt.rb_gu, spec.n_embd, rt.gu_is_sp, &rs.w_arena);
 
         const size_t full_down_rb = lw.ffn_down.row_bytes();
         const size_t dn_col_off_b = (ff_off > 0) ? vx::quant::row_bytes(rt.ffn_type, ff_off) : 0;
@@ -942,7 +1115,7 @@ struct HybridDenseEngine::Tp2Impl::State {
                         rt.rb_down_local);
           }
           rt.d_down = upload_fitq_sp_matrix(
-              rt.ffn_type, down_tmp.data(), spec.n_embd, rt.rb_down_local, rt.ff_local, rt.down_is_sp);
+              rt.ffn_type, down_tmp.data(), spec.n_embd, rt.rb_down_local, rt.ff_local, rt.down_is_sp, &rs.w_arena);
         }
 
         // Gemma-4 PLE per-layer weights (replicated on both ranks):
@@ -1001,6 +1174,10 @@ struct HybridDenseEngine::Tp2Impl::State {
           upload_col_par(ll.ffn_up, ff_off, rt.ff_local, rt.lora_ffn_up);
           upload_row_par(ll.ffn_down, ff_off, rt.ff_local, rt.lora_ffn_down);
         }
+      }
+      if (rs.kv_arena.cursor != rs.kv_arena.total || rs.w_arena.cursor != rs.w_arena.total) {
+        vx::fail("Tp2DenseEngine: rank {} DeviceArena size mismatch (kv {}/{}, w {}/{})",
+                 r, rs.kv_arena.cursor, rs.kv_arena.total, rs.w_arena.cursor, rs.w_arena.total);
       }
 
       // Per-layer KV commit descriptors & SWA tree scratch slots
@@ -1142,16 +1319,27 @@ struct HybridDenseEngine::Tp2Impl::State {
             // and Down runs in 1 single cuBLAS HMMA.884 GEMM during Prefill!
             const size_t full_2x = 2ull * static_cast<size_t>(rs.max_ff_local) * spec.n_embd * sizeof(__half);
             const size_t full_1x = static_cast<size_t>(rs.max_ff_local) * spec.n_embd * sizeof(__half);
-            size_t cap_b = (max_batch >= 1024 && avail_after > static_cast<uint64_t>(full_2x) + (256ull << 20))
-                               ? full_2x
-                               : ((max_batch >= 1024) ? full_1x : std::min<size_t>(full_1x, 160ull << 20));
-            if (avail_after > static_cast<uint64_t>(cap_b) + (96ull << 20)) {
-              if (cudaMalloc(&rs.d_w_full_f16, cap_b) == cudaSuccess) {
-                rs.w_full_f16_bytes = cap_b;
-              } else {
+            const size_t cap_b = (max_batch >= 1024 && avail_after > static_cast<uint64_t>(full_2x) + (256ull << 20))
+                                     ? full_2x
+                                     : ((max_batch >= 1024) ? full_1x : std::min<size_t>(full_1x, 160ull << 20));
+            constexpr uint64_t kHeadroom = 64ull << 20;
+            const size_t min_scratch = std::min<size_t>(cap_b, 32ull << 20);
+            if (min_scratch > 0 && avail_after > kHeadroom + min_scratch) {
+              const uint64_t avail_net = avail_after - kHeadroom;
+              const uint64_t max_safe =
+                  (avail_net >= (16ull << 20)) ? (avail_net & ~((16ull << 20) - 1ull)) : avail_net;
+              size_t try_b = std::min<size_t>(cap_b, static_cast<size_t>(max_safe));
+              while (try_b >= min_scratch) {
+                if (cudaMalloc(&rs.d_w_full_f16, try_b) == cudaSuccess) {
+                  rs.w_full_f16_bytes = try_b;
+                  break;
+                }
                 (void)cudaGetLastError();
                 rs.d_w_full_f16 = nullptr;
                 rs.w_full_f16_bytes = 0;
+                const size_t next_b = (try_b >= (32ull << 20)) ? ((try_b / 2) & ~((16ull << 20) - 1ull)) : 0;
+                if (next_b >= try_b) break;
+                try_b = next_b;
               }
             }
           }
@@ -1229,12 +1417,6 @@ struct HybridDenseEngine::Tp2Impl::State {
         auto cf = [](void* p) { if (p) (void)cudaFree(p); };
         auto chf = [](void* p) { if (p) (void)cudaFreeHost(p); };
         for (auto& rt : rs.layers) {
-          cf(rt.d_attn_norm); cf(rt.d_q_norm); cf(rt.d_k_norm);
-          cf(rt.d_post_attn_norm); cf(rt.d_ffn_norm); cf(rt.d_post_ffn_norm);
-          cf(rt.d_layer_scalar); cf(rt.d_bq); cf(rt.d_bk); cf(rt.d_bv);
-          cf(rt.d_qkvg); cf(rt.d_wo);
-          cf(rt.d_k_cache); cf(rt.d_v_cache); cf(rt.d_k_scale); cf(rt.d_v_scale);
-          cf(rt.d_gate_up); cf(rt.d_down);
           cf(rt.d_ple_inp_gate); cf(rt.d_ple_proj); cf(rt.d_ple_post_norm);
           auto free_lora = [&](std::vector<Tp2LoraGpuPair>& vec) {
             for (auto& gp : vec) { cf(gp.d_a); cf(gp.d_b); }
@@ -1243,6 +1425,8 @@ struct HybridDenseEngine::Tp2Impl::State {
           free_lora(rt.lora_wgate); free_lora(rt.lora_wo);
           free_lora(rt.lora_ffn_gate); free_lora(rt.lora_ffn_up); free_lora(rt.lora_ffn_down);
         }
+        rs.kv_arena.free_all();
+        rs.w_arena.free_all();
         cf(rs.d_output_norm); cf(rs.d_output_head);
         cf(rs.d_kv_commit_descs); cf(rs.d_all_tree_slots_swa);
         cf(rs.d_x); cf(rs.d_x_norm); cf(rs.d_q); cf(rs.d_k_raw); cf(rs.d_v_raw); cf(rs.d_attn_gate);
@@ -1913,9 +2097,6 @@ struct HybridDenseEngine::Tp2Impl::State {
           const bool packed_qkvg = is_prefill_chunk && (M >= 32) && (rs.d_w_full_f16 != nullptr) &&
                                    (rs.d_gate_buf != nullptr) && (rt.qkvg_rows_local <= 2 * rs.max_ff_local) &&
                                    !layer_attn_lora &&
-                                   !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
-                                   spec.rope_neox && !ls.rope_proportional &&
-                                   !rt.d_bq && !rt.d_bk && !rt.d_bv && !ls.has_v_norm &&
                                    (!ls.has_attn_gate || (is_trellis128_type(rt.attn_type) && (rt.q_local % 128 == 0)));
           if (l == 0) {
             maybe_prefetch_vtq_strip0(r, rt.attn_type, rt.d_qkvg, rt.qkvg_rows_local, spec.n_embd,
@@ -1999,7 +2180,8 @@ struct HybridDenseEngine::Tp2Impl::State {
 
           const float* q_prep_in = packed_qkvg ? rs.d_gate_buf : nullptr;
           const float* k_prep_in = packed_qkvg ? (rs.d_gate_buf + rt.q_local) : rs.d_k_raw;
-          const float* v_prep_in = packed_qkvg ? (rs.d_gate_buf + rt.q_local + rt.kv_local) : (ls.k_eq_v ? nullptr : rs.d_v_raw);
+          const float* v_prep_in =
+              ls.k_eq_v ? nullptr : (packed_qkvg ? (rs.d_gate_buf + rt.q_local + rt.kv_local) : rs.d_v_raw);
           const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows_local : 0;
 
           const int32_t* d_layer_slots =
@@ -2030,6 +2212,15 @@ struct HybridDenseEngine::Tp2Impl::State {
           const int prep_items = M * (rt.n_head_local + rt.n_head_kv_local);
           const int prep_grid = std::min(1024, (prep_items + 7) / 8);
 
+          const bool need_attn_out_for_lora = !rt.lora_wo.empty();
+          const bool can_fuse_attn_vtq =
+              (!ls.has_attn_gate) && attn_vtq && rt.wo_is_sp &&
+              (!need_attn_out_for_lora) && (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
+              rs.use_wmma_fp16 && (rs.d_x_rot_f16 != nullptr) &&
+              (ls.head_dim == 128 || ls.head_dim == 256 || ls.head_dim == 512);
+          __half* attn_vtq_rot_dst = can_fuse_attn_vtq ? rs.d_x_rot_f16 : nullptr;
+          bool attn_vtq_fused = false;
+
           auto dispatch_attn_kv = [&]<int KVF>() {
             pt0();
             kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
@@ -2048,20 +2239,21 @@ struct HybridDenseEngine::Tp2Impl::State {
 
             pt0();
             if (is_batch_decode) {
-              kern::gpu::launch_flash_batch_decode<KVF>(
+              attn_vtq_fused = kern::gpu::launch_flash_batch_decode<KVF>(
                   rs.compute_stream, rs.d_q, rt.d_k_cache, rt.d_v_cache,
                   M, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
                   ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap, rt.kv_cap_tokens,
                   eff_d_positions, eff_d_batch_slots, rs.d_attn_out, rt.d_k_scale, rt.d_v_scale,
-                  layer_pt, layer_pt_stride);
+                  layer_pt, layer_pt_stride, attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
             } else {
-              kern::gpu::launch_flash_attention<KVF>(
+              attn_vtq_fused = kern::gpu::launch_flash_attention<KVF>(
                   rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
                   M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
                   ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                   eff_d_positions, d_layer_slots, eff_d_tree_mask,
                   rs.d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
-                  layer_pt, layer_pt_stride, layer_kv_slot_id);
+                  layer_pt, layer_pt_stride, layer_kv_slot_id,
+                  attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
             }
             pt1(ls.is_sliding ? 4 : 5);
           };
@@ -2074,9 +2266,9 @@ struct HybridDenseEngine::Tp2Impl::State {
           }
 
           pt0();
-          const bool need_attn_out_for_lora = !rt.lora_wo.empty();
           if (ls.has_attn_gate) {
-            const float* gate_src = packed_qkvg ? (rs.d_gate_buf + rt.q_local + 2 * rt.kv_local) : rs.d_attn_gate;
+            const float* gate_src =
+                packed_qkvg ? (rs.d_gate_buf + rt.q_local + (ls.k_eq_v ? 1 : 2) * rt.kv_local) : rs.d_attn_gate;
             const int gate_ld = packed_qkvg ? rt.qkvg_rows_local : 0;
             if (attn_fq && (rt.q_local % 128 == 0)) {
               const bool need_xq = !skip_int8_xq(r);
@@ -2093,7 +2285,7 @@ struct HybridDenseEngine::Tp2Impl::State {
                   rs.d_attn_out, rs.d_attn_gate, gtot);
               if (attn_fq) quant_fitq_act(r, rs.d_attn_out, rt.q_local, M, rt.q_local, attn_vtq);
             }
-          } else if (attn_fq) {
+          } else if (attn_fq && !attn_vtq_fused) {
             quant_fitq_act(r, rs.d_attn_out, rt.q_local, M, rt.q_local, attn_vtq);
           }
           pt1(6);  // AttnGate+Rot
@@ -2234,9 +2426,6 @@ struct HybridDenseEngine::Tp2Impl::State {
             const bool nxt_packed = is_prefill_chunk && (M >= 32) && (rs.d_w_full_f16 != nullptr) &&
                                     (rs.d_gate_buf != nullptr) && (nxt.qkvg_rows_local <= 2 * rs.max_ff_local) &&
                                     !nxt.has_attn_lora() &&
-                                    !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
-                                    spec.rope_neox && !nls.rope_proportional &&
-                                    !nxt.d_bq && !nxt.d_bk && !nxt.d_bv && !nls.has_v_norm &&
                                     (!nls.has_attn_gate || (is_trellis128_type(nxt.attn_type) && (nxt.q_local % 128 == 0)));
             maybe_prefetch_vtq_strip0(r, nxt.attn_type, nxt.d_qkvg, nxt.qkvg_rows_local, spec.n_embd,
                                       nxt_packed ? nxt.qkvg_rows_local : nxt.q_local,
@@ -3378,8 +3567,20 @@ bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode) {
     return false;
   }
 
+  int nat01 = 0, nat10 = 0;
+  const bool have_native_atomic =
+      (cudaDeviceGetP2PAttribute(&nat01, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) == cudaSuccess &&
+       cudaDeviceGetP2PAttribute(&nat10, cudaDevP2PAttrNativeAtomicSupported, dev1, dev0) == cudaSuccess &&
+       nat01 != 0 && nat10 != 0);
+  if (!have_native_atomic) (void)cudaGetLastError();
+
+  // In Auto mode, require bidirectional native P2P atomics (`NVLink` / coherent switch) before enabling
+  // zero-fence `LL16` peer spin-polling: cross-root-complex PCIe `NODE` topologies (e.g., AMD EPYC) report
+  // `canAccessPeer=1` with `NativeAtomicSupported=0` and deadlock posted-write/poll credits under multi-SM LL16.
+  const bool allow_p2p_probe = (can01 != 0 && can10 != 0) && (eff == TpLinkMode::P2P || have_native_atomic);
+
   bool p2p_active = false;
-  if (can01 != 0 && can10 != 0) {
+  if (allow_p2p_probe) {
     auto enable_peer = [](int src, int dst, bool& newly_enabled) -> bool {
       newly_enabled = false;
       if (cudaSetDevice(src) != cudaSuccess) {
@@ -3402,7 +3603,75 @@ bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode) {
     const bool ok01 = enable_peer(dev0, dev1, new01);
     const bool ok10 = ok01 ? enable_peer(dev1, dev0, new10) : false;
     if (ok01 && ok10) {
-      p2p_active = true;
+      // Live bidirectional 16-byte `st.volatile`/`ld.volatile` LL16 probe (cached per ordered pair, <0.5 ms on NVLink,
+      // <=150 ms clean rejection on AMD EPYC/PCIe `NODE` topologies where `cudaDeviceCanAccessPeer` lies about BAR1 MMIO!).
+      auto probe_ll16_pair = [](int d0, int d1) -> bool {
+        static std::mutex cache_mu;
+        static std::vector<std::tuple<int, int, bool>> cache;
+        {
+          std::lock_guard<std::mutex> lk(cache_mu);
+          for (const auto& [a, b, res] : cache) {
+            if ((a == d0 && b == d1) || (a == d1 && b == d0)) return res;
+          }
+        }
+        uint4* in0 = nullptr;
+        uint4* in1 = nullptr;
+        uint32_t* ok0 = nullptr;
+        uint32_t* ok1 = nullptr;
+        cudaStream_t s0 = nullptr, s1 = nullptr;
+        auto cleanup = [&]() {
+          if (s0) { (void)cudaSetDevice(d0); (void)cudaStreamDestroy(s0); s0 = nullptr; }
+          if (s1) { (void)cudaSetDevice(d1); (void)cudaStreamDestroy(s1); s1 = nullptr; }
+          if (in0) { (void)cudaSetDevice(d0); (void)cudaFree(in0); in0 = nullptr; }
+          if (ok0) { (void)cudaSetDevice(d0); (void)cudaFree(ok0); ok0 = nullptr; }
+          if (in1) { (void)cudaSetDevice(d1); (void)cudaFree(in1); in1 = nullptr; }
+          if (ok1) { (void)cudaSetDevice(d1); (void)cudaFree(ok1); ok1 = nullptr; }
+          (void)cudaGetLastError();
+        };
+        bool verified = false;
+        if (cudaSetDevice(d0) == cudaSuccess &&
+            cudaMalloc(&in0, sizeof(uint4)) == cudaSuccess &&
+            cudaMalloc(&ok0, sizeof(uint32_t)) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMemsetAsync(in0, 0, sizeof(uint4), s0) == cudaSuccess &&
+            cudaMemsetAsync(ok0, 0, sizeof(uint32_t), s0) == cudaSuccess &&
+            cudaStreamSynchronize(s0) == cudaSuccess &&
+            cudaSetDevice(d1) == cudaSuccess &&
+            cudaMalloc(&in1, sizeof(uint4)) == cudaSuccess &&
+            cudaMalloc(&ok1, sizeof(uint32_t)) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMemsetAsync(in1, 0, sizeof(uint4), s1) == cudaSuccess &&
+            cudaMemsetAsync(ok1, 0, sizeof(uint32_t), s1) == cudaSuccess &&
+            cudaStreamSynchronize(s1) == cudaSuccess) {
+          const uint32_t seq01 = 0x56584401u;
+          const uint32_t seq10 = 0x56584402u;
+          const uint4 pkt01 = make_uint4(0x11223344u, 0x55667788u, 0x99AABBCCu, seq01);
+          const uint4 pkt10 = make_uint4(0x22334455u, 0x66778899u, 0xAABBCCDDu, seq10);
+          (void)cudaSetDevice(d0);
+          k_tp2_ll16_link_probe<<<1, 1, 0, s0>>>(in1, in0, pkt01, pkt10, ok0);
+          (void)cudaSetDevice(d1);
+          k_tp2_ll16_link_probe<<<1, 1, 0, s1>>>(in0, in1, pkt10, pkt01, ok1);
+          uint32_t h_ok0 = 0u, h_ok1 = 0u;
+          const bool sync0 = (cudaSetDevice(d0) == cudaSuccess && cudaStreamSynchronize(s0) == cudaSuccess &&
+                              cudaMemcpy(&h_ok0, ok0, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+          const bool sync1 = (cudaSetDevice(d1) == cudaSuccess && cudaStreamSynchronize(s1) == cudaSuccess &&
+                              cudaMemcpy(&h_ok1, ok1, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+          verified = sync0 && sync1 && (h_ok0 == 1u) && (h_ok1 == 1u);
+        }
+        cleanup();
+        {
+          std::lock_guard<std::mutex> lk(cache_mu);
+          cache.emplace_back(d0, d1, verified);
+        }
+        return verified;
+      };
+      if (probe_ll16_pair(dev0, dev1)) {
+        p2p_active = true;
+      } else {
+        if (new01 && cudaSetDevice(dev0) == cudaSuccess) (void)cudaDeviceDisablePeerAccess(dev1);
+        if (new10 && cudaSetDevice(dev1) == cudaSuccess) (void)cudaDeviceDisablePeerAccess(dev0);
+        (void)cudaGetLastError();
+      }
     } else if (new01) {
       if (cudaSetDevice(dev0) == cudaSuccess) {
         (void)cudaDeviceDisablePeerAccess(dev1);

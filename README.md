@@ -10,15 +10,15 @@
   <a href="#verified-cooled-2-v100-16gb-nvlink-tp2-benchmarks"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20482%20Solo%20%C2%B7%20962%20Batch%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
   <a href="#pre-quantized-vtq-models-on-huggingface"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#multimodal-vision-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-13%2F13%20Host%20%7C%2050%2F50%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-14%2F14%20Host%20%7C%2040%2F40%201--GPU%20%C2%B7%2051%2F51%20TP%3D2%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
-**VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference and continuous-batching serving engine for a **single 16 GB NVIDIA Tesla V100 (`sm_70`)** or **2× V100-16GB NVLink (`TP=2`)**.
+**VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference and continuous-batching serving engine for a **single 16 GB / 32 GB NVIDIA Tesla V100 (`sm_70`)** or **2× V100-16GB (`TP=2`, NVLink or PCIe Host-LL8)**.
 
-- **30B Dense VLM Stack**: Runs **30B-class Dense VLMs**, **`DFlash-2` Speculative Decoding**, **50-layer Vision**, **Paged KV Prefix Sharing**, and **4-bit FWHT KV**.
-- **Volta-Native Quantization**: Powered by **Native Volta `VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
+- **30B–70B Dense LLM & VLM Stack**: Runs **30B–70B-class Dense LLMs/VLMs**, **`DFlash` / `Companion` Speculative Decoding**, **50-layer Vision**, **Paged KV Prefix Sharing**, and **4-bit FWHT KV**.
+- **Volta-Native Quantization**: Powered by **Native Volta `VTQ 1.0` Quadpair (`3.125 / 3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
 
-**Jump to:** [Pre-Quantized VTQ Models](#pre-quantized-vtq-models-on-huggingface) · [Quick Start](#quick-start) · [Commercial Serving Engine](#commercial-serving-continuous-batching--inference-features) · [2× V100 NVLink Benchmarks](#verified-cooled-2-v100-16gb-nvlink-tp2-benchmarks) · [1× V100 Benchmarks](#verified-cooled-single-v100-16gb-benchmarks) · [VRAM Ledger](#single-v100-16gb-full-vram-ledger) · [Multimodal Vision](#multimodal-vision-auto-tier-vramram)
+**Jump to:** [Pre-Quantized VTQ Models](#pre-quantized-vtq-models-on-huggingface) · [Quick Start](#quick-start) · [Commercial Serving Engine](#commercial-serving-continuous-batching--inference-features) · [Multi-Model Dense Benchmarks (`v0.1.5`)](#multi-model-dense-optimization--real-silicon-benchmarks-v015) · [2× V100 NVLink Benchmarks](#verified-cooled-2-v100-16gb-nvlink-tp2-benchmarks) · [1× V100 Benchmarks](#verified-cooled-single-v100-16gb-benchmarks) · [VRAM Ledger](#single-v100-16gb-full-vram-ledger) · [Multimodal Vision](#multimodal-vision-auto-tier-vramram)
 
 > [!IMPORTANT]
 > **Always Use Native `VTQ` on Volta (`sm_70`)**
@@ -58,19 +58,18 @@ Each repository bundles the `Muse-Glimmer-1.5-30B` **`VTQ`** main GGUF alongside
   - Pre-quantization mathematical equivalence (within FP32 rounding) folding `37.48×` pre-norm outliers into weights.
   - Restores Layer 0 SQNR by **`+36.8 dB`** across Layer 0–5 outliers.
 
-| Model Family | Variant | HuggingFace Repository | Main Sizes & Bundled Drafter | V100 Fit & Pure AR | Verified `1× V100` Lossless `T=0.0` (EN / KO) |
+| Model Family | Variant | HuggingFace Repository | Main Sizes & Bundled Drafter | V100 Fit & Pure AR (`v0.1.5`) | Verified Lossless `v0.1.5` (`sparkDash` EN / KO) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Gemma 4 12B** | Official Original | [`karwin7664/VX-Gemma-4-12B-it-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-12B-it-VTQ) | `VTQ_T4` `5.73 GiB` · `VTQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | `16GB Full-VRAM` · AR `72.51` | EN Struct **`434.05`** (`10.20`) · Code **`358.98`** (`8.50`) · KO Struct **`430.72`** · Code **`314.10 tok/s`** |
-| **Gemma 4 12B** | Uncensored (Heretic) | [`karwin7664/VX-Gemma-4-12B-it-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-12B-it-Uncensored-VTQ) | `VTQ_T4` `5.73 GiB` · `VTQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | `16GB Full-VRAM` · AR `73.18` | EN Struct **`436.39`** (`10.20`) · Code **`326.27`** (`7.73`) · KO Struct **`490.60`** · JSON **`331.85 tok/s`** |
-| **Gemma 4 31B** | Official Original | [`karwin7664/VX-Gemma-4-31B-it-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-VTQ) | Mixed `VTQ_T3/T3P5` `12.05 GiB` · `VTQ_T4` `14.76 GiB` + `DFlash` `756 MiB` | `16GB Full-VRAM` · AR `30.52` | EN Struct **`236.06`** (`13.42`) · Code **`128.13`** (`7.50`) · KO Code **`142.71`** (`8.50`) `tok/s` |
-| **Gemma 4 31B** | Uncensored (Heretic) | [`karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) | Mixed `VTQ_T3/T3P5` `12.05 GiB` · `VTQ_T4` `14.76 GiB` + `DFlash` `756 MiB` | `16GB Full-VRAM` · AR `30.52` | EN Struct **`235.60`** (`13.42`) · Code **`149.99`** (`8.79`) · KO Struct **`247.69`** · Code **`166.87 tok/s`** |
-| **Qwen3-32B** | Official Original | [`karwin7664/VX-Qwen3-32B-VTQ`](https://huggingface.co/karwin7664/VX-Qwen3-32B-VTQ) | `VTQ_T3` `12.46 GiB` · `VTQ_T4` `15.74 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | `32GB` (`VTQ_T4`) / `16GB` (`VTQ_T3`) · AR `32.48` | EN Struct **`221.80`** (`11.59`) · Code **`131.98`** (`VTQ_T3`: **`149.78`**) · KO Code **`146.70 tok/s`** |
-| **Qwen3-32B** | Uncensored (Abliterated) | [`karwin7664/VX-Qwen3-32B-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) | `VTQ_T3` `12.46 GiB` · `VTQ_T4` `15.74 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | `16GB Full-VRAM` (`VTQ_T3`) · AR `33.88` | EN Code **`184.41`** (`9.44`) · Struct **`172.92`** (`8.79`) · KO Code **`147.08 tok/s`** |
-| **Llama-3.3-70B** | Official Original | [`karwin7664/VX-Llama-3.3-70B-Instruct-VTQ`](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-VTQ) | `VTQ_T3` `26.63 GiB` · `VTQ_T4` `33.89 GiB` + `Llama-3.2-1B` `615 MiB` | `32GB Full-VRAM` (`0%` spill) · AR `15.46` | EN Struct **`63.35`** (`6.89`) · JSON **`62.39`** (`7.08`) · KO JSON **`61.59`** · Code **`51.99 tok/s`** |
-| **Llama-3.3-70B** | Uncensored (Abliterated) | [`karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) | `VTQ_T3` `26.63 GiB` · `VTQ_T4` `33.89 GiB` + `Llama-3.2-1B` `615 MiB` | `32GB Full-VRAM` (`0%` spill) · AR `15.41` | EN Struct **`63.36`** (`6.89`) · Code **`49.44`** (`5.61`) · JSON **`61.23`** · KO JSON **`60.84 tok/s`** |
+| **Gemma 4 12B** | Official Original | [`karwin7664/VX-Gemma-4-12B-it-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-12B-it-VTQ) | `VTQ_T4` `5.73 GiB` · `VTQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | `1× 16GB Full-VRAM` · AR **`75.93`** · 32K PF **`1,858`** (`3.30×`) | `T=0.0` EN Struct **`507.94`** (`11.24`), KO Code **`419.38`** (`9.10`) · `T=0.7` KO Struct **`407.36`**, `C=16` **`793.01 tok/s`** |
+| **Gemma 4 12B** | Uncensored (Heretic) | [`karwin7664/VX-Gemma-4-12B-it-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-12B-it-Uncensored-VTQ) | `VTQ_T4` `5.73 GiB` · `VTQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | `1× 16GB Full-VRAM` · AR `73.18` *(v0.1.4)* | EN Struct **`436.39`** (`10.20`) · Code **`326.27`** (`7.73`) · KO Struct **`490.60`** · JSON **`331.85 tok/s`** |
+| **Gemma 4 31B** | Official Original | [`karwin7664/VX-Gemma-4-31B-it-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-VTQ) | Mixed `VTQ_T3/T3P5` `12.05 GiB` · `VTQ_T4` `14.76 GiB` + `DFlash` `756 MiB` | `1× 16GB` (`T3P5`) · AR **`33.10`** · 32K PF **`680`** (`3.75×`) | `T=0.0` EN Struct **`253.68`** (`13.64`), KO Code **`175.33`** (`9.55`) · `T=0.7` KO Code **`159.84 tok/s`** (`2× 16GB` AR **`51.31`**) |
+| **Gemma 4 31B** | Uncensored (Heretic) | [`karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) | Mixed `VTQ_T3/T3P5` `12.05 GiB` · `VTQ_T4` `14.76 GiB` + `DFlash` `756 MiB` | `1× 16GB Full-VRAM` · AR `30.52` *(v0.1.4)* | EN Struct **`235.60`** (`13.42`) · Code **`149.99`** (`8.79`) · KO Struct **`247.69`** · Code **`166.87 tok/s`** |
+| **Qwen3-32B** | Official Original | [`karwin7664/VX-Qwen3-32B-VTQ`](https://huggingface.co/karwin7664/VX-Qwen3-32B-VTQ) | `VTQ_T3` `12.46 GiB` · `VTQ_T4` `15.74 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | `1× 16GB` (`T3`, AR **`34.74`**) · `32GB` (`T4`) · `2× 16GB` (AR **`52.88`**) | `16GB` EN Struct **`207.73`** (`11.24`), EN Code **`156.24`**, KO Code **`157.05`** · `32GB` **`226.88`** · `2× 16GB` EN Code **`172.90 tok/s`** |
+| **Qwen3-32B** | Uncensored (Abliterated) | [`karwin7664/VX-Qwen3-32B-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) | `VTQ_T3` `12.46 GiB` · `VTQ_T4` `15.74 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | `1× 16GB Full-VRAM` (`VTQ_T3`) · AR `33.88` *(v0.1.4)* | EN Code **`184.41`** (`9.44`) · Struct **`172.92`** (`8.79`) · KO Code **`147.08 tok/s`** |
+| **Llama-3.3-70B** | Official Original | [`karwin7664/VX-Llama-3.3-70B-Instruct-VTQ`](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-VTQ) | `VTQ_T3` `26.63 GiB` · `VTQ_T4` `33.89 GiB` + `Llama-3.2-1B` `615 MiB` | `1× 32GB` (AR **`15.30`**) · `2× 16GB TP=2` Full-VRAM (AR **`26.10`**) | `32GB` `T=0.0` EN Struct **`84.19`** (`10.05`), KO Schema **`65.21`**, `T=0.7` **`78.75`** · `2× 16GB` KO Struct **`84.75`**, `T=0.7` Prose **`44.67 tok/s`** |
+| **Llama-3.3-70B** | Uncensored (Abliterated) | [`karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ`](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) | `VTQ_T3` `26.63 GiB` · `VTQ_T4` `33.89 GiB` + `Llama-3.2-1B` `615 MiB` | `1× 32GB Full-VRAM` (`0%` spill) · AR `15.41` *(v0.1.4)* | EN Struct **`63.36`** (`6.89`) · Code **`49.44`** (`5.61`) · JSON **`61.23`** · KO JSON **`60.84 tok/s`** |
 
-- **Benchmark Protocol**: Verified on `1× V100` using `sparkDash` EN / KO (Best-of-3, lossless `T=0.0`); parenthesized values are `E[τ]`.
-- **`Llama-3.3-70B` Lossless `T=0.7` EN Code**: **`48.50 tok/s`** (Official Original) · **`45.98 tok/s`** (Uncensored).
+- **Benchmark Protocol**: Verified using `sparkDash` EN / KO (Best-of-3, 100% lossless `--no-relax`); parenthesized values are `E[τ]`. Full 10-domain `T=0.0`/`T=0.7`, Pure Prefill (`4K/16K/32K`), and `2× V100-16GB TP=2` results are listed in [Multi-Model Dense Benchmarks (`v0.1.5`)](#multi-model-dense-optimization--real-silicon-benchmarks-v015).
 
 ---
 
@@ -90,11 +89,11 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# Verify: 13/13 Host Tests & 50/50 Single/TP=2 GPU Kernel Checks
-# (incl. M=32 VTQ-QP, Multi-Slot Batched Spec, Paged KV, Q4-FWHT, PLE, LoRA, Embeddings)
+# Verify: 14/14 CUDA Host Tests & 40/40 (1-GPU) / 51/51 (PCIe TP=2) / 52/52 (NVLink TP=2) GPU Kernel Checks
+# (incl. Large D=256/512 m8n8k4 FlashPrefill, Fused Attn->VTQ, High-Watermark Split-K, M=32 VTQ-QP, Multi-Slot Batched Spec, Paged KV, Q4-FWHT, PLE, LoRA, Embeddings)
 ./build-sm70/vxd-host-tests
-"$VXD" kcheck --device 0          # Single GPU
-"$VXD" kcheck --devices 0,1       # Dual-GPU NVLink TP=2 (50/50)
+"$VXD" kcheck --device 0          # Single GPU (40/40)
+"$VXD" kcheck --devices 0,1       # Dual-GPU TP=2 (51/51 PCIe Host-LL8 | 52/52 NVLink)
 ```
 
 ### 2. Download `VTQ` Weights (or Convert from HF)
@@ -273,6 +272,76 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
 - **Dual-Regime Overconfidence Tree Calibration**: Power-law `p^cal_exp` + Root/Step-1 wide-branch packing for prose while preserving long chains on high-hit domains (100% lossless).
 
 </details>
+
+---
+
+## Multi-Model Dense Optimization & Real-Silicon Benchmarks (`v0.1.5`)
+
+`v0.1.5` brings full Volta `sm_70` kernel, VRAM-arena, and speculative-decoding parity to **Gemma-4 (`12B-it` / `31B-it`)**, **Qwen3-32B**, and **Llama-3.3-70B** across `1× V100-SXM2-16GB (300 W)`, `1× V100-PCIE-32GB (250 W)`, and `2× V100-SXM2-16GB (TP=2, PCIe Host-LL8)`:
+
+- **Zero-Spill Native Volta `m8n8k4` Large FlashPrefill (`HEAD_DIM=256/512`, `STACK: 0, LOCAL: 0`) + Unlocked Gemma-4 Packed `QKV` Prefill**:
+  - Accelerates `32K` pure prefill by **`3.30×`** on Gemma-4 12B (`562.1 → 1,857.5 tok/s`) and **`3.75×`** on Gemma-4 31B (`181.2 → 679.9 tok/s`).
+- **Zero-SMEM `k_qkv_prep_fast<128/256/512>` + Fast Register Tree/Batch Attention + Bit-Exact Fused `AttnOut → VTQ 2×64 FWHT` + Fast `VTQ_T3/T3P5` 3-bit Nibble Decoder**:
+  - Unifies `k_eq_v`, `v_norm`, proportional RoPE, and Llama-3 smoothstep RoPE in registers and lifts `VTQ_T3/T3P5` pure AR decode by **`+5.2% to +8.9%`**.
+- **Unified DFlash v1 GPU Top-16 Proposal (`STACK: 0`) + Marginal-Correlation Floor + Multi-Thread Zero-Write AVX2 `T=0.7` Batch Verify**:
+  - Lifts lossless `T=0.7` DFlash throughput by **`+24% to +98.6%`** across Gemma-4 12B/31B and Qwen3-32B, and raises Gemma-4 12B `C=16 T=0.7` batched serving from `601.50 → 793.01 tok/s` (**`+31.8%`**).
+- **Single-Slab Zero-VMM-Fragmentation `DeviceArena` / `Tp2DeviceArena` + Graceful `d_w_full_f16` Scratch + Companion Rank-0 VRAM Budgeting + Live `cudaMemGetInfo` Clamp**:
+  - Reclaims **`524–650+ MiB`** of per-layer CUDA 2 MiB VMM rounding waste — eliminating 32K `--kv-q8` OOMs on Gemma-4 31B, Qwen3-32B, and Llama-3.3-70B, fixing Llama-70B+1B `8K --kv-q8` OOM, and fitting **Llama-3.3-70B `VTQ_T3` + `Llama-3.2-1B` Companion 100% Full-VRAM on `2× V100-16GB` (`15.8 / 14.8 GiB`)**.
+- **Volta Tile-Aware Unbiased Ratio-of-EMAs Companion Spec (`K ∈ {5,6,7,10,12,14,15}`)**:
+  - Eliminates Jensen downward bias and `M=9` 2-pass cliffs on `Llama-3.3-70B + 1B`, lifting lossless Companion decode by **`+51.7%` (`T=0.0`: `55.51 → 84.19 tok/s`)** and **`+68.5%` (`T=0.7`: `46.74 → 78.75 tok/s`)**.
+- **Auto `TP=2` Interconnect Safety (`NativeAtomicSupported` + Cached 150 ms Bidirectional `LL16` Probe + Early-Exit Timeout Guard)**:
+  - Prevents multi-SM PCIe `NODE` spin-wait deadlocks on non-NVLink dual-GPU hosts (`0 ms` automatic `Host-LL8` fallback) while preserving full `NVLink/P2P-LL16` on NVLink fabrics.
+
+### 1. Cooled Pure Prefill (`vxd vx-prefill`, `32K` ctx, Best-of-3, `v0.1.4` vs `v0.1.5`)
+
+| Model & Tier | Hardware & Topology | KV Cache | `v0.1.4` (`4K / 16K / 32K`) | **`v0.1.5` (`4K / 16K / 32K`)** | Gain / Fix |
+| :--- | :--- | :---: | ---: | ---: | :--- |
+| **Gemma-4 12B-it** (`VTQ_T4`) | `1× V100-SXM2-16GB` (`300 W`) | `INT8` (`Q8`) | `1,889.3 / 970.0 / 562.1` | **`2,916.2 / 2,323.0 / 1,857.5 tok/s`** | **`+54.4% / +139.5% / +230.5%` (`3.30×`)** |
+| **Gemma-4 31B-it** (`VTQ_T3P5`) | `1× V100-SXM2-16GB` (`300 W`) | `Q4-FWHT` | `643.2 / 308.2 / 181.2` | **`1,034.8 / 838.1 / 679.9 tok/s`** | **`+60.9% / +171.9% / +275.2%` (`3.75×`)** |
+| **Gemma-4 31B-it** (`VTQ_T3P5`) | `1× V100-SXM2-16GB` (`300 W`) | `INT8` (`Q8`) | *OOM* | **`959.8 / 788.2 / 644.6 tok/s`** | **32K Q8 OOM fixed + Full `HMMA.884`** |
+| **Qwen3-32B** (`VTQ_T3`) | `1× V100-SXM2-16GB` (`300 W`) | `Q4-FWHT` | `982.5 / 695.7 / 497.9` | **`984.7 / 697.7 / 498.4 tok/s`** | **`-540 MiB` VRAM (`16,059 → 15,519 MiB`)** |
+| **Qwen3-32B** (`VTQ_T3`) | `1× V100-SXM2-16GB` (`300 W`) | `INT8` (`Q8`) | *OOM* | **`764.2` (4K) / `585.0` (16K) `tok/s`** | **32K Q8 3-Way Hybrid OOM fixed** |
+| **Llama-3.3-70B** (`VTQ_T3`) | `1× V100-PCIE-32GB` (`250 W`) | `Q4-FWHT` | `510.1 / 408.7 / 309.8` | **`507.4 / 409.4 / 319.2 tok/s`** | **`+3.0%` at 32K, `-186 MiB` VRAM** |
+| **Llama-3.3-70B** (`VTQ_T3`) | `1× V100-PCIE-32GB` (`250 W`) | `INT8` (`Q8`) | *OOM* | **`391.2 tok/s`** *(4K 3-Way Hybrid)* | **32K Q8 3-Way Hybrid OOM fixed** |
+| **Gemma-4 31B-it** (`VTQ_T4`) | `1× V100-PCIE-32GB` (`250 W`) | `INT8` (`Q8`) | — | **`1,068.5 / 875.8 / 710.7 tok/s`** | `100%` Full-VRAM (`20.8 / 32 GiB`) |
+| **Qwen3-32B** (`VTQ_T4`) | `1× V100-PCIE-32GB` (`250 W`) | `INT8` (`Q8`) | — | **`1,031.6 / 753.0 / 555.2 tok/s`** | `100%` Full-VRAM (`22.2 / 32 GiB`) |
+| **Gemma-4 31B-it** (`VTQ_T4`) | `2× V100-SXM2-16GB` (`TP=2`, PCIe Host-LL8) | `INT8` (`Q8`) | — | **`1,165.0 / 1,031.7 / 895.2 tok/s`** | Sym `10.9 / 10.9 GiB`, **`+26.0%`** vs `1× 32GB` |
+| **Qwen3-32B** (`VTQ_T4`) | `2× V100-SXM2-16GB` (`TP=2`, PCIe Host-LL8) | `INT8` (`Q8`) | — | **`1,143.1 / 941.7 / 736.8 tok/s`** | Sym `11.6 / 11.6 GiB`, **`+32.7%`** vs `1× 32GB` |
+| **Llama-3.3-70B** (`VTQ_T3`) | `2× V100-SXM2-16GB` (`TP=2`, PCIe Host-LL8) | `Q4-FWHT` | — | **`540.9 / 469.2 / 397.5 tok/s`** | Sym `15.8 / 15.8 GiB`, **`+24.5%`** vs `1× 32GB` |
+
+### 2. Lossless Speculative Decoding A/B (`v0.1.4` → `v0.1.5`, `sparkDash` EN + `sparkDash-KO`, Best-of-3, `--no-relax`)
+
+All rows are **100% lossless (`--no-relax`)**, reporting **`tok/s` (`E[τ]`)** across `192`-token generations (`json_c1` = Free JSON, `json_guided_c1` = JSON Schema Grammar-Guided).
+
+| Model · Hardware · Drafter | AR (`M=1`, code/prose) | Temp | EN `structured` | EN `code` | EN `prose` | EN `json` *(Free)* | EN `json_guided` *(Schema)* | KO `structured` | KO `code` | KO `prose` | KO `json` *(Free)* | KO `json_guided` *(Schema)* |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Gemma-4 12B `VTQ_T4`**<br>`1× V100-16GB` · `DFlash` (`8K Q8`) | **`75.54 / 75.93`**<br>*(v0.1.4: 73.6/71.0)* | `T=0.0` | **`507.94`** (`11.24`)<br>*+5.4%* | **`393.09`** (`8.68`)<br>*+2.6%* | **`177.25`** (`3.35`)<br>***+24.7%*** | **`245.57`** (`5.31`)<br>*+8.0%* | **`245.17`** (`5.62`)<br>***+39.5%*** | **`498.29`** (`11.24`)<br>*+6.5%* | **`419.38`** (`9.10`)<br>***+16.8%*** | **`124.18`** (`2.36`)<br>***+43.7%*** | **`259.90`** (`5.46`)<br>*+11.8%* | **`286.61`** (`7.64`)<br>***+41.7%*** |
+| **Gemma-4 12B `VTQ_T4`**<br>`1× V100-16GB` · `DFlash` (`8K Q8`) | *(same)* | `T=0.7` | **`388.05`** (`10.61`)<br>***+39.4%*** | **`326.75`** (`9.10`)<br>***+38.9%*** | **`148.50`** (`3.18`)<br>***+79.7%*** | **`224.59`** (`5.62`)<br>***+51.8%*** | **`215.07`** (`6.16`)<br>***+80.2%*** | **`407.36`** (`11.24`)<br>***+47.2%*** | **`319.82`** (`8.30`)<br>***+38.6%*** | **`102.19`** (`2.20`)<br>***+98.6%*** | **`200.06`** (`5.16`)<br>***+42.7%*** | **`209.95`** (`6.16`)<br>***+66.3%*** |
+| **Gemma-4 31B `VTQ_T3P5`**<br>`1× V100-16GB` · `DFlash` (`8K Q8`) | **`33.10 / 30.61`**<br>*(v0.1.4: 30.4/28.3)* | `T=0.0` | **`253.68`** (`13.64`)<br>*+5.2%* | **`139.57`** (`7.07`)<br>*+9.3%* | **`78.61`** (`3.41`)<br>***+39.0%*** | **`114.01`** (`5.97`)<br>*-0.3%* | **`131.87`** (`6.82`)<br>***+16.9%*** | **`245.29`** (`13.64`)<br>*+5.9%* | **`175.33`** (`9.55`)<br>*-2.5%* | **`56.86`** (`2.62`)<br>***+49.8%*** | **`124.62`** (`6.59`)<br>*+11.4%* | **`124.81`** (`6.37`)<br>***+20.7%*** |
+| **Gemma-4 31B `VTQ_T3P5`**<br>`1× V100-16GB` · `DFlash` (`8K Q8`) | *(same)* | `T=0.7` | **`228.29`** (`13.64`)<br>***+37.0%*** | **`125.51`** (`7.35`)<br>*-3.9%* | **`62.86`** (`2.98`)<br>***+40.2%*** | **`105.52`** (`5.97`)<br>***+15.6%*** | **`113.61`** (`6.82`)<br>***+35.2%*** | **`228.27`** (`13.64`)<br>***+23.9%*** | **`159.84`** (`10.05`)<br>*+12.1%* | **`49.28`** (`2.36`)<br>***+70.5%*** | **`108.24`** (`6.37`)<br>*+12.8%* | **`116.60`** (`7.07`)<br>***+25.5%*** |
+| **Qwen3-32B `VTQ_T3`**<br>`1× V100-16GB` · `DFlash` (`4K Q8`) | **`34.74 / 32.52`**<br>*(v0.1.4: 33.0/30.8)* | `T=0.0` | **`207.73`** (`11.24`)<br>*+2.1%* | **`156.24`** (`7.35`)<br>***+22.4%*** | **`81.97`** (`3.47`)<br>***+43.3%*** | **`113.65`** (`5.62`)<br>***+19.3%*** | **`99.46`** (`4.66`)<br>***+24.0%*** | **`202.88`** (`10.61`)<br>***+23.6%*** | **`157.05`** (`7.96`)<br>***+27.1%*** | **`57.49`** (`2.65`)<br>***+41.9%*** | **`132.90`** (`6.82`)<br>*+13.4%* | **`137.22`** (`7.07`)<br>***+18.3%*** |
+| **Qwen3-32B `VTQ_T3`**<br>`1× V100-16GB` · `DFlash` (`4K Q8`) | *(same)* | `T=0.7` | **`195.12`** (`10.61`)<br>***+24.7%*** | **`137.38`** (`7.35`)<br>***+32.9%*** | **`66.96`** (`3.13`)<br>***+48.4%*** | **`111.22`** (`6.37`)<br>***+20.1%*** | **`100.12`** (`5.79`)<br>*+8.9%* | **`171.90`** (`10.05`)<br>*+10.0%* | **`145.03`** (`8.30`)<br>***+31.3%*** | **`55.86`** (`2.62`)<br>***+63.4%*** | **`121.98`** (`7.35`)<br>***+22.2%*** | **`139.93`** (`7.96`)<br>***+41.7%*** |
+| **Llama-3.3-70B `VTQ_T3`**<br>`1× V100-32GB` · `1B Companion` (`4K Q4`) | **`15.30 / 13.32`**<br>*(v0.1.4: 14.9/13.1)* | `T=0.0` | **`84.19`** (`10.05`)<br>***+51.7%*** | **`58.39`** (`6.28`)<br>***+23.8%*** | **`35.90`** (`3.60`)<br>*+12.9%* | **`46.81`** (`5.79`)<br>*+11.3%* | **`59.31`** (`8.68`)<br>***+23.3%*** | **`59.71`** (`7.80`)<br>***+63.4%*** | **`47.13`** (`5.31`)<br>*+12.3%* | **`23.47`** (`2.51`)<br>***+29.0%*** | **`55.99`** (`7.96`)<br>*+8.1%* | **`65.21`** (`10.05`)<br>***+45.9%*** |
+| **Llama-3.3-70B `VTQ_T3`**<br>`1× V100-32GB` · `1B Companion` (`4K Q4`) | *(same)* | `T=0.7` | **`78.75`** (`11.94`)<br>***+68.5%*** | **`47.03`** (`6.71`)<br>***+17.9%*** | **`27.94`** (`3.54`)<br>*81°C steady* | **`47.76`** (`6.59`)<br>*+5.1%* | **`55.38`** (`8.30`)<br>***+20.1%*** | **`45.97`** (`6.50`)<br>*+15.0%* | **`33.84`** (`4.15`)<br>*+5.6%* | **`21.91`** (`2.42`)<br>*+12.6%* | **`51.36`** (`7.64`)<br>*+7.3%* | **`48.62`** (`7.64`)<br>*+3.4%* |
+
+- **Gemma-4 12B `C=16` Batched DFlash (`1× V100-16GB`, `2K Q8`, lossless)**:
+  - `T=0.0`: `structured_c16` **`956.07 tok/s`** (`59.75/u`, `E[τ]=1.98`, `ITL 33.47 ms`), `code_c16` **`821.65 tok/s`** (`51.35/u`, `E[τ]=1.91`).
+  - `T=0.7`: `structured_c16` **`793.01 tok/s`** (**`+31.8%`** vs `v0.1.4` `601.50`, `ITL 53.20 → 40.35 ms`), `code_c16` **`698.35 tok/s`** (**`+23.2%`** vs `v0.1.4` `567.03`).
+- **Llama-3.3-70B `8K --kv-q8` + `1B Companion` OOM Fix (`1× V100-32GB`, `code_c1`, `T=0.0`)**: `v0.1.4` *OOM* → `v0.1.5` **`68.69 tok/s`** (`E[τ]=8.47`, lossless).
+
+### 3. `1× V100-PCIE-32GB` & `2× V100-SXM2-16GB (TP=2, PCIe Host-LL8)` Full-VRAM Matrix (`v0.1.5`)
+
+Measured on an AMD EPYC host with PCIe `NODE` topology (no NVLink — `vxd` auto-detects `Host-LL8` in `0 ms` with zero flags).
+
+Even over PCIe `Host-LL8`, `2× V100-16GB` runs **Gemma-4 31B `VTQ_T4`**, **Qwen3-32B `VTQ_T4`**, and **Llama-3.3-70B `VTQ_T3` + `Llama-3.2-1B` Companion** 100% Full-VRAM (`0%` offload):
+
+| Model · Hardware & Link | VRAM / GPU | AR (`code/prose`) | Temp | EN `structured` | EN `code` | EN `prose` | EN `json` *(Free)* | EN `json_guided` *(Schema)* | KO `structured` | KO `code` | KO `prose` | KO `json` *(Free)* | KO `json_guided` *(Schema)* |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Gemma-4 31B `VTQ_T4`**<br>`1× V100-PCIE-32GB` (`8K Q8`) | `21.2 GiB` | `31.73 / 28.31` | `T=0.0`<br>`T=0.7` | **`253.93`** (`13.64`)<br>**`211.68`** (`12.73`) | **`124.78`** (`6.59`)<br>**`113.20`** (`7.07`) | **`72.07`** (`3.98`)<br>**`58.12`** (`3.13`) | **`104.69`** (`5.79`)<br>**`94.56`** (`5.97`) | **`122.61`** (`6.59`)<br>**`106.89`** (`6.82`) | **`224.72`** (`13.64`)<br>**`209.03`** (`13.64`) | **`171.51`** (`9.55`)<br>**`180.80`** (`11.24`) | **`42.01`** (`2.17`)<br>**`41.48`** (`2.22`) | **`125.71`** (`6.82`)<br>**`118.03`** (`7.35`) | **`122.50`** (`6.82`)<br>**`114.64`** (`7.35`) |
+| **Gemma-4 31B `VTQ_T4`**<br>`2× V100-16GB` (`TP=2`, PCIe Host-LL8) | `12.1 / 10.8 GiB` | **`51.31 / 49.11`** | `T=0.0`<br>`T=0.7` | **`237.88`** (`13.64`)<br>**`206.27`** (`13.64`) | **`129.12`** (`6.59`)<br>**`116.13`** (`7.07`) | **`83.33`** (`3.35`)<br>**`68.18`** (`2.89`) | **`109.89`** (`5.62`)<br>**`97.65`** (`5.79`) | **`125.74`** (`5.62`)<br>**`113.02`** (`6.37`) | **`236.85`** (`13.64`)<br>**`214.28`** (`14.69`) | **`165.14`** (`8.68`)<br>**`161.00`** (`10.61`) | **`53.70`** (`2.17`)<br>**`53.21`** (`2.25`) | **`130.60`** (`6.82`)<br>**`113.23`** (`7.07`) | **`149.01`** (`7.07`)<br>**`117.97`** (`7.35`) |
+| **Qwen3-32B `VTQ_T4`**<br>`1× V100-PCIE-32GB` (`8K Q8`) | `20.9 GiB` | `32.16 / 28.81` | `T=0.0`<br>`T=0.7` | **`226.88`** (`11.94`)<br>**`183.17`** (`10.61`) | **`150.13`** (`7.35`)<br>**`156.73`** (`9.10`) | **`84.08`** (`3.75`)<br>**`63.23`** (`3.29`) | **`99.15`** (`5.16`)<br>**`99.40`** (`5.97`) | **`107.28`** (`5.46`)<br>**`97.25`** (`5.46`) | **`201.15`** (`11.24`)<br>**`183.00`** (`11.24`) | **`166.02`** (`9.10`)<br>**`139.64`** (`7.96`) | **`52.69`** (`2.69`)<br>**`50.54`** (`2.65`) | **`118.39`** (`6.37`)<br>**`102.09`** (`5.97`) | **`100.16`** (`5.62`)<br>**`140.11`** (`9.10`) |
+| **Qwen3-32B `VTQ_T4`**<br>`2× V100-16GB` (`TP=2`, PCIe Host-LL8) | `12.1 / 10.3 GiB` | **`52.88 / 50.24`** | `T=0.0`<br>`T=0.7` | **`192.74`** (`7.64`)<br>**`174.13`** (`10.61`) | **`172.90`** (`8.68`)<br>**`153.70`** (`9.10`) | **`94.34`** (`3.75`)<br>**`73.66`** (`3.18`) | **`100.35`** (`5.03`)<br>**`101.75`** (`5.79`) | **`122.19`** (`5.16`)<br>**`87.77`** (`4.55`) | **`196.97`** (`10.05`)<br>**`171.46`** (`10.61`) | **`163.55`** (`8.30`)<br>**`148.62`** (`9.10`) | **`65.75`** (`2.69`)<br>**`60.64`** (`2.48`) | **`112.21`** (`5.62`)<br>**`108.42`** (`6.37`) | **`120.08`** (`5.31`)<br>**`115.73`** (`7.07`) |
+| **Llama-3.3-70B `VTQ_T3` + 1B**<br>`2× V100-16GB` (`TP=2`, PCIe Host-LL8, `4K Q4`) | **`15.8 / 14.8 GiB`** | **`26.10 / 24.23`** | `T=0.0`<br>`T=0.7` | **`84.05`** (`9.10`)<br>**`77.65`** (`8.68`) | **`59.37`** (`5.03`)<br>**`51.38`** (`4.66`) | **`43.10`** (`3.54`)<br>**`44.67`** (`3.98`) | **`53.87`** (`4.66`)<br>**`56.93`** (`5.16`) | **`61.05`** (`5.31`)<br>**`58.57`** (`5.46`) | **`84.75`** (`7.80`)<br>**`75.91`** (`6.50`) | **`50.35`** (`4.44`)<br>**`44.31`** (`4.06`) | **`35.98`** (`2.85`)<br>**`31.01`** (`2.51`) | **`59.59`** (`5.46`)<br>**`60.53`** (`5.62`) | **`63.57`** (`5.97`)<br>**`56.10`** (`5.31`) |
 
 ---
 

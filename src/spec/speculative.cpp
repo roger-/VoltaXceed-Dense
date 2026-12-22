@@ -562,16 +562,17 @@ void apply_suffix_extend(const int32_t* hist, int hist_len, int32_t root_token,
   }
 }
 
-// Intra-request Pre-DFlash2 CPU Suffix Bypass (ported from VoltaXceed `VX_DFLASH2_PRE_SUFFIX=1`, 100% lossless).
+// Intra-request Pre-DFlash2 / Pre-Companion CPU Suffix Bypass (100% lossless).
 engine::TreeWindow try_pre_suffix_bypass(const std::vector<int32_t>& hist,
                                          int32_t root_token,
                                          int max_draft,
                                          bool is_greedy,
-                                         const std::function<bool(int32_t)>& is_stop_tok) {
+                                         const std::function<bool(int32_t)>& is_stop_tok,
+                                         int min_match_override = 0) {
   engine::TreeWindow tw;
-  if (static_cast<int>(hist.size()) < 8 || max_draft < 4) return tw;
-  const int min_m = is_greedy ? 5 : 6;
-  const int req_len = std::max(4, std::min(max_draft, 12));
+  const int min_m = (min_match_override > 0) ? min_match_override : (is_greedy ? 5 : 6);
+  if (static_cast<int>(hist.size()) < std::max(8, min_m + 2) || max_draft < 4) return tw;
+  const int req_len = std::max(4, std::min(max_draft, (min_match_override > 0) ? std::max(8, min_match_override) : 12));
 
   std::vector<int32_t> seq;
   seq.reserve(hist.size() + 1 + static_cast<size_t>(max_draft));
@@ -1016,6 +1017,80 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
   }
 }
 
+void append_unpruned_dflash_chain(std::span<const int32_t> cand_toks,
+                                  std::span<const int32_t> cand_stoch,
+                                  bool greedy,
+                                  int grammar_blocked_step,
+                                  engine::TreeWindow& tree,
+                                  std::vector<int32_t>& node_stoch_step,
+                                  int& out_primary_chain_len,
+                                  int& out_early_reject_leaf,
+                                  int& out_early_reject_step,
+                                  const JsonGrammarState* g_chain,
+                                  std::vector<JsonGrammarState>* node_states) {
+  const int K_valid = static_cast<int>(cand_toks.size());
+  for (int step = 0; step < K_valid; ++step) {
+    const int nid = static_cast<int>(tree.tokens.size());
+    tree.parent.push_back(nid - 1);
+    tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
+    if (static_cast<size_t>(nid) < node_stoch_step.size()) {
+      node_stoch_step[static_cast<size_t>(nid)] =
+          (static_cast<size_t>(step) < cand_stoch.size()) ? cand_stoch[static_cast<size_t>(step)] : -1;
+    }
+    if (g_chain && node_states) {
+      node_states->push_back(g_chain[static_cast<size_t>(step + 1)]);
+    }
+  }
+  out_primary_chain_len = K_valid;
+  if (!greedy && grammar_blocked_step == K_valid) {
+    out_early_reject_leaf = K_valid;
+    out_early_reject_step = K_valid;
+  }
+}
+
+CompanionKvSyncPlan plan_companion_kv_sync(const engine::TreeWindow& tree,
+                                           std::span<const int32_t> accepted_nodes,
+                                           std::span<const int32_t> companion_kv_written_tokens,
+                                           int primary_chain_len,
+                                           bool companion_ran) {
+  CompanionKvSyncPlan out;
+  if (companion_ran) {
+    // 1) Count contiguous accepted primary-chain nodes (`[0, 1, ..., primary_chain_len]`) for unbiased EMA updates.
+    int primary_nodes = 0;
+    if (!accepted_nodes.empty() && accepted_nodes[0] == 0) {
+      primary_nodes = 1;
+      while (static_cast<size_t>(primary_nodes) < accepted_nodes.size() &&
+             accepted_nodes[static_cast<size_t>(primary_nodes)] == primary_nodes &&
+             primary_nodes <= primary_chain_len) {
+        ++primary_nodes;
+      }
+    }
+    out.accepted_primary_drafts = std::max(0, primary_nodes - 1);
+
+    // 2) Match accepted tokens against the EXACT sequence actually written into Companion KV by `decode_one()`.
+    //    On full acceptance (`accepted_nodes.size() == K + 1`), `companion_kv_written_tokens` has length `K`, so
+    //    `kv_match_prefix == K` and `d[K]` is cleanly placed in `tail_tokens` for single-token append!
+    size_t kv_match = 0;
+    while (kv_match < accepted_nodes.size() && kv_match < companion_kv_written_tokens.size()) {
+      const int32_t nid = accepted_nodes[kv_match];
+      if (nid < 0 || static_cast<size_t>(nid) >= tree.tokens.size()) break;
+      if (tree.tokens[static_cast<size_t>(nid)] != companion_kv_written_tokens[kv_match]) break;
+      ++kv_match;
+    }
+    out.kv_match_prefix = static_cast<int>(kv_match);
+  }
+  if (static_cast<size_t>(out.kv_match_prefix) < accepted_nodes.size()) {
+    out.tail_tokens.reserve(accepted_nodes.size() - static_cast<size_t>(out.kv_match_prefix));
+    for (size_t i = static_cast<size_t>(out.kv_match_prefix); i < accepted_nodes.size(); ++i) {
+      const int32_t nid = accepted_nodes[i];
+      if (nid >= 0 && static_cast<size_t>(nid) < tree.tokens.size()) {
+        out.tail_tokens.push_back(tree.tokens[static_cast<size_t>(nid)]);
+      }
+    }
+  }
+  return out;
+}
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,
@@ -1157,6 +1232,15 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const char* s = std::getenv("VXD_SPEC_TRACE");
     return s && *s && std::atoi(s) != 0;
   }();
+  const bool companion_adaptive_on = []() {
+    const char* s = std::getenv("VXD_COMPANION_ADAPTIVE");
+    return !s || !*s || std::atoi(s) != 0;
+  }();
+  double companion_step_ms_ema = 2.0;
+  double companion_acc_ema = 3.0;
+  double companion_tri_ema = 4.0;
+  double companion_hit_ema = 0.75;
+  int companion_obs = 0;
   const int recycling_mode = env_token_recycling_mode();
   std::unique_ptr<TokenRecyclingCache> recycling;
   if (recycling_mode > 0 && greedy && !has_grammar) {
@@ -1233,8 +1317,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   const auto tg0 = std::chrono::steady_clock::now();
   const double df_ms0 = dflash_drafter ? dflash_drafter->total_draft_ms() : 0.0;
   const int max_df_block = dflash_drafter ? dflash_drafter->block_size() : 0;
-  const bool dflash2_sparse = (dflash_drafter != nullptr && dflash_drafter->has_candidate_selector());
-  const int sel_top_k = dflash2_sparse ? dflash_drafter->selector_top_k() : 0;
+  const bool dflash2_sparse = (dflash_drafter != nullptr && dflash_drafter->has_sparse_proposal());
+  const int sel_top_k = dflash2_sparse ? dflash_drafter->proposal_top_k() : 0;
 
   TargetBucketEwma bucket_ewma = get_target_bucket_ewma(&target);
 
@@ -1298,6 +1382,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const int drafter_base_seq = companion_drafter ? companion_drafter->seq_len() : 0;
     bool companion_ran = false;
     bool dflash_ran_this_round = false;
+    std::vector<int32_t> comp_kv_toks;
     int primary_chain_len = 0;
     int dflash2_early_reject_leaf = -1;
     int dflash2_early_reject_step = -1;
@@ -1322,7 +1407,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           const int df_run_sz = dflash_drafter->block_size();
           const bool prose_fast_head =
               prose_now && !has_grammar && !force_full_chain && (prose_rounds_seen >= 2) && (recent_tau_ema < 5.5);
-          const int df_head_cap = prose_fast_head ? std::min(8, df_run_sz - 1) : 0;
+          // On T > 0 (`!greedy`), unpruned full chain builds `1 + df_head_cap` nodes; cap at 7 so M = 8 stays 1-pass `m8`!
+          const int df_head_cap = prose_fast_head ? std::min(greedy ? 8 : 7, df_run_sz - 1) : 0;
           dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
                                         /*logits_out=*/nullptr,
                                         cfg.temperature,
@@ -1454,19 +1540,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             if (!greedy && grammar_blocked_step == 0) {
               dflash2_early_reject_step = 0;
             }
-          } else if (force_full_chain) {
-            for (int step = 0; step < K_valid; ++step) {
-              const int nid = static_cast<int>(tree.tokens.size());
-              tree.parent.push_back(nid - 1);
-              tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
-              node_stoch_step[static_cast<size_t>(nid)] = cand_stoch[static_cast<size_t>(step)];
-              if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
-            }
-            primary_chain_len = K_valid;
-            if (!greedy && grammar_blocked_step == K_valid) {
-              dflash2_early_reject_leaf = K_valid;
-              dflash2_early_reject_step = K_valid;
-            }
+          } else if (dflash_requires_unpruned_chain(greedy, force_full_chain)) {
+            append_unpruned_dflash_chain(
+                cand_toks, cand_stoch, greedy, grammar_blocked_step,
+                tree, node_stoch_step, primary_chain_len,
+                dflash2_early_reject_leaf, dflash2_early_reject_step,
+                has_grammar ? g_chain.data() : nullptr,
+                has_grammar ? &node_states : nullptr);
           } else {
             // VoltaXceed `cutoff_mode = 2` Bucket-Cost + Multi-Branch EV Optimizer (relax-aware `gamma` + online calibration!):
             const double gamma = (eff_relax_r > 0.0f)
@@ -1530,6 +1610,21 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             reach[0] = 1.0;
             for (int s = 0; s < K_valid; ++s) {
               reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * cal_prob(cand_probs[static_cast<size_t>(s)]);
+            }
+            // DFlash v1 (`!has_selector`) emits parallel marginal probabilities `P(x_{t+s} | x_t)` rather than
+            // autoregressive conditionals. Multiplying `reach[s+1] = reach[s] * p_s` double-counts distance decay on
+            // deterministic streaks (e.g. `structured`, boilerplate `code`), causing EV to prematurely truncate `L=15`
+            // down to `M=8 (L=7)`. When steps `0..3` show a confirmed high-confidence streak (`reach[1] >= 0.90` and
+            // `reach[4] >= 0.62`), apply a marginal-correlation floor for `s >= 4` so long deterministic chains stay
+            // full-length while uncertain `prose` (`reach[4] << 0.62`) remains 100% untouched!
+            if (!dflash_drafter->spec().is_dflash2 && K_valid >= 8 &&
+                reach[1] >= 0.90 && reach[4] >= 0.62) {
+              for (int s = 4; s < K_valid; ++s) {
+                const double cp = cal_prob(cand_probs[static_cast<size_t>(s)]);
+                const double prod = reach[static_cast<size_t>(s)] * cp;
+                const double marg_floor = std::min(reach[static_cast<size_t>(s)], 0.85 * cp);
+                reach[static_cast<size_t>(s + 1)] = std::max(prod, marg_floor);
+              }
             }
 
             struct BranchFam {
@@ -1883,47 +1978,113 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           }
         }
       } else if (companion_drafter) {
-        companion_ran = true;
-        const int K = std::min(cfg.draft_chain_len, win_budget - 1);
-        tree.tokens.push_back(cur_tok);
-        tree.parent.push_back(-1);
-        draft_chain_probs.assign(greedy ? 0 : static_cast<size_t>(K) * V, 0.0f);
-
-        JsonGrammarState d_gstate = g_state;
-        int32_t d_in = cur_tok;
-        for (int step = 0; step < K; ++step) {
-          int32_t d_out = companion_drafter->decode_one(d_in, need_host_logits ? dl_buf.data() : nullptr);
-          if (has_grammar) {
-            const int32_t dg_top = cfg.grammar->mask_logits(d_gstate, dl_buf.data(), V);
-            if (greedy) d_out = dg_top;
+        // 1) Pre-Companion CPU Suffix Bypass (~5 us, 100% lossless): skip running 1B AR draft steps
+        //    ONLY on greedy (`T == 0`) long verbatim repetitions (`min_match >= 8` tokens) so we never
+        //    sabotage stochastic `T > 0` Companion distributions (`q_1B ~ p_target`) or 5-token JSON keys!
+        if (greedy && pre_suffix_on && !has_grammar && win_budget >= 9) {
+          tree = try_pre_suffix_bypass(suffix_drafter.history(), cur_tok, win_budget - 1, true, is_stop_tok,
+                                       /*min_match_override=*/8);
+          if (tree.tokens.size() > 1) {
+            primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
+            res.suffix_bypasses += 1;
           }
-          if (!greedy) {
-            softmax_temp(dl_buf.data(), V, cfg.temperature, p_buf);
-            std::copy(p_buf.begin(), p_buf.end(), draft_chain_probs.begin() + static_cast<size_t>(step) * V);
-            d_out = sample_categorical(p_buf, rng);
-          }
-          if (is_stop_tok(d_out)) break;
-          if (has_grammar) d_gstate = cfg.grammar->advance(d_gstate, d_out);
-          const int nid = static_cast<int>(tree.tokens.size());
-          tree.parent.push_back(nid - 1);
-          tree.tokens.push_back(d_out);
-          if (!greedy) node_stoch_step[static_cast<size_t>(nid)] = step;
-          d_in = d_out;
         }
 
-        if (greedy && static_cast<int>(tree.tokens.size()) < win_budget) {
-          const auto sfx = suffix_drafter.draft_tree(
-              cur_tok, win_budget - static_cast<int>(tree.tokens.size()) + 1, /*linear_only=*/false);
-          const int32_t main_child = (tree.tokens.size() > 1) ? tree.tokens[1] : -1;
-          std::vector<int32_t> remap(sfx.tokens.size(), -1);
-          remap[0] = 0;
-          for (size_t i = 1; i < sfx.tokens.size() && static_cast<int>(tree.tokens.size()) < win_budget; ++i) {
-            const int sp = sfx.parent[i];
-            if (sp == 0 && sfx.tokens[i] == main_child) continue;
-            if (remap[static_cast<size_t>(sp)] < 0) continue;
-            remap[i] = static_cast<int32_t>(tree.tokens.size());
-            tree.parent.push_back(remap[static_cast<size_t>(sp)]);
-            tree.tokens.push_back(sfx.tokens[i]);
+        if (tree.tokens.size() <= 1) {
+          tree.tokens.clear();
+          tree.parent.clear();
+          companion_ran = true;
+
+          // 2) Volta HMMA Tile-Aware Adaptive Companion Depth (`OPT-6`):
+          //    Default `draft_chain_len = 8` creates `M = 9` (crossing Volta's `m8` 1-pass -> `m16` 2-pass boundary
+          //    for 1 extra token!). Optimize `K in {3..7, 10, 12, 14, 15}` using live target `bucket_ewma`,
+          //    companion step latency EMA, and per-token acceptance rate EMA. Respect explicit user overrides.
+          int K = std::min(cfg.draft_chain_len, win_budget - 1);
+          if (companion_adaptive_on && cfg.draft_chain_len == 8) {
+            const int max_k = std::min(15, win_budget - 1);
+            if (companion_obs == 0) {
+              K = std::min(7, max_k);  // Start on Volta's 1-pass `m8` sweet spot (`M = 8`)!
+            } else {
+              const double p = std::clamp(companion_hit_ema, 0.15, 0.985);
+              double best_score = -1.0;
+              int best_k = std::min(7, max_k);
+              constexpr int kCands[] = {5, 6, 7, 10, 12, 14, 15};
+              for (int kc : kCands) {
+                if (kc > max_k) continue;
+                double e_tau = 1.0;
+                double pw = p;
+                for (int s = 0; s < kc; ++s) {
+                  e_tau += pw;
+                  pw *= p;
+                }
+                const double t_cost = static_cast<double>(kc) * companion_step_ms_ema +
+                                      bucket_ewma.estimate_ms(1 + kc) + 0.15;
+                const double score = e_tau / std::max(0.5, t_cost);
+                if (score > best_score) {
+                  best_score = score;
+                  best_k = kc;
+                }
+              }
+              K = best_k;
+            }
+          }
+
+          tree.tokens.push_back(cur_tok);
+          tree.parent.push_back(-1);
+          draft_chain_probs.assign(greedy ? 0 : static_cast<size_t>(K) * V, 0.0f);
+
+          const auto tc0 = std::chrono::steady_clock::now();
+          int comp_steps_done = 0;
+          comp_kv_toks.clear();
+          comp_kv_toks.reserve(static_cast<size_t>(K));
+          JsonGrammarState d_gstate = g_state;
+          int32_t d_in = cur_tok;
+          for (int step = 0; step < K; ++step) {
+            int32_t d_out = companion_drafter->decode_one(d_in, need_host_logits ? dl_buf.data() : nullptr);
+            comp_kv_toks.push_back(d_in);
+            ++comp_steps_done;
+            if (has_grammar) {
+              const int32_t dg_top = cfg.grammar->mask_logits(d_gstate, dl_buf.data(), V);
+              if (greedy) d_out = dg_top;
+            }
+            if (!greedy) {
+              softmax_temp(dl_buf.data(), V, cfg.temperature, p_buf);
+              std::copy(p_buf.begin(), p_buf.end(), draft_chain_probs.begin() + static_cast<size_t>(step) * V);
+              d_out = sample_categorical(p_buf, rng);
+            }
+            if (is_stop_tok(d_out)) break;
+            if (has_grammar) d_gstate = cfg.grammar->advance(d_gstate, d_out);
+            const int nid = static_cast<int>(tree.tokens.size());
+            tree.parent.push_back(nid - 1);
+            tree.tokens.push_back(d_out);
+            if (!greedy) node_stoch_step[static_cast<size_t>(nid)] = step;
+            d_in = d_out;
+          }
+          const auto tc1 = std::chrono::steady_clock::now();
+          if (comp_steps_done > 0) {
+            const double step_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count() / comp_steps_done;
+            companion_step_ms_ema = (companion_obs == 0) ? step_ms : (0.75 * companion_step_ms_ema + 0.25 * step_ms);
+          }
+          primary_chain_len = static_cast<int>(tree.tokens.size()) - 1;
+
+          // Fill ONLY free slots inside the current Volta HMMA tile (`m8` or `m16`) so Suffix branches
+          // never push an `M <= 8` 1-pass window across the `m16` 2-pass latency cliff!
+          const int cur_m = static_cast<int>(tree.tokens.size());
+          const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : 16);
+          if (greedy && cur_m < hw_tile_cap) {
+            const auto sfx = suffix_drafter.draft_tree(
+                cur_tok, hw_tile_cap - cur_m + 1, /*linear_only=*/false);
+            const int32_t main_child = (tree.tokens.size() > 1) ? tree.tokens[1] : -1;
+            std::vector<int32_t> remap(sfx.tokens.size(), -1);
+            remap[0] = 0;
+            for (size_t i = 1; i < sfx.tokens.size() && static_cast<int>(tree.tokens.size()) < hw_tile_cap; ++i) {
+              const int sp = sfx.parent[i];
+              if (sp == 0 && sfx.tokens[i] == main_child) continue;
+              if (remap[static_cast<size_t>(sp)] < 0) continue;
+              remap[i] = static_cast<int32_t>(tree.tokens.size());
+              tree.parent.push_back(remap[static_cast<size_t>(sp)]);
+              tree.tokens.push_back(sfx.tokens[i]);
+            }
           }
         }
       } else {
@@ -2160,19 +2321,25 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
 
     if (companion_drafter) {
-      size_t match_prefix = 1;
-      while (match_prefix < accepted_nodes.size() &&
-             accepted_nodes[match_prefix] == static_cast<int32_t>(match_prefix)) {
-        ++match_prefix;
-      }
-      companion_drafter->truncate_kv(drafter_base_seq + static_cast<int>(match_prefix));
-      if (match_prefix < accepted_nodes.size()) {
-        std::vector<int32_t> tail;
-        tail.reserve(accepted_nodes.size() - match_prefix);
-        for (size_t i = match_prefix; i < accepted_nodes.size(); ++i) {
-          tail.push_back(tree.tokens[static_cast<size_t>(accepted_nodes[i])]);
+      const CompanionKvSyncPlan sync = plan_companion_kv_sync(
+          tree, accepted_nodes, comp_kv_toks, primary_chain_len, companion_ran);
+      if (companion_ran) {
+        companion_drafter->truncate_kv(drafter_base_seq + sync.kv_match_prefix);
+        // Update exact unbiased ratio-of-EMAs per-token acceptance probability `p = E[acc] / E[trials]` (`OPT-6`):
+        if (primary_chain_len > 0) {
+          const int acc_draft = sync.accepted_primary_drafts;
+          const int trials = std::min(primary_chain_len, acc_draft + 1);
+          const double alpha = (companion_obs < 4) ? 0.35 : 0.20;
+          companion_acc_ema = (1.0 - alpha) * companion_acc_ema + alpha * static_cast<double>(acc_draft);
+          companion_tri_ema = (1.0 - alpha) * companion_tri_ema + alpha * static_cast<double>(trials);
+          companion_hit_ema = companion_acc_ema / std::max(1.0, companion_tri_ema);
+          ++companion_obs;
         }
-        (void)companion_drafter->prefill(tail, nullptr);
+      }
+      if (sync.tail_tokens.size() == 1) {
+        (void)companion_drafter->decode_one(sync.tail_tokens[0], nullptr);
+      } else if (sync.tail_tokens.size() > 1) {
+        (void)companion_drafter->prefill(sync.tail_tokens, nullptr);
       }
     }
 
@@ -2418,6 +2585,8 @@ BatchSpecChainVerifyResult verify_batch_spec_chain(
 
   // 3) Lossless SpecInfer Linear-Chain Rejection Sampling (`T > 0.0`, exact `KL == 0.0`):
   std::uniform_real_distribution<double> u01(0.0, 1.0);
+  const bool has_filters = sp.has_prob_filters();
+  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
   for (int j = 0; j < K; ++j) {
     float* row = logits_rows + static_cast<size_t>(j) * static_cast<size_t>(V);
     const std::span<const int32_t> gen_sp =
@@ -2428,9 +2597,9 @@ BatchSpecChainVerifyResult verify_batch_spec_chain(
     if (grammar) {
       (void)grammar->mask_logits(out.final_g_state, row, V);
     }
-    build_sampling_probs(row, V, sp, probs_scratch);
 
     if (j == K - 1) {
+      build_sampling_probs(row, V, sp, probs_scratch);
       const int32_t bonus = sample_categorical(probs_scratch, rng);
       out.emitted_tokens.push_back(bonus);
       if (is_stop_tok && is_stop_tok(bonus)) {
@@ -2458,7 +2627,20 @@ BatchSpecChainVerifyResult verify_batch_spec_chain(
       q_d = 1.0;  // Point-mass deterministic draft (e.g. Suffix drafter)
     }
 
-    const double p_d = (d_tok >= 0 && d_tok < V) ? static_cast<double>(probs_scratch[static_cast<size_t>(d_tok)]) : 0.0;
+    // Lossless Zero-Write Fast Path when no top-k/top-p/min-p filters are active:
+    // Read-only AVX2 `(mx, Z)` avoids writing `V` floats (~1 MB/row) on every accepted draft token!
+    float fast_mx = 0.0f;
+    double fast_z = 0.0;
+    double p_d = 0.0;
+    if (!has_filters) {
+      softmax_stats_temp(row, V, inv_t, fast_mx, fast_z);
+      const float zc = (d_tok >= 0 && d_tok < V) ? row[d_tok] : -1e38f;
+      p_d = (zc > -1e30f) ? (std::exp(static_cast<double>(zc * inv_t - fast_mx)) / std::max(1e-30, fast_z)) : 0.0;
+    } else {
+      build_sampling_probs(row, V, sp, probs_scratch);
+      p_d = (d_tok >= 0 && d_tok < V) ? static_cast<double>(probs_scratch[static_cast<size_t>(d_tok)]) : 0.0;
+    }
+
     const double accept_prob = (q_d > 0.0) ? std::min(1.0, p_d / q_d) : 0.0;
     if (p_d > 0.0 && u01(rng) < accept_prob) {
       out.emitted_tokens.push_back(d_tok);
@@ -2476,7 +2658,10 @@ BatchSpecChainVerifyResult verify_batch_spec_chain(
       continue;
     }
 
-    // Rejected: sample exact residual distribution `(p - q)_+ / Z_res`:
+    // Rejected: materialize `probs_scratch` if skipped by zero-write path, then sample exact residual `(p - q)_+ / Z_res`:
+    if (!has_filters) {
+      softmax_materialize_from_stats(row, V, inv_t, fast_mx, fast_z, probs_scratch);
+    }
     if (have_sparse) {
       const int32_t* s_ids = sparse_ids + static_cast<size_t>(j) * static_cast<size_t>(sel_top_k);
       const float* s_pr = sparse_probs + static_cast<size_t>(j) * static_cast<size_t>(sel_top_k);

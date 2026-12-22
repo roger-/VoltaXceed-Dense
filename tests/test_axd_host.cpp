@@ -11,6 +11,7 @@
 #include "core/json.h"
 #include "engine/paged_kv.h"
 #include "kern/cpu_fitq_avx2.h"
+#include "kern/vtq_splitk_policy.h"
 #include "lora/lora_adapter.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
@@ -64,10 +65,18 @@ void test_gemma4_31b_anatomy_and_planner() {
   const auto plan_12g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
   const auto plan_24g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3090-24g"), opts);
 
-  AXD_EXPECT(plan_8g.attn_layers_in_vram == 60, "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM!");
+  AXD_EXPECT(plan_8g.attn_layers_in_vram >= 50 && plan_8g.total_vram_used_bytes <= plan_8g.usable_vram_budget,
+             "8GB RTX 3070 fits >=50 Attention layers under exact 2x K/V INT8 accounting within WDDM budget");
+  {
+    axd::plan::PlanOptions opts_q4 = opts;
+    opts_q4.kv_q4_fwht = true;
+    const auto plan_8g_q4 = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3070-8g"), opts_q4);
+    AXD_EXPECT(plan_8g_q4.attn_layers_in_vram == 60,
+               "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM with Q4-FWHT KV!");
+  }
   AXD_EXPECT(plan_12g.attn_layers_in_vram == 60, "All 60 Attention layers fit inside 12GB RTX 3060 VRAM!");
-  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 13,
-             "INT8 1536-slot SWA Ring + Unified K==V shrinks 16K KV cache by >13x (saves >13 GiB) vs naive FP16");
+  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 10,
+             "INT8 1536-slot SWA Ring + exact 2x K/V Global shrinks 16K KV cache by >10x (saves >12 GiB) vs naive FP16");
   AXD_EXPECT(plan_12g.ffn_vram_ratio > 0.35 && plan_12g.ffn_dma_ratio > 0.03 && plan_12g.ffn_cpu_ratio > 0.10,
              "12GB RTX 3060 engages balanced 3-Way (VRAM + PCIe DMA + Dual-NUMA INT8-AVX2) FFN split");
   AXD_EXPECT(plan_24g.host_pinned_dma_bytes == 0 && plan_24g.host_avx2_ram_bytes == 0,
@@ -88,6 +97,57 @@ void test_gemma4_31b_anatomy_and_planner() {
   const auto qwen_plan = axd::plan::build_split_plan(qwen_spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
   AXD_EXPECT(qwen_spec.act == axd::model::ActKind::SwiGLU, "Qwen3-32B binds as SwiGLU");
   AXD_EXPECT(qwen_plan.total_vram_used_bytes <= qwen_plan.usable_vram_budget, "WDDM budget strictly respected");
+
+  // Regression: exact 2x K/V Global cache sizing on `k_eq_v` layers (Gemma-4 31B) and model-dimension
+  // workspace + un-capped exact-sized 2-layer ping-pong budgeting for large 32B/70B 3-Way Hybrid plans (prevents OOM).
+  {
+    axd::plan::PlanOptions o32;
+    o32.max_context = 33280;
+    o32.spec_window_m = 16;
+    o32.kv_fp8_or_q8 = true;
+    o32.kv_q4_fwht = false;
+    o32.drafter_vram_bytes = 0;
+    const auto g31_v16 = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("v100-16g"), o32);
+    // 50 SWA * 1576 * 2 * 4096 * 1.03125 + 10 Global * 33280 * 2 * 2048 * 1.03125 = 2,071,592,960 B (~1.93 GiB)
+    const uint64_t expected_g31_kv =
+        static_cast<uint64_t>(std::ceil(50.0 * 1576.0 * 2.0 * 4096.0 * 1.03125)) +
+        static_cast<uint64_t>(std::ceil(10.0 * 33280.0 * 2.0 * 2048.0 * 1.03125));
+    AXD_EXPECT(g31_v16.kv_cache_vram_bytes >= expected_g31_kv - 64 &&
+                   g31_v16.kv_cache_vram_bytes <= expected_g31_kv + 64,
+               "Gemma-4 31B 32K INT8 KV matches exact GPU 2x K/V allocation on k_eq_v global layers");
+    AXD_EXPECT(g31_v16.workspace_vram_bytes >= 290ull * 1024 * 1024,
+               "Gemma-4 31B reserves model-dimension exact base workspace (>264 MiB)");
+
+    axd::plan::PlanOptions o32_df = o32;
+    o32_df.drafter_vram_bytes = 760ull * 1024 * 1024;
+    const auto g31_v16_df = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("v100-16g"), o32_df);
+    AXD_EXPECT(g31_v16_df.workspace_vram_bytes >= 370ull * 1024 * 1024 &&
+                   g31_v16_df.total_vram_used_bytes <= g31_v16_df.usable_vram_budget,
+               "Gemma-4 31B + DFlash 16GB 32K INT8 3-Way Hybrid preserves hybrid_extra_ws after ping-pong exact-sizing");
+
+    const auto qwen_t3 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    const auto qwen_v16 = axd::plan::build_split_plan(qwen_t3, axd::plan::make_preset_card("v100-16g"), o32);
+    AXD_EXPECT(qwen_v16.workspace_vram_bytes >= 400ull * 1024 * 1024 &&
+                   qwen_v16.total_vram_used_bytes <= qwen_v16.usable_vram_budget,
+               "Qwen3-32B 16GB 32K INT8 3-Way Hybrid reserves >=400 MiB workspace (incl. d_xq & exact ping-pong)");
+
+    const auto llama_t3 = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    const auto llama_v32 = axd::plan::build_split_plan(llama_t3, axd::plan::make_preset_card("v100-32g"), o32);
+    AXD_EXPECT(llama_v32.workspace_vram_bytes >= 420ull * 1024 * 1024 &&
+                   llama_v32.total_vram_used_bytes <= llama_v32.usable_vram_budget,
+               "Llama-3.3-70B 32GB 32K INT8 3-Way Hybrid reserves full 70B activations + hybrid workspace");
+    const auto llama_v16 = axd::plan::build_split_plan(llama_t3, axd::plan::make_preset_card("v100-16g"), o32);
+    AXD_EXPECT(llama_v16.dma_pingpong_vram_bytes >= 380ull * 1024 * 1024,
+               "Llama-3.3-70B heavy spill un-caps 2-layer ping-pong above legacy 360 MiB ceiling");
+  }
 
   // Test Muse-Glimmer-1.5-30B (27.85B Dense Text + DFlash-2) on a SINGLE 16GB Tesla V100 (sm_70): 100% Full-VRAM!
   const auto muse_spec = axd::model::make_preset_spec(
@@ -1702,6 +1762,112 @@ void test_specinfer_multibranch_unbiasedness() {
                "SpecInfer T>0 grammar early-reject + deterministic backup children preserves exact target distribution");
   }
 
+  // PR #5 P1-1 regression: DFlash v1/v2 T>0 MUST build an unpruned stochastic chain independent of sampled probs!
+  // Reproduces the exact 2-step counterexample (step-0 (0.6, 0.4); step-1 mass=0.28, tok A=2 q=0.26/0.28, p_target(A)=0.50).
+  {
+    AXD_EXPECT(axd::spec::dflash_requires_unpruned_chain(/*greedy=*/false, /*force_full_chain=*/false),
+               "T>0 DFlash requires unpruned stochastic chain regardless of VXD_DFLASH_FULL_CHAIN");
+    AXD_EXPECT(!axd::spec::dflash_requires_unpruned_chain(/*greedy=*/true, /*force_full_chain=*/false),
+               "Greedy T=0 retains EV multi-branch tree optimization by default");
+    AXD_EXPECT(axd::spec::dflash_requires_unpruned_chain(/*greedy=*/true, /*force_full_chain=*/true),
+               "VXD_DFLASH_FULL_CHAIN=1 forces unpruned chain even at greedy T=0");
+
+    constexpr int V16 = 16;
+    const int32_t s_ids[2 * V16] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1,
+    };
+    float s_probs[2 * V16] = {};
+    s_probs[0] = 0.6f;
+    s_probs[1] = 0.4f;
+    s_probs[V16 + 0] = 0.26f / 0.28f;  // token A = 2
+    for (int k = 1; k < V16; ++k) s_probs[V16 + k] = (0.02f / 15.0f) / 0.28f;
+
+    // Target logits at T=1.0:
+    //   node 0: P0 = (0.6, 0.4, 0, ...)
+    //   node 1 (if tok 1 accepted): P1(tok 2) = 0.50, remaining 0.50 split across other 15 tokens
+    //   node 2 (leaf): arbitrary uniform
+    float t_logits[3 * V16];
+    for (int i = 0; i < 3 * V16; ++i) t_logits[i] = -40.0f;
+    t_logits[0] = std::log(0.6f);
+    t_logits[1] = std::log(0.4f);
+    for (int v = 0; v < V16; ++v) {
+      t_logits[V16 + v] = (v == 2) ? std::log(0.5f) : std::log(0.5f / 15.0f);
+      t_logits[2 * V16 + v] = 0.0f;
+    }
+
+    const int n_trials = 100000;
+    int hit_tok1_at_step0 = 0;
+    int hit_tokA_after_tok1 = 0;
+    std::vector<int32_t> acc_mc;
+    for (int tr = 0; tr < n_trials; ++tr) {
+      const int32_t x0 = (u01(rng) < 0.6) ? 0 : 1;
+      const int32_t x1 = (u01(rng) < (0.26 / 0.28)) ? 2 : s_ids[V16 + 1 + static_cast<size_t>(rng() % 15)];
+
+      axd::engine::TreeWindow tw;
+      tw.tokens = {0};
+      tw.parent = {-1};
+      std::vector<int32_t> n_stoch(4, -1);
+      const int32_t c_toks[2] = {x0, x1};
+      const int32_t c_stoch[2] = {0, 1};
+      int prim_len = 0, er_leaf = -1, er_step = -1;
+      axd::spec::append_unpruned_dflash_chain(
+          c_toks, c_stoch, /*greedy=*/false, /*grammar_blocked_step=*/-1,
+          tw, n_stoch, prim_len, er_leaf, er_step);
+      AXD_EXPECT(tw.tokens.size() == 3 && prim_len == 2,
+                 "Unpruned T>0 chain keeps all stochastic steps unconditionally");
+
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tw, t_logits, V16, 1.0f, n_stoch.data(), s_ids, s_probs, V16, nullptr,
+          er_leaf, er_step, 10, [](int32_t) { return false; }, rng, acc_mc, bonus);
+      const int32_t y0 = (acc_mc.size() >= 2) ? tw.tokens[static_cast<size_t>(acc_mc[1])] : bonus;
+      if (y0 == 1 && acc_mc.size() >= 2) {
+        ++hit_tok1_at_step0;
+        const int32_t y1 = (acc_mc.size() >= 3) ? tw.tokens[static_cast<size_t>(acc_mc[2])] : bonus;
+        if (y1 == 2) ++hit_tokA_after_tok1;
+      }
+    }
+    const double emp_pA = static_cast<double>(hit_tokA_after_tok1) / std::max(1, hit_tok1_at_step0);
+    AXD_EXPECT(hit_tok1_at_step0 > 35000 && std::fabs(emp_pA - 0.50) < 0.010,
+               "Unpruned DFlash T>0 chain preserves exact P(A)=0.500 (zero distribution skew)");
+  }
+
+  // PR #5 P1-2 regression: Companion KV sync on full-acceptance (`K=7` -> 8 accepted nodes vs 7 KV writes!) + sibling cases
+  {
+    axd::engine::TreeWindow tw;
+    tw.tokens = {10, 11, 12, 13, 14, 15, 16, 17, 91, 92};
+    tw.parent = {-1, 0, 1, 2, 3, 4, 5, 6, 0, 8};
+    // Companion executed K=7 `decode_one()` calls: KV contains [10, 11, 12, 13, 14, 15, 16], NEVER 17!
+    const std::vector<int32_t> comp_kv = {10, 11, 12, 13, 14, 15, 16};
+
+    // Case 1: All K=7 drafts accepted (`accepted_nodes` size 8) -> kv_match=7, EMA=7, tail={17}!
+    const std::vector<int32_t> acc_full = {0, 1, 2, 3, 4, 5, 6, 7};
+    const auto s_full = axd::spec::plan_companion_kv_sync(tw, acc_full, comp_kv, 7, true);
+    AXD_EXPECT(s_full.kv_match_prefix == 7 && s_full.accepted_primary_drafts == 7 &&
+                   s_full.tail_tokens.size() == 1 && s_full.tail_tokens[0] == 17,
+               "Companion full-accept (K=7) preserves 7 KV tokens and appends missing final token d[7]");
+
+    // Case 2: Partial accept (3 of 7 drafts) -> kv_match=4, EMA=3, tail empty
+    const std::vector<int32_t> acc_part = {0, 1, 2, 3};
+    const auto s_part = axd::spec::plan_companion_kv_sync(tw, acc_part, comp_kv, 7, true);
+    AXD_EXPECT(s_part.kv_match_prefix == 4 && s_part.accepted_primary_drafts == 3 && s_part.tail_tokens.empty(),
+               "Companion partial accept truncates to 4 KV tokens with empty tail");
+
+    // Case 3: Suffix backup branch accepted (`[0, 8, 9]`) -> kv_match=1, EMA=0, tail={91, 92}
+    const std::vector<int32_t> acc_br = {0, 8, 9};
+    const auto s_br = axd::spec::plan_companion_kv_sync(tw, acc_br, comp_kv, 7, true);
+    AXD_EXPECT(s_br.kv_match_prefix == 1 && s_br.accepted_primary_drafts == 0 &&
+                   s_br.tail_tokens.size() == 2 && s_br.tail_tokens[0] == 91 && s_br.tail_tokens[1] == 92,
+               "Companion suffix-branch accept keeps root KV and prefills backup branch tokens");
+
+    // Case 4: Pre-Companion suffix bypass (`companion_ran=false`) -> kv_match=0, tail={10, 91, 92}
+    const auto s_byp = axd::spec::plan_companion_kv_sync(tw, acc_br, {}, 2, false);
+    AXD_EXPECT(s_byp.kv_match_prefix == 0 && s_byp.accepted_primary_drafts == 0 &&
+                   s_byp.tail_tokens.size() == 3 && s_byp.tail_tokens[0] == 10 && s_byp.tail_tokens[2] == 92,
+               "Pre-Companion bypass prefills full accepted path into Companion KV");
+  }
+
   // Test TargetBucketEwma save/get persistence (unified shared registry)
   {
     int dummy_engine_tag = 0;
@@ -2392,6 +2558,217 @@ void test_gpu_topology_and_batched_spec_planner() {
                "truncate_slot frees rejected speculative tail page back to pool with 0 leaks");
   }
 
+  // 7) PR #5 P1-3 regression: unified Companion VRAM reservation (+256 MiB) prevents infeasible TP=2 auto-selection
+  {
+    const auto l70 = axd::model::make_preset_spec("llama3-70b",
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    axd::model::DenseModelSpec c1b{};
+    c1b.bytes_attn_total = 160ull * kMiB;
+    c1b.bytes_ffn_total = 455ull * kMiB;  // 615 MiB Llama-3.2-1B VTQ_T4 Companion
+    const uint64_t comp_reserve = axd::plan::estimate_companion_drafter_vram_bytes(c1b);
+    AXD_EXPECT(comp_reserve == c1b.total_model_bytes() + axd::plan::kCompanionDrafterWorkspaceReserveBytes,
+               "Unified companion reserve equals model bytes + 256 MiB");
+
+    axd::plan::PlanOptions lpo;
+    lpo.max_context = 4096;
+    lpo.kv_fp8_or_q8 = false;
+    lpo.kv_q4_fwht = true;
+    lpo.spec_window_m = 16;
+
+    // Measure exact TP=2 target-only VRAM without companion, then pick card free VRAM strictly between
+    // old `+128 MiB` reserve and unified `+256 MiB` reserve (plus 256 MiB safety margin).
+    axd::plan::PlanOptions probe_tp2 = lpo;
+    probe_tp2.tp_world = 2;
+    probe_tp2.drafter_vram_bytes = 0;
+    const auto sp_base = axd::plan::build_split_plan(l70, axd::plan::make_preset_card("v100-32g"), probe_tp2);
+    const uint64_t margin = 256ull * 1024 * 1024;
+    const uint64_t tight_free = sp_base.total_vram_used_bytes + c1b.total_model_bytes() + 192ull * kMiB + margin;
+    const uint64_t roomy_free = sp_base.total_vram_used_bytes + comp_reserve + 128ull * kMiB + margin;
+
+    std::vector<axd::plan::GpuCandidate> tight_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_free, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> host_links = {
+        {0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+    };
+    const auto sel_tight = axd::plan::select_optimal_gpu_topology(
+        l70, tight_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
+        axd::plan::DrafterTopologyKind::Companion, false);
+    AXD_EXPECT(sel_tight.tp_world == 1 && sel_tight.devices.size() == 1,
+               "Auto topology rejects infeasible TP=2 when unified +256 MiB companion reserve exceeds VRAM");
+
+    std::vector<axd::plan::GpuCandidate> roomy_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, roomy_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, roomy_free, 830.0, false},
+    };
+    const auto sel_roomy = axd::plan::select_optimal_gpu_topology(
+        l70, roomy_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
+        axd::plan::DrafterTopologyKind::Companion, false);
+    AXD_EXPECT(sel_roomy.tp_world == 2 && sel_roomy.devices.size() == 2,
+               "Auto topology selects TP=2 once unified +256 MiB companion reserve fits cleanly");
+  }
+
+  // 8) PR #5 P1-4 regression: Auto P2P requires `p2p_atomic` (NativeAtomicSupported) AND accounts for unsharded DFlash
+  //    + full Rank-0 LM head whenever P2P is unavailable or downgraded by live LL16 probe!
+  {
+    const uint64_t df_tp1 = 1800 * kMiB;
+    const uint64_t df_tp2 = 1050 * kMiB;
+    axd::plan::PlanOptions po_sh = po;
+    po_sh.tp_world = 2;
+    po_sh.drafter_vram_bytes = df_tp2;
+    po_sh.tp_keep_full_head_on_rank0 = false;
+    const auto sp_sharded = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), po_sh);
+
+    axd::plan::PlanOptions po_unsh = po;
+    po_unsh.tp_world = 2;
+    po_unsh.drafter_vram_bytes = df_tp1;
+    po_unsh.tp_keep_full_head_on_rank0 = true;
+    const auto sp_unsharded = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), po_unsh);
+    AXD_EXPECT(sp_unsharded.total_vram_used_bytes > sp_sharded.total_vram_used_bytes + 512 * kMiB,
+               "Unsharded DFlash + full Rank-0 head requires significantly more Rank-0 VRAM than sharded DFlash TP=2");
+
+    // Pick GPU free VRAM strictly between sharded TP=2 requirement and unsharded TP=2 requirement (and < 1-GPU full fit):
+    const uint64_t margin = 256ull * 1024 * 1024;
+    const uint64_t mid_free = (sp_sharded.total_vram_used_bytes + sp_unsharded.total_vram_used_bytes) / 2 + margin;
+    std::vector<axd::plan::GpuCandidate> mid_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, mid_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, mid_free, 830.0, false},
+    };
+    // Case A: PCIe NODE (`p2p_supported=true`, `p2p_atomic=false`) under Auto mode -> downgraded to Host-LL8 -> unsharded
+    // DFlash + full head does NOT fit -> falls back cleanly to 1-GPU hybrid!
+    std::vector<axd::plan::GpuPairLink> no_atomic_links = {
+        {0, 1, true, false, false, 0, 16.0, vx::probe::PairTopo::Node},
+    };
+    const auto sel_no_atom = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, mid_gpus, no_atomic_links, po, df_tp1, df_tp2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_no_atom.tp_world == 1 && !sel_no_atom.tp_p2p,
+               "Auto topology downgrades NativeAtomicSupported=0 pair and rejects TP=2 when unsharded DFlash overflows");
+
+    // Case B: True coherent P2P (`p2p_atomic=true`) -> shards DFlash -> fits cleanly in TP=2!
+    std::vector<axd::plan::GpuPairLink> atomic_links = {
+        {0, 1, true, true, false, 0, 20.0, vx::probe::PairTopo::Pix},
+    };
+    const auto sel_atom = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, mid_gpus, atomic_links, po, df_tp1, df_tp2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_atom.tp_world == 2 && sel_atom.tp_p2p,
+               "Auto topology selects TP=2 when coherent P2P allows sharded DFlash to fit");
+
+    // Case C: Live LL16 probe downgrade (`p2p_supported=false, p2p_atomic=false`) -> re-evaluation falls back to 1-GPU!
+    atomic_links[0].p2p_supported = false;
+    atomic_links[0].p2p_atomic = false;
+    const auto sel_downgraded = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, mid_gpus, atomic_links, po, df_tp1, df_tp2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_downgraded.tp_world == 1 && !sel_downgraded.tp_p2p,
+               "Live P2P downgrade re-evaluation rejects infeasible unsharded DFlash TP=2 and falls back to 1-GPU");
+
+    // Case D (PR #5 R2 P1 regression): 3-GPU asymmetric host (32G/16G/16G) with explicit `--max-slots 4 --dflash-slots 4`:
+    //   - GPU 0 & 1 have peer access without native atomic (`p2p_atomic=false` -> Auto treats as Host-LL8).
+    //   - GPU 1 & 2 have identical 16G total capacity (symmetry bonus), but GPU 2 only fits 1-slot DFlash and NOT 4-slot DFlash!
+    //   - Passing explicit 4-slot DFlash VRAM (`df_4slots`) rejects `{1, 2}` and selects `{0, 1}` so final `build_split_plan` succeeds!
+    axd::plan::PlanOptions po4 = po;
+    po4.max_context = 4096;
+    po4.max_slots = 4;
+    po4.tp_world = 2;
+    po4.tp_keep_full_head_on_rank0 = true;
+    const uint64_t df_base_4k = 1400 * kMiB;
+    const uint64_t df_kv_slot = 81 * kMiB;
+    const uint64_t df_1slot = df_base_4k + df_kv_slot;
+    const uint64_t df_4slot = df_base_4k + 4ull * df_kv_slot;
+    po4.drafter_vram_bytes = df_1slot;
+    const auto sp_4m_1df = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
+    po4.drafter_vram_bytes = df_4slot;
+    const auto sp_4m_4df = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
+    const uint64_t g2_free = sp_4m_1df.total_vram_used_bytes + 80 * kMiB + margin;  // Fits 1-slot, FAILS 4-slot!
+    const uint64_t g1_free = sp_4m_4df.total_vram_used_bytes + 120 * kMiB + margin; // Fits 4-slot!
+    const uint64_t g0_free = g1_free + 90 * kMiB;
+    AXD_EXPECT(g2_free < sp_4m_4df.total_vram_used_bytes + margin,
+               "GPU 2 sits strictly between 1-slot and 4-slot DFlash TP=2 requirement");
+    std::vector<axd::plan::GpuCandidate> gpus3 = {
+        {0, "Tesla V100-PCIE-32GB", 7, 0, 80, 32 * kGiB, g0_free, 810.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, g1_free, 830.0, false},
+        {2, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, g2_free, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> links3 = {
+        {0, 1, true, false, false, 0, 16.0, vx::probe::PairTopo::Node},
+        {0, 2, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+        {1, 2, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+    };
+    axd::plan::PlanOptions base4 = po;
+    base4.max_context = 4096;
+    base4.max_slots = 4;
+    const auto sel_4df = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, gpus3, links3, base4, df_4slot, df_4slot / 2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_4df.tp_world == 2 && sel_4df.devices.size() == 2 &&
+                   sel_4df.devices[0] == 0 && sel_4df.devices[1] == 1,
+               "Explicit 4-slot DFlash VRAM rejects tight {1,2} symmetry pair and picks feasible {0,1}");
+
+    // Case E: `build_serving_topology_plan` with `--max-slots auto` + explicit `--dflash-slots 8` accounts for
+    // explicit DFlash KV slots during `max_slots` auto-expansion so final `build_split_plan` never fails!
+    axd::plan::HardwareEnvelope tight_env = axd::plan::make_preset_card("v100-16g");
+    tight_env.vram_free_bytes = g1_free;
+    axd::plan::PlanOptions srv_base = base4;
+    srv_base.tp_world = 2;
+    srv_base.tp_keep_full_head_on_rank0 = true;
+    srv_base.max_slots = 1;
+    const auto srv_auto = axd::plan::build_serving_topology_plan(
+        muse_vtq4, tight_env, srv_base, /*requested_max_slots=*/0, /*requested_dflash_slots=*/8,
+        /*has_dflash=*/true, df_base_4k, df_kv_slot, /*tp_p2p_active=*/false);
+    axd::plan::PlanOptions final_po = srv_base;
+    final_po.max_slots = srv_auto.max_slots;
+    final_po.drafter_vram_bytes = df_base_4k + static_cast<uint64_t>(std::max(1, srv_auto.dflash_slots)) * df_kv_slot;
+    const auto sp_final = axd::plan::build_split_plan(muse_vtq4, tight_env, final_po);
+    AXD_EXPECT(sp_final.ffn_vram_ratio >= 0.999,
+               "Auto max_slots with explicit dflash_slots always yields a feasible final build_split_plan");
+
+    // Case F (PR #5 R3 P1 regression): `--spec-m 1` + loaded file drafter (DFlash or Companion) preserves
+    // full auto `max_slots` capacity AND reserves loaded drafter VRAM consistently in `build_split_plan`!
+    {
+      const auto v100 = axd::plan::make_preset_card("v100-16g");
+      axd::plan::PlanOptions po2_m1 = po;
+      po2_m1.tp_world = 2;
+      po2_m1.tp_nvlink = true;
+      po2_m1.spec_window_m = 1;
+      po2_m1.drafter_loaded = true;
+      const auto sp_m1_df = axd::plan::build_serving_topology_plan(
+          muse_vtq4, v100, po2_m1, /*requested_max_slots=*/0, /*requested_dflash_slots=*/0,
+          /*has_dflash=*/true, 960 * kMiB, 80 * kMiB, /*tp_p2p_active=*/true);
+      AXD_EXPECT(sp_m1_df.max_slots == 16 && sp_m1_df.dflash_slots >= 8,
+                 "--spec-m 1 with loaded DFlash preserves full 16-slot auto serving capacity (never collapses to 1)");
+
+      axd::plan::PlanOptions fin_m1 = po2_m1;
+      fin_m1.max_slots = sp_m1_df.max_slots;
+      fin_m1.drafter_vram_bytes = 960 * kMiB + static_cast<uint64_t>(sp_m1_df.dflash_slots) * 80 * kMiB;
+      const auto bp_m1 = axd::plan::build_split_plan(muse_vtq4, v100, fin_m1);
+      AXD_EXPECT(bp_m1.drafter_vram_bytes == fin_m1.drafter_vram_bytes && bp_m1.ffn_vram_ratio >= 0.999,
+                 "build_split_plan honors drafter_loaded VRAM reserve even when spec_window_m == 1");
+
+      // Also verify Companion (`has_dflash=false`, `drafter_loaded=true`) with `--spec-m 1`:
+      axd::plan::PlanOptions po2_comp = po2_m1;
+      po2_comp.drafter_vram_bytes = 871 * kMiB;
+      const auto sp_m1_comp = axd::plan::build_serving_topology_plan(
+          muse_vtq4, v100, po2_comp, /*requested_max_slots=*/0, /*requested_dflash_slots=*/0,
+          /*has_dflash=*/false, 0, 0, /*tp_p2p_active=*/true);
+      AXD_EXPECT(sp_m1_comp.max_slots == 16,
+                 "--spec-m 1 with loaded Companion preserves full 16-slot auto serving capacity");
+
+      // And verify unloaded default (`drafter_loaded=false`, `spec_window_m=1`) still zeroes default drafter reserve:
+      axd::plan::PlanOptions po_unloaded = po;
+      po_unloaded.spec_window_m = 1;
+      po_unloaded.drafter_loaded = false;
+      po_unloaded.drafter_vram_bytes = 1380 * kMiB;
+      const auto bp_unloaded = axd::plan::build_split_plan(muse_vtq4, v100, po_unloaded);
+      AXD_EXPECT(bp_unloaded.drafter_vram_bytes == 0,
+                 "Unloaded drafter with spec_window_m == 1 (e.g. vxd plan --spec-m 1) keeps 0 drafter reserve");
+    }
+  }
+
   std::printf(" [PASS] GPU Topology Auto-Selector, ServingTopologyPlan & PagedKvPool Spec-Truncate\n");
 }
 
@@ -2789,6 +3166,88 @@ void test_pr3_review_regressions() {
   std::printf(" [PASS] PR #3 Review Regressions (MM-Tag Isolation, KV Eviction, SWA Parity, PLE/LoRA, RNG, UTF-8 Logprobs)\n");
 }
 
+void test_vtq_splitk_wave_policy() {
+  using axd::kern::gpu::kVoltaSplitKMaxRows;
+  using axd::kern::gpu::select_vtq_split_k;
+
+  static_assert(kVoltaSplitKMaxRows == 28672, "VoltaSplitKScratch::kMaxRows raised to 28672 (Llama-70B TP=2 Gate+Up)");
+
+  // 80-SM Volta V100 wave geometry:
+  //   M=1    : tile_rows=32, ctas_per_sm=6 (wave=480)
+  //   M=2..16: tile_rows=64, ctas_per_sm=3 (wave=240)
+  //   M=17..32: tile_rows=64, ctas_per_sm=2 (wave=160)
+  constexpr int kSms = 80;
+  auto s_m1  = [&](int N, int K, int mode = 2) { return select_vtq_split_k(N, K, kSms, 32, 6, mode); };
+  auto s_m16 = [&](int N, int K, int mode = 2) { return select_vtq_split_k(N, K, kSms, 64, 3, mode); };
+  auto s_m32 = [&](int N, int K, int mode = 2) { return select_vtq_split_k(N, K, kSms, 64, 2, mode); };
+
+  // 0) Real-silicon default (`sk_mode=0`): exact 2 CTAs/SM (`160` CTAs on 80-SM V100) avoids 2nd-wave spill & atomic overhead
+  AXD_EXPECT(select_vtq_split_k(5120, 8192, kSms, 64, 3) == 2 &&
+                 select_vtq_split_k(10240, 5120, kSms, 64, 3) == 1 &&
+                 select_vtq_split_k(2560, 5120, kSms, 64, 3) == 4 &&
+                 select_vtq_split_k(8192, 8192, kSms, 64, 3) == 1 &&
+                 select_vtq_split_k(28672, 8192, kSms, 64, 3) == 1,
+             "Default sk_mode=0 matches V100 2-CTA/SM silicon optimum (N=5120->2, N=10240->1, TP2 N=2560->4)");
+
+  // 1) Muse-Glimmer-1.5-30B (opt-in sk_mode=2 wave alignment)
+  AXD_EXPECT(s_m16(4352, 4096) == 3 && s_m1(4352, 4096) == 3, "Muse TP=2 QKV+Gate (N=4352): S=3 (85% wave)");
+  AXD_EXPECT(s_m16(4096, 2048) == 2 && s_m1(4096, 2048) == 2, "Muse TP=2 Wo (N=4096, K=2048): S=2 (capped by nb_split=2)");
+  AXD_EXPECT(s_m16(19968, 4096) == 3 && s_m1(19968, 4096) == 3, "Muse TP=2 Gate+Up (N=19968): S=3 (97.5% wave)");
+  AXD_EXPECT(s_m16(4096, 9984) == 3 && s_m1(4096, 9984) == 3, "Muse TP=2 Down (N=4096, K=9984): S=3 (80% 1-wave)");
+  AXD_EXPECT(s_m16(8704, 4096) == 3 && s_m1(8704, 4096) == 3, "Muse 1-GPU QKV+Gate (N=8704): S=3 (85% vs 56.7% legacy)");
+
+  // 2) Gemma-4 31B & 12B (unlocks N=18432 Global QKV & N=21504 TP=2 Gate+Up!)
+  AXD_EXPECT(s_m16(10240, 5376) == 3 && s_m1(10240, 5376) == 3, "Gemma-4 31B 1-GPU Local QKV (N=10240): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(18432, 5376) == 3 && s_m1(18432, 5376) == 3, "Gemma-4 31B 1-GPU Global QKV (N=18432): S=3 (90% wave)");
+  AXD_EXPECT(s_m16(5376, 4096) == 2 && s_m1(5376, 4096) == 2, "Gemma-4 31B Wo/Down (N=5376): S=2 (1-wave)");
+  AXD_EXPECT(s_m16(5120, 5376) == 3 && s_m1(5120, 5376) == 3, "Gemma-4 31B TP=2 Local QKV (N=5120): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(9216, 5376) == 3 && s_m1(9216, 5376) == 3, "Gemma-4 31B TP=2 Global QKV (N=9216): S=3 (90% wave)");
+  AXD_EXPECT(s_m16(21504, 5376) == 2 && s_m1(21504, 5376) == 2, "Gemma-4 31B TP=2 Gate+Up (N=21504): S=2 (93.3% wave)");
+  AXD_EXPECT(s_m16(3840, 3840) == 4 && s_m16(15360, 3840) == 1, "Gemma-4 12B Wo=3840 (S=4, 100%) & TP=2 GateUp=15360 (S=1, 100%)");
+
+  // 3) Qwen3-32B (unlocks N=10240 QKV & N=25600 TP=2 Gate+Up exact wave alignment!)
+  AXD_EXPECT(s_m16(10240, 5120) == 3 && s_m1(10240, 5120) == 3, "Qwen3-32B 1-GPU QKV (N=10240): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(25600, 5120) == 3 && s_m1(25600, 5120) == 3, "Qwen3-32B TP=2 Gate+Up (N=25600): S=3 (5.00 exact waves)");
+  AXD_EXPECT(s_m32(25600, 5120) == 2, "Qwen3-32B TP=2 Gate+Up M=17..32 (N=25600): S32=2 (5.00 exact waves)");
+
+  // 4) Llama-3.3-70B (fixes 53.3% SM starvation on Wo N=8192, boosts Down K=28672 to 93.3% wave, avoids splitting N=28672!)
+  AXD_EXPECT(s_m16(8192, 8192) == 3 && s_m1(8192, 8192) == 3, "Llama-70B Wo (N=8192, K=8192): S=3 (80% vs 53.3% legacy)");
+  AXD_EXPECT(s_m1(8192, 28672) == 5 && s_m16(8192, 28672) == 5, "Llama-70B Down (N=8192, K=28672): S=5 (88.9% wave)");
+  AXD_EXPECT(s_m16(10240, 8192) == 3 && s_m1(10240, 8192) == 3, "Llama-70B 1-GPU QKV (N=10240): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(28672, 8192) == 1 && s_m1(28672, 8192) == 1 && s_m32(28672, 8192) == 1,
+             "Llama-70B TP=2 Gate+Up (N=28672): S=1 (already 93.3% full -> zero reduction overhead)");
+
+  // 5) Legacy A/B mode (`sk_mode=1`) & safety bounds
+  AXD_EXPECT(s_m16(8192, 8192, /*mode=*/1) == 1 && s_m16(21504, 5376, /*mode=*/1) == 1,
+             "Legacy sk_mode=1 disables multi-wave tail alignment for A/B benchmarking");
+  AXD_EXPECT(s_m16(kVoltaSplitKMaxRows + 64, 8192) == 1, "N > kVoltaSplitKMaxRows safely falls back to S=1");
+  AXD_EXPECT(s_m16(4096, 128) == 1 && s_m16(4096, 512) == 1, "Small K (nb_split < 2) safely returns S=1");
+
+  // 6) Companion drafter remaining Rank-0 VRAM envelope regression (prevents stale full-card max_batch=4096 OOM on TP=2)
+  {
+    const auto hw16 = axd::plan::make_preset_card("v100-16g");
+    const auto l70 = axd::model::make_preset_spec("llama3-70b",
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    axd::plan::PlanOptions topts;
+    topts.tp_world = 2;
+    topts.tp_nvlink = false;
+    topts.max_context = 4096;
+    topts.kv_fp8_or_q8 = false;
+    topts.kv_q4_fwht = true;
+    topts.drafter_vram_bytes = 864ull * 1024 * 1024;
+    const auto tplan = axd::plan::build_split_plan(l70, hw16, topts);
+    const auto rem_hw = axd::plan::remaining_vram_envelope_for_companion(hw16, tplan);
+    AXD_EXPECT(rem_hw.vram_free_bytes >= topts.drafter_vram_bytes,
+               "Remaining Rank-0 VRAM envelope preserves target's drafter_vram_bytes reservation");
+    AXD_EXPECT(rem_hw.vram_free_bytes < 3ull * 1024 * 1024 * 1024,
+               "Remaining Rank-0 VRAM envelope deducts target model VRAM instead of exposing stale 16 GiB");
+  }
+
+  std::printf(" [PASS] Volta VTQ Split-K Wave Policy (Muse/Gemma-4/Qwen3-32B/Llama-70B + Bounds)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2806,6 +3265,7 @@ int main() {
     test_tp2_nvlink_planner_sharding();
     test_gpu_topology_and_batched_spec_planner();
     test_pr3_review_regressions();
+    test_vtq_splitk_wave_policy();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
