@@ -330,6 +330,64 @@ class StopSequenceFilter {
   bool hit_ = false;
 };
 
+// Coordinates UTF-8 StreamDecoder buffering, StopSequenceFilter holdback, and TokenLogprobEntry emission
+// across Completions, Muse Chat, and standard Chat so SSE chunks and non-streaming JSON never emit
+// logprobs for stop-trimmed text or drop logprobs for multi-byte UTF-8 / held-back tokens.
+class ContentStopLogprobFilter {
+ public:
+  explicit ContentStopLogprobFilter(std::vector<std::string> stops, int initial_text_offset = 0);
+
+  void push_token_logprob(const TokenLogprobEntry& lp);
+  bool push_decoded(std::string_view decoded_chunk,
+                    std::string& emit_out,
+                    std::vector<TokenLogprobEntry>& released_lps_out);
+  void flush(std::string_view decoder_tail,
+             std::string& emit_out,
+             std::vector<TokenLogprobEntry>& released_lps_out);
+
+  bool hit_stop() const { return stop_filter_.hit_stop(); }
+
+ private:
+  struct HeldLogprob {
+    size_t start_byte = 0;
+    size_t end_byte = 0;
+    TokenLogprobEntry lp;
+  };
+
+  void commit_decoded_lps(size_t seg_start, size_t seg_end);
+  void release_confirmed_lps(std::vector<TokenLogprobEntry>& released_lps_out);
+
+  StopSequenceFilter stop_filter_;
+  int initial_text_offset_ = 0;
+  size_t decoded_bytes_total_ = 0;
+  size_t emitted_bytes_total_ = 0;
+  std::vector<TokenLogprobEntry> utf8_pending_lps_;
+  std::deque<HeldLogprob> stop_pending_lps_;
+};
+
+// Exact worst-case remaining physical KV pages needed by a request from `cur_seq_len` through
+// completion (`prompt_len + max_tokens`), including +1 Copy-on-Write slack when mid-page.
+inline int compute_remaining_kv_blocks_needed(int cur_seq_len,
+                                              int prompt_len,
+                                              int max_tokens,
+                                              int page_size = 16) {
+  const int ps = (page_size > 0) ? page_size : 16;
+  const int cur = (cur_seq_len > 0) ? cur_seq_len : 0;
+  const int cur_blks = (cur + ps - 1) / ps;
+  const int target_len = (prompt_len > 0 ? prompt_len : 0) + (max_tokens > 0 ? max_tokens : 0);
+  const int final_tokens = (target_len > cur) ? target_len : cur;
+  const int final_blks = (final_tokens + ps - 1) / ps;
+  const int cow_slack = (cur > 0 && (cur % ps) != 0) ? 1 : 0;
+  const int growth = (final_blks > cur_blks) ? (final_blks - cur_blks) : 0;
+  return growth + cow_slack;
+}
+
+inline bool can_admit_with_kv_reservation(int available_blocks,
+                                          int active_reserved_blocks,
+                                          int candidate_needed_blocks) {
+  return available_blocks >= active_reserved_blocks + candidate_needed_blocks;
+}
+
 #if defined(AXD_HAVE_CUDA)
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into

@@ -2455,17 +2455,69 @@ void test_pr3_review_regressions() {
       p2[static_cast<size_t>(i)] = 50000 + i;
     }
     std::vector<std::pair<int32_t, int32_t>> cow;
+    // 2a) Sequential 2400-tok requests in 4096-tok 2-slot pool + Solo 1600-tok + 256-gen lifetime eviction:
     pool.prepare_write_range(0, 0, 2400, cow);
     pool.commit_tokens(0, 0, p1);
     AXD_EXPECT(pool.slot_block_count(0) == 150 && pool.available_blocks() == 106,
                "First 2400-token request holds 150 blocks, leaving 106 available");
-    // Evict idle slot 0 before admitting slot 1:
+    const int solo_need = axd::server::compute_remaining_kv_blocks_needed(0, 1600, 256, 16);
+    AXD_EXPECT(solo_need == 116 && pool.available_blocks() < solo_need,
+               "Solo 1600-tok + 256-gen reserves full 116 blocks (>106 avail) and triggers idle slot eviction");
     pool.release_slot(0);
-    AXD_EXPECT(pool.available_blocks() == 256, "Releasing idle slot 0 restores all 256 pool blocks");
-    pool.prepare_write_range(1, 0, 2400, cow);
-    pool.commit_tokens(1, 0, p2);
-    AXD_EXPECT(pool.slot_block_count(1) == 150 && pool.available_blocks() == 106,
-               "Second 2400-token request succeeds after LRU idle-slot eviction");
+    AXD_EXPECT(pool.available_blocks() == 256 && pool.available_blocks() >= solo_need,
+               "Releasing idle slot 0 restores 256 blocks >= 116 solo budget");
+    std::vector<int32_t> solo_p(1600, 333);
+    pool.prepare_write_range(0, 0, 1600, cow);
+    pool.commit_tokens(0, 0, solo_p);
+    for (int t = 0; t < 256; ++t) {
+      const int32_t tk = 1000 + t;
+      pool.prepare_write_range(0, 1600 + t, 1, cow);
+      pool.commit_tokens(0, 1600 + t, std::span<const int32_t>(&tk, 1));
+    }
+    AXD_EXPECT(pool.slot_block_count(0) == 116 && pool.available_blocks() == 140,
+               "Solo 1600-tok + 256-gen completes without pool exhaustion");
+
+    // 2b) Concurrent 2x (2016-tok prompt + 128-gen) in 256-block pool: admission reservation prevents OOM!
+    pool.reset_all();
+    const int req1_need = axd::server::compute_remaining_kv_blocks_needed(0, 2016, 128, 16);
+    const int req2_need = axd::server::compute_remaining_kv_blocks_needed(0, 2016, 128, 16);
+    AXD_EXPECT(req1_need == 134 && req2_need == 134,
+               "Each 2016-tok + 128-gen request reserves 134 KV pages");
+    AXD_EXPECT(axd::server::can_admit_with_kv_reservation(pool.available_blocks(), 0, req1_need),
+               "First 2016-tok + 128-gen request is admitted into empty 256-page pool");
+    // While Request 1 is in chunked-prefill (0 -> 512 tokens), Request 2 MUST be deferred by reservation!
+    AXD_EXPECT(!axd::server::can_admit_with_kv_reservation(pool.available_blocks(), req1_need, req2_need),
+               "Second 2016-tok + 128-gen request is deferred at t=0 (134+134=268 > 256)");
+    std::vector<int32_t> chunk512(512, 42);
+    pool.prepare_write_range(0, 0, 512, cow);
+    pool.commit_tokens(0, 0, chunk512);
+    const int req1_rem_after_c1 = axd::server::compute_remaining_kv_blocks_needed(512, 2016, 128, 16);
+    AXD_EXPECT(req1_rem_after_c1 == 102 && pool.available_blocks() == 224 &&
+                   !axd::server::can_admit_with_kv_reservation(pool.available_blocks(), req1_rem_after_c1, req2_need),
+               "Second request stays deferred mid-chunked-prefill (102+134=236 > 224)");
+    // Request 1 finishes remaining 1504 prefill + 128 decode tokens without ever exhausting pool:
+    std::vector<int32_t> rest1(1504, 43);
+    pool.prepare_write_range(0, 512, 1504, cow);
+    pool.commit_tokens(0, 512, rest1);
+    for (int t = 0; t < 128; ++t) {
+      const int32_t tk = 2000 + t;
+      pool.prepare_write_range(0, 2016 + t, 1, cow);
+      pool.commit_tokens(0, 2016 + t, std::span<const int32_t>(&tk, 1));
+    }
+    AXD_EXPECT(pool.slot_block_count(0) == 134 && pool.available_blocks() == 122,
+               "Request 1 completes all 2016+128 tokens cleanly using 134 blocks");
+    // Once Request 1 finishes (idle) and is evicted, Request 2 fits with 0 errors:
+    pool.release_slot(0);
+    AXD_EXPECT(axd::server::can_admit_with_kv_reservation(pool.available_blocks(), 0, req2_need),
+               "Request 2 is admitted immediately after Request 1 finishes and idle slot 0 is evicted");
+    pool.prepare_write_range(1, 0, 2016, cow);
+    pool.commit_tokens(1, 0, std::span<const int32_t>(p2.data(), 2016));
+    for (int t = 0; t < 128; ++t) {
+      const int32_t tk = 3000 + t;
+      pool.prepare_write_range(1, 2016 + t, 1, cow);
+      pool.commit_tokens(1, 2016 + t, std::span<const int32_t>(&tk, 1));
+    }
+    AXD_EXPECT(pool.slot_block_count(1) == 134, "Request 2 completes all 2016+128 tokens cleanly");
   }
 
   // 3) P1-3: Short-context SWA KV allocation formula parity between planner and engines
@@ -2520,10 +2572,28 @@ void test_pr3_review_regressions() {
       stack.layers[static_cast<size_t>(l)].ffn_up.push_back(p_gu);
       stack.layers[static_cast<size_t>(l)].ffn_down.push_back(p_dn);
     }
-    const uint64_t lora_tp1 = stack.estimate_vram_bytes(1, 512);
-    const uint64_t lora_tp2 = stack.estimate_vram_bytes(2, 512);
+    const uint64_t lora_tp1 = stack.estimate_vram_bytes(1, 512, &muse);
+    const uint64_t lora_tp2 = stack.estimate_vram_bytes(2, 512, &muse);
     AXD_EXPECT(lora_tp1 > 1000ull * 1024 * 1024 && lora_tp2 < lora_tp1 * 65 / 100,
                "52L rank-64 FFN LoRA estimates >1000 MiB on TP=1 and shrinks under TP=2 sharding");
+
+    // Verify unsharded 1-KV-head layer on TP=2 keeps full B matrix in estimate_vram_bytes:
+    auto g12 = axd::model::make_preset_spec("gemma4-12b",
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+                                            static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+    g12.layers[0].n_head_kv = 1;
+    axd::lora::LoraAdapterStack kv1_stack;
+    kv1_stack.layers.resize(static_cast<size_t>(g12.n_layer));
+    kv1_stack.max_rank = 64;
+    kv1_stack.total_pairs = 1;
+    axd::lora::LoraPair kp;
+    kp.rank = 64;
+    kp.in_dim = g12.n_embd;
+    kp.out_dim = g12.layers[0].head_dim;
+    kv1_stack.layers[0].wk.push_back(kp);
+    AXD_EXPECT(kv1_stack.estimate_vram_bytes(2, 512, &g12) == kv1_stack.estimate_vram_bytes(1, 512, &g12),
+               "Unsharded 1-KV-head LoRA preserves full per-rank B size on TP=2");
 
     const auto v100_32 = axd::plan::make_preset_card("v100-32g");
     axd::plan::PlanOptions po;
@@ -2577,6 +2647,99 @@ void test_pr3_review_regressions() {
     AXD_EXPECT(s3.is_content_token && s3.content_delta == "\xED\x95\x9C",
                "Third UTF-8 byte emits complete Hangul char with is_content_token=true");
     AXD_EXPECT(!s4.is_content_token, "Special <|eom|> token sets is_content_token=false");
+
+    // 6b) ContentStopLogprobFilter exact alignment for stop=["\nUser:"] with "\n", "\n", "User", ":"
+    auto make_lp = [](int32_t id, std::string tok_s, float lp) {
+      axd::server::TokenLogprobEntry e;
+      e.token_id = id;
+      e.token = std::move(tok_s);
+      e.logprob = lp;
+      return e;
+    };
+    {
+      axd::server::ContentStopLogprobFilter pipe({"\nUser:"}, /*initial_text_offset=*/10);
+      std::string out, acc;
+      std::vector<axd::server::TokenLogprobEntry> rel, all_lps;
+
+      pipe.push_token_logprob(make_lp(1, "\n", -0.1f));
+      AXD_EXPECT(!pipe.push_decoded("\n", out, rel) && out.empty() && rel.empty(),
+                 "First '\\n' held back by stop=['\\nUser:'] emits neither text nor logprob");
+
+      pipe.push_token_logprob(make_lp(2, "\n", -0.2f));
+      AXD_EXPECT(!pipe.push_decoded("\n", out, rel) && out == "\n" && rel.size() == 1 &&
+                     rel[0].token_id == 1 && rel[0].text_offset == 10,
+                 "Second '\\n' releases ONLY first '\\n' text and ONLY first token logprob (holds second!)");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+
+      pipe.push_token_logprob(make_lp(3, "User", -0.3f));
+      AXD_EXPECT(!pipe.push_decoded("User", out, rel) && out.empty() && rel.empty(),
+                 "'User' stays held back with second '\\n'");
+
+      pipe.push_token_logprob(make_lp(4, ":", -0.4f));
+      AXD_EXPECT(pipe.push_decoded(":", out, rel) && out.empty() && rel.empty() && pipe.hit_stop(),
+                 "':' matches '\\nUser:' stop and discards second '\\n', 'User', and ':' logprobs");
+
+      pipe.flush("", out, rel);
+      AXD_EXPECT(out.empty() && rel.empty() && acc == "\n" && all_lps.size() == 1 && all_lps[0].token_id == 1,
+                 "Final text ('\\n') and logprobs ([id=1]) match 1:1 after stop match");
+    }
+
+    // 6c) ContentStopLogprobFilter with UTF-8 3-token Hangul + stop holdback release ("E"+"X") + natural flush ("E")
+    {
+      axd::server::ContentStopLogprobFilter pipe({"END"}, /*initial_text_offset=*/0);
+      std::string out, acc;
+      std::vector<axd::server::TokenLogprobEntry> rel, all_lps;
+
+      pipe.push_token_logprob(make_lp(5, "<0xED>", -1.0f));
+      pipe.push_token_logprob(make_lp(6, "<0x95>", -1.1f));
+      pipe.push_token_logprob(make_lp(7, "<0x9C>", -1.2f));
+      AXD_EXPECT(!pipe.push_decoded("\xED\x95\x9C", out, rel) && out == "\xED\x95\x9C" && rel.size() == 3 &&
+                     rel[0].text_offset == 0 && rel[1].text_offset == 0 && rel[2].text_offset == 0,
+                 "UTF-8 3-token Hangul emits all 3 logprobs together when character completes");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+
+      pipe.push_token_logprob(make_lp(8, "E", -0.5f));
+      AXD_EXPECT(!pipe.push_decoded("E", out, rel) && out.empty() && rel.empty(),
+                 "'E' held back by stop=['END']");
+
+      pipe.push_token_logprob(make_lp(9, "X", -0.6f));
+      AXD_EXPECT(!pipe.push_decoded("X", out, rel) && out == "EX" && rel.size() == 2 &&
+                     rel[0].token_id == 8 && rel[0].text_offset == 3 &&
+                     rel[1].token_id == 9 && rel[1].text_offset == 4,
+                 "'X' flushes held 'E' + 'X' with both logprobs and exact byte offsets");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+
+      // Now hold trailing 'E' and flush naturally (no stop hit):
+      pipe.push_token_logprob(make_lp(10, "E", -0.7f));
+      AXD_EXPECT(!pipe.push_decoded("E", out, rel) && out.empty() && rel.empty(),
+                 "Trailing 'E' held until end-of-generation");
+      pipe.flush("", out, rel);
+      AXD_EXPECT(out == "E" && rel.size() == 1 && rel[0].token_id == 10 && rel[0].text_offset == 5,
+                 "Natural flush emits held 'E' and its logprob");
+      acc += out;
+      all_lps.insert(all_lps.end(), rel.begin(), rel.end());
+      AXD_EXPECT(acc == "\xED\x95\x9C" "EXE" && all_lps.size() == 6,
+                 "Total emitted text and 6 token logprobs match across UTF-8 split, holdback, and flush");
+    }
+
+    // 6d) Single token spanning stop boundary ("foo\n" + "User" + ":")
+    {
+      axd::server::ContentStopLogprobFilter pipe({"\nUser:"}, 0);
+      std::string out;
+      std::vector<axd::server::TokenLogprobEntry> rel;
+      pipe.push_token_logprob(make_lp(11, "foo\n", -0.1f));
+      AXD_EXPECT(!pipe.push_decoded("foo\n", out, rel) && out == "foo" && rel.size() == 1 && rel[0].token_id == 11,
+                 "Single token 'foo\\n' emits safe prefix 'foo' and its logprob once");
+      pipe.push_token_logprob(make_lp(12, "User", -0.2f));
+      AXD_EXPECT(!pipe.push_decoded("User", out, rel) && out.empty() && rel.empty(),
+                 "'User' held back");
+      pipe.push_token_logprob(make_lp(13, ":", -0.3f));
+      AXD_EXPECT(pipe.push_decoded(":", out, rel) && out.empty() && rel.empty() && pipe.hit_stop(),
+                 "':' triggers stop and discards 'User' + ':' without duplicating 'foo\\n'");
+    }
   }
 
   std::printf(" [PASS] PR #3 Review Regressions (MM-Tag Isolation, KV Eviction, SWA Parity, PLE/LoRA, RNG, UTF-8 Logprobs)\n");

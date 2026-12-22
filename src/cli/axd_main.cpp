@@ -1533,8 +1533,8 @@ int cmd_run(int argc, char** argv) {
   const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd run");
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
   auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
-  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512) : 0ull;
-  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512) : 0ull;
+  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512, &bound.spec) : 0ull;
+  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512, &bound.spec) : 0ull;
 
   axd::plan::PlanOptions base_popts;
   base_popts.max_context = max_ctx;
@@ -1590,7 +1590,7 @@ int cmd_run(int argc, char** argv) {
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
-  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512) : 0ull;
+  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
 
   const int req_slots_run = (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency;
@@ -2492,8 +2492,8 @@ int cmd_serve(int argc, char** argv) {
   const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd serve");
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
   auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
-  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512) : 0ull;
-  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512) : 0ull;
+  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512, &bound.spec) : 0ull;
+  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512, &bound.spec) : 0ull;
 
   if (srv_cfg.model_id.empty()) {
     srv_cfg.model_id = vx::platform::path_to_utf8(vx::platform::utf8_path(model_path).stem());
@@ -2538,7 +2538,7 @@ int cmd_serve(int argc, char** argv) {
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
-  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512) : 0ull;
+  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
 
   const auto srv_topo = axd::plan::build_serving_topology_plan(
@@ -2748,8 +2748,8 @@ int cmd_chat(int argc, char** argv) {
   const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd chat");
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
   auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
-  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512) : 0ull;
-  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512) : 0ull;
+  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512, &bound.spec) : 0ull;
+  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512, &bound.spec) : 0ull;
 
   axd::plan::PlanOptions base_popts;
   base_popts.max_context = max_ctx;
@@ -2778,7 +2778,7 @@ int cmd_chat(int argc, char** argv) {
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
-  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512) : 0ull;
+  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && comp.use_dflash && !comp.dflash_tp2_active;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
   std::printf("[TOPOLOGY] %s\n", gtopo.sel.reason.c_str());

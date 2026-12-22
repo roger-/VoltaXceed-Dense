@@ -151,15 +151,17 @@ void apply_lora_vec_cpu(const std::vector<LoraPair>& pairs, const float* x, floa
   }
 }
 
-uint64_t LoraAdapterStack::estimate_vram_bytes(int tp_world, int max_batch_tokens) const {
+uint64_t LoraAdapterStack::estimate_vram_bytes(int tp_world,
+                                               int max_batch_tokens,
+                                               const model::DenseModelSpec* model_spec) const {
   if (empty()) return 0ull;
   const uint64_t tp = static_cast<uint64_t>(std::max(1, tp_world));
-  auto sum_col_sharded = [tp](const std::vector<LoraPair>& vec) -> uint64_t {
+  auto sum_col_sharded = [](const std::vector<LoraPair>& vec, uint64_t shard_div) -> uint64_t {
     uint64_t b = 0;
     for (const auto& p : vec) {
-      // A [rank, in_dim] is replicated per rank; B [out_dim, rank] is row-sharded across TP ranks.
+      // A [rank, in_dim] is replicated per rank; B [out_dim, rank] is row-sharded across TP ranks when sharded.
       const uint64_t a_bytes = static_cast<uint64_t>(p.rank) * static_cast<uint64_t>(p.in_dim) * sizeof(float);
-      const uint64_t b_rows = (static_cast<uint64_t>(p.out_dim) + tp - 1ull) / tp;
+      const uint64_t b_rows = (static_cast<uint64_t>(p.out_dim) + shard_div - 1ull) / shard_div;
       const uint64_t b_bytes = b_rows * static_cast<uint64_t>(p.rank) * sizeof(float);
       b += a_bytes + b_bytes;
     }
@@ -177,14 +179,22 @@ uint64_t LoraAdapterStack::estimate_vram_bytes(int tp_world, int max_batch_token
     return b;
   };
   uint64_t total = 0;
-  for (const auto& ll : layers) {
-    total += sum_col_sharded(ll.wq);
-    total += sum_col_sharded(ll.wk);
-    total += sum_col_sharded(ll.wv);
-    total += sum_col_sharded(ll.wgate);
+  for (size_t l = 0; l < layers.size(); ++l) {
+    const auto& ll = layers[l];
+    uint64_t kv_div = tp;
+    if (model_spec && l < model_spec->layers.size()) {
+      const int nhkv = model_spec->layers[l].n_head_kv;
+      if (tp > 1ull && (nhkv < static_cast<int>(tp) || (nhkv % static_cast<int>(tp)) != 0)) {
+        kv_div = 1ull;  // Unsharded replicated KV heads on TP=2 keep full `B` per rank
+      }
+    }
+    total += sum_col_sharded(ll.wq, tp);
+    total += sum_col_sharded(ll.wk, kv_div);
+    total += sum_col_sharded(ll.wv, kv_div);
+    total += sum_col_sharded(ll.wgate, tp);
     total += sum_row_sharded(ll.wo);
-    total += sum_col_sharded(ll.ffn_gate);
-    total += sum_col_sharded(ll.ffn_up);
+    total += sum_col_sharded(ll.ffn_gate, tp);
+    total += sum_col_sharded(ll.ffn_up, tp);
     total += sum_row_sharded(ll.ffn_down);
   }
   // Scratch `d_lora_tmp` [max_batch, max_rank] FP32
