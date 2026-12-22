@@ -1885,8 +1885,11 @@ struct DFlashDrafter::Impl {
   int num_slots = 1;
   int committed_len = 0;
   int max_committed_since_reset = 0;
+  int max_written_end_since_reset = 0;
+  int min_swa_ring_cap = 0;
   std::vector<int> slot_committed_len;
   std::vector<int> slot_max_committed;
+  std::vector<int> slot_max_written_end;
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
 
@@ -2011,7 +2014,8 @@ struct DFlashDrafter::Impl {
         max_context(max_ctx),
         num_slots(std::clamp(slots, 1, engine::kMaxBatchSlots)),
         slot_committed_len(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0),
-        slot_max_committed(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0) {
+        slot_max_committed(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0),
+        slot_max_written_end(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0) {
     if (spec.n_embd != target.spec().n_embd) {
       vx::fail("DFlash n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
     }
@@ -2065,6 +2069,9 @@ struct DFlashDrafter::Impl {
                             : 0;
       lg.kv_cap_tokens = lg.is_sliding ? lg.swa_ring_cap
                                        : (max_context + engine::kMaxSpecWindow + 8);
+      if (lg.is_sliding && lg.swa_ring_cap > 0) {
+        min_swa_ring_cap = (min_swa_ring_cap == 0) ? lg.swa_ring_cap : std::min(min_swa_ring_cap, lg.swa_ring_cap);
+      }
 
       lg.d_attn_norm = df_upload_f32_tensor(mf, p + "attn_norm.weight", spec.n_embd);
       lg.d_ffn_norm = df_upload_f32_tensor(mf, p + "ffn_norm.weight", spec.n_embd);
@@ -2405,33 +2412,55 @@ struct DFlashDrafter::Impl {
     if (dst_slot == src_slot || num_tokens <= 0) {
       slot_committed_len[static_cast<size_t>(dst_slot)] = num_tokens;
       slot_max_committed[static_cast<size_t>(dst_slot)] = num_tokens;
+      if (num_tokens <= 0) {
+        slot_max_written_end[static_cast<size_t>(dst_slot)] = 0;
+      }
       if (dst_slot == 0) {
         committed_len = num_tokens;
         max_committed_since_reset = num_tokens;
+        if (num_tokens <= 0) max_written_end_since_reset = 0;
       }
       return;
     }
     AXD_DF_CK(cudaSetDevice(device));
+    const int src_written_end = std::max(slot_max_committed[static_cast<size_t>(src_slot)],
+                                         slot_max_written_end[static_cast<size_t>(src_slot)]);
+    int dst_written_end = num_tokens;
     for (int l = 0; l < spec.n_layer; ++l) {
       auto& lg = layers[static_cast<size_t>(l)];
-      const int n_copy = lg.is_sliding ? std::min(num_tokens, lg.swa_ring_cap)
-                                       : std::min(num_tokens, lg.kv_cap_tokens);
-      if (n_copy <= 0) continue;
       const size_t row_elems = static_cast<size_t>(spec.kv_dim());
-      const size_t dst_off = static_cast<size_t>(dst_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
-      const size_t src_off = static_cast<size_t>(src_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
-      const size_t bytes = static_cast<size_t>(n_copy) * row_elems * sizeof(__half);
-      AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache + dst_off, lg.d_k_cache + src_off, bytes,
-                                cudaMemcpyDeviceToDevice, stream));
-      AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache + dst_off, lg.d_v_cache + src_off, bytes,
-                                cudaMemcpyDeviceToDevice, stream));
+      const size_t dst_base = static_cast<size_t>(dst_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
+      const size_t src_base = static_cast<size_t>(src_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
+      if (lg.is_sliding) {
+        const auto plan = dflash2::plan_swa_ring_copy_segments(num_tokens, src_written_end, lg.swa_ring_cap);
+        dst_written_end = std::max(dst_written_end, plan.dst_written_end);
+        for (int s = 0; s < plan.n_segs; ++s) {
+          const size_t seg_off = static_cast<size_t>(plan.segs[static_cast<size_t>(s)].phys_offset) * row_elems;
+          const size_t bytes = static_cast<size_t>(plan.segs[static_cast<size_t>(s)].count) * row_elems * sizeof(__half);
+          if (bytes == 0) continue;
+          AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache + dst_base + seg_off, lg.d_k_cache + src_base + seg_off, bytes,
+                                    cudaMemcpyDeviceToDevice, stream));
+          AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache + dst_base + seg_off, lg.d_v_cache + src_base + seg_off, bytes,
+                                    cudaMemcpyDeviceToDevice, stream));
+        }
+      } else {
+        const int n_copy = std::min(num_tokens, lg.kv_cap_tokens);
+        if (n_copy <= 0) continue;
+        const size_t bytes = static_cast<size_t>(n_copy) * row_elems * sizeof(__half);
+        AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache + dst_base, lg.d_k_cache + src_base, bytes,
+                                  cudaMemcpyDeviceToDevice, stream));
+        AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache + dst_base, lg.d_v_cache + src_base, bytes,
+                                  cudaMemcpyDeviceToDevice, stream));
+      }
     }
     AXD_DF_CK(cudaStreamSynchronize(stream));
     slot_committed_len[static_cast<size_t>(dst_slot)] = num_tokens;
     slot_max_committed[static_cast<size_t>(dst_slot)] = num_tokens;
+    slot_max_written_end[static_cast<size_t>(dst_slot)] = dst_written_end;
     if (dst_slot == 0) {
       committed_len = num_tokens;
       max_committed_since_reset = num_tokens;
+      max_written_end_since_reset = dst_written_end;
     }
   }
 
@@ -2467,6 +2496,9 @@ struct DFlashDrafter::Impl {
                  M_total + q_len, engine::kMaxSpecWindow);
       }
       const int start = slot_committed_len[static_cast<size_t>(rq.slot_id)];
+      slot_max_written_end[static_cast<size_t>(rq.slot_id)] =
+          std::max(slot_max_written_end[static_cast<size_t>(rq.slot_id)], start + q_len);
+      if (rq.slot_id == 0) max_written_end_since_reset = slot_max_written_end[0];
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& lg = layers[static_cast<size_t>(l)];
         if (!lg.is_sliding && (start < 0 || start + q_len > lg.kv_cap_tokens)) {
@@ -2963,8 +2995,11 @@ struct DFlashDrafter::Tp2Impl {
   int num_slots = 1;
   int committed_len = 0;
   int max_committed_since_reset = 0;
+  int max_written_end_since_reset = 0;
+  int min_swa_ring_cap = 0;
   std::vector<int> slot_committed_len;
   std::vector<int> slot_max_committed;
+  std::vector<int> slot_max_written_end;
   float eff_embd_scale = 1.0f;
   bool has_selector = false;
   bool cuda_graph_disabled = false;
@@ -2992,7 +3027,8 @@ struct DFlashDrafter::Tp2Impl {
         max_context(max_ctx),
         num_slots(std::clamp(slots, 1, engine::kMaxBatchSlots)),
         slot_committed_len(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0),
-        slot_max_committed(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0) {
+        slot_max_committed(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0),
+        slot_max_written_end(static_cast<size_t>(std::clamp(slots, 1, engine::kMaxBatchSlots)), 0) {
     if (spec.n_embd != target.spec().n_embd) {
       vx::fail("DFlash(TP=2) n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
     }
@@ -3093,6 +3129,9 @@ struct DFlashDrafter::Tp2Impl {
                               : 0;
         lg.kv_cap_tokens = lg.is_sliding ? lg.swa_ring_cap
                                          : (max_context + engine::kMaxSpecWindow + 8);
+        if (r == 0 && lg.is_sliding && lg.swa_ring_cap > 0) {
+          min_swa_ring_cap = (min_swa_ring_cap == 0) ? lg.swa_ring_cap : std::min(min_swa_ring_cap, lg.swa_ring_cap);
+        }
         lg.n_head_local = rs.n_head_local;
         lg.n_head_kv_local = rs.n_head_kv_local;
         lg.q_local = rs.q_local;
@@ -3603,8 +3642,9 @@ struct DFlashDrafter::Tp2Impl {
     const uint16_t* taps_r[2] = {nullptr, nullptr};
     resolve_rank_taps(d_taps_bf16, taps_r);
 
-    for (int off = 0; off < num_tokens; off += kIngestChunk) {
-      const int chunk = std::min(kIngestChunk, num_tokens - off);
+    const int safe_cap = (min_swa_ring_cap > 0) ? std::min(kIngestChunk, min_swa_ring_cap) : kIngestChunk;
+    for (int off = 0; off < num_tokens; off += safe_cap) {
+      const int chunk = std::min(safe_cap, num_tokens - off);
       const uint32_t ep = next_epoch();
       exec->run_both([&](int r) {
         ingest_chunk_rank(r, taps_r[r], nullptr, off, start_pos + off, chunk, ep, slot_id);
@@ -3614,9 +3654,12 @@ struct DFlashDrafter::Tp2Impl {
     const int new_len = std::max(slot_committed_len[static_cast<size_t>(slot_id)], start_pos + num_tokens);
     slot_committed_len[static_cast<size_t>(slot_id)] = new_len;
     slot_max_committed[static_cast<size_t>(slot_id)] = std::max(slot_max_committed[static_cast<size_t>(slot_id)], new_len);
+    slot_max_written_end[static_cast<size_t>(slot_id)] =
+        std::max(slot_max_written_end[static_cast<size_t>(slot_id)], start_pos + num_tokens);
     if (slot_id == 0) {
       committed_len = new_len;
       max_committed_since_reset = slot_max_committed[0];
+      max_written_end_since_reset = slot_max_written_end[0];
     }
     const auto t1 = std::chrono::steady_clock::now();
     total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3634,8 +3677,9 @@ struct DFlashDrafter::Tp2Impl {
     resolve_rank_taps(d_taps_bf16, taps_r);
 
     const int total = static_cast<int>(row_indices.size());
-    for (int off = 0; off < total; off += kIngestChunk) {
-      const int chunk = std::min(kIngestChunk, total - off);
+    const int safe_cap = (min_swa_ring_cap > 0) ? std::min(kIngestChunk, min_swa_ring_cap) : kIngestChunk;
+    for (int off = 0; off < total; off += safe_cap) {
+      const int chunk = std::min(safe_cap, total - off);
       const uint32_t ep = next_epoch();
       exec->run_both([&](int r) {
         ingest_chunk_rank(r, taps_r[r], row_indices.data() + off, 0, start_pos + off, chunk, ep, 0);
@@ -3644,8 +3688,10 @@ struct DFlashDrafter::Tp2Impl {
     if (sync_after) sync_stream_and_check_timeout("ingest_indexed_taps");
     committed_len = start_pos + total;
     max_committed_since_reset = std::max(max_committed_since_reset, committed_len);
+    max_written_end_since_reset = std::max(max_written_end_since_reset, start_pos + total);
     slot_committed_len[0] = committed_len;
     slot_max_committed[0] = max_committed_since_reset;
+    slot_max_written_end[0] = max_written_end_since_reset;
     const auto t1 = std::chrono::steady_clock::now();
     total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
   }
@@ -3666,12 +3712,13 @@ struct DFlashDrafter::Tp2Impl {
       slot_arr[static_cast<size_t>(i)] = items[static_cast<size_t>(i)].slot_id;
       pos_arr[static_cast<size_t>(i)] = items[static_cast<size_t>(i)].pos;
     }
-    for (int off = 0; off < total; off += kIngestChunk) {
-      const int chunk = std::min(kIngestChunk, total - off);
+    const auto safe_chunks = dflash2::plan_safe_batch_ingest_chunks(slot_arr, pos_arr, kIngestChunk, min_swa_ring_cap);
+    for (const auto& [beg, end] : safe_chunks) {
+      const int chunk = end - beg;
       const uint32_t ep = next_epoch();
       exec->run_both([&](int r) {
-        ingest_chunk_rank(r, taps_r[r], row_idx.data() + off, 0, 0, chunk, ep, 0,
-                          slot_arr.data() + off, pos_arr.data() + off);
+        ingest_chunk_rank(r, taps_r[r], row_idx.data() + beg, 0, 0, chunk, ep, 0,
+                          slot_arr.data() + beg, pos_arr.data() + beg);
       });
     }
     if (sync_after) sync_stream_and_check_timeout("ingest_batch_taps");
@@ -3683,9 +3730,12 @@ struct DFlashDrafter::Tp2Impl {
       }
       slot_max_committed[static_cast<size_t>(sid)] =
           std::max(slot_max_committed[static_cast<size_t>(sid)], slot_committed_len[static_cast<size_t>(sid)]);
+      slot_max_written_end[static_cast<size_t>(sid)] =
+          std::max(slot_max_written_end[static_cast<size_t>(sid)], nlen);
     }
     committed_len = slot_committed_len[0];
     max_committed_since_reset = slot_max_committed[0];
+    max_written_end_since_reset = slot_max_written_end[0];
     const auto t1 = std::chrono::steady_clock::now();
     total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
   }
@@ -3696,35 +3746,63 @@ struct DFlashDrafter::Tp2Impl {
     if (dst_slot == src_slot || num_tokens <= 0) {
       slot_committed_len[static_cast<size_t>(dst_slot)] = num_tokens;
       slot_max_committed[static_cast<size_t>(dst_slot)] = num_tokens;
+      if (num_tokens <= 0) slot_max_written_end[static_cast<size_t>(dst_slot)] = 0;
       if (dst_slot == 0) {
         committed_len = num_tokens;
         max_committed_since_reset = num_tokens;
+        if (num_tokens <= 0) max_written_end_since_reset = 0;
       }
       return;
+    }
+    const int src_written_end = std::max(slot_max_committed[static_cast<size_t>(src_slot)],
+                                         slot_max_written_end[static_cast<size_t>(src_slot)]);
+    int dst_written_end = num_tokens;
+    for (int l = 0; l < spec.n_layer; ++l) {
+      const auto& lg0 = rk[0].layers[static_cast<size_t>(l)];
+      if (lg0.is_sliding) {
+        dst_written_end = std::max(
+            dst_written_end,
+            dflash2::plan_swa_ring_copy_segments(num_tokens, src_written_end, lg0.swa_ring_cap).dst_written_end);
+      }
     }
     exec->run_both([&](int r) {
       auto& rs = rk[r];
       for (int l = 0; l < spec.n_layer; ++l) {
         auto& lg = rs.layers[static_cast<size_t>(l)];
-        const int n_copy = lg.is_sliding ? std::min(num_tokens, lg.swa_ring_cap)
-                                         : std::min(num_tokens, lg.kv_cap_tokens);
-        if (n_copy <= 0) continue;
         const size_t row_elems = static_cast<size_t>(lg.kv_local);
-        const size_t dst_off = static_cast<size_t>(dst_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
-        const size_t src_off = static_cast<size_t>(src_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
-        const size_t bytes = static_cast<size_t>(n_copy) * row_elems * sizeof(__half);
-        AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache + dst_off, lg.d_k_cache + src_off, bytes,
-                                  cudaMemcpyDeviceToDevice, rs.stream));
-        AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache + dst_off, lg.d_v_cache + src_off, bytes,
-                                  cudaMemcpyDeviceToDevice, rs.stream));
+        const size_t dst_base = static_cast<size_t>(dst_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
+        const size_t src_base = static_cast<size_t>(src_slot) * static_cast<size_t>(lg.kv_cap_tokens) * row_elems;
+        if (lg.is_sliding) {
+          const auto plan = dflash2::plan_swa_ring_copy_segments(num_tokens, src_written_end, lg.swa_ring_cap);
+          for (int s = 0; s < plan.n_segs; ++s) {
+            const size_t seg_off = static_cast<size_t>(plan.segs[static_cast<size_t>(s)].phys_offset) * row_elems;
+            const size_t bytes =
+                static_cast<size_t>(plan.segs[static_cast<size_t>(s)].count) * row_elems * sizeof(__half);
+            if (bytes == 0) continue;
+            AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache + dst_base + seg_off, lg.d_k_cache + src_base + seg_off, bytes,
+                                      cudaMemcpyDeviceToDevice, rs.stream));
+            AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache + dst_base + seg_off, lg.d_v_cache + src_base + seg_off, bytes,
+                                      cudaMemcpyDeviceToDevice, rs.stream));
+          }
+        } else {
+          const int n_copy = std::min(num_tokens, lg.kv_cap_tokens);
+          if (n_copy <= 0) continue;
+          const size_t bytes = static_cast<size_t>(n_copy) * row_elems * sizeof(__half);
+          AXD_DF_CK(cudaMemcpyAsync(lg.d_k_cache + dst_base, lg.d_k_cache + src_base, bytes,
+                                    cudaMemcpyDeviceToDevice, rs.stream));
+          AXD_DF_CK(cudaMemcpyAsync(lg.d_v_cache + dst_base, lg.d_v_cache + src_base, bytes,
+                                    cudaMemcpyDeviceToDevice, rs.stream));
+        }
       }
       AXD_DF_CK(cudaStreamSynchronize(rs.stream));
     });
     slot_committed_len[static_cast<size_t>(dst_slot)] = num_tokens;
     slot_max_committed[static_cast<size_t>(dst_slot)] = num_tokens;
+    slot_max_written_end[static_cast<size_t>(dst_slot)] = dst_written_end;
     if (dst_slot == 0) {
       committed_len = num_tokens;
       max_committed_since_reset = num_tokens;
+      max_written_end_since_reset = dst_written_end;
     }
   }
 
@@ -3750,6 +3828,8 @@ struct DFlashDrafter::Tp2Impl {
       vx::fail("DFlashDrafter(TP=2)::propose_block: q_len={} exceeds kMaxSpecWindow={}", q_len, engine::kMaxSpecWindow);
     }
     const int start = committed_len;
+    slot_max_written_end[0] = std::max(slot_max_written_end[0], start + q_len);
+    max_written_end_since_reset = slot_max_written_end[0];
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& lg = rk[0].layers[static_cast<size_t>(l)];
       if (!lg.is_sliding) {
@@ -4201,6 +4281,9 @@ struct DFlashDrafter::Tp2Impl {
                  M_total + q_len, engine::kMaxSpecWindow);
       }
       const int start = slot_committed_len[static_cast<size_t>(rq.slot_id)];
+      slot_max_written_end[static_cast<size_t>(rq.slot_id)] =
+          std::max(slot_max_written_end[static_cast<size_t>(rq.slot_id)], start + q_len);
+      if (rq.slot_id == 0) max_written_end_since_reset = slot_max_written_end[0];
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& lg = rk[0].layers[static_cast<size_t>(l)];
         if (!lg.is_sliding && (start < 0 || start + q_len > lg.kv_cap_tokens)) {
@@ -4661,18 +4744,22 @@ void DFlashDrafter::reset_kv_slot(int slot_id) {
     tp2_impl_->validate_slot_id(slot_id, "reset_kv_slot");
     tp2_impl_->slot_committed_len[static_cast<size_t>(slot_id)] = 0;
     tp2_impl_->slot_max_committed[static_cast<size_t>(slot_id)] = 0;
+    tp2_impl_->slot_max_written_end[static_cast<size_t>(slot_id)] = 0;
     if (slot_id == 0) {
       tp2_impl_->committed_len = 0;
       tp2_impl_->max_committed_since_reset = 0;
+      tp2_impl_->max_written_end_since_reset = 0;
     }
     return;
   }
   impl_->validate_slot_id(slot_id, "reset_kv_slot");
   impl_->slot_committed_len[static_cast<size_t>(slot_id)] = 0;
   impl_->slot_max_committed[static_cast<size_t>(slot_id)] = 0;
+  impl_->slot_max_written_end[static_cast<size_t>(slot_id)] = 0;
   if (slot_id == 0) {
     impl_->committed_len = 0;
     impl_->max_committed_since_reset = 0;
+    impl_->max_written_end_since_reset = 0;
   }
 }
 
@@ -4709,13 +4796,13 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
     if (prefix_len <= 0 || prefix_len > tp2_impl_->committed_len || prefix_len >= tp2_impl_->max_context) {
       return false;
     }
+    const int mw = std::max(tp2_impl_->max_committed_since_reset, tp2_impl_->max_written_end_since_reset);
     for (int l = 0; l < tp2_impl_->spec.n_layer; ++l) {
       const auto& lg = tp2_impl_->rk[0].layers[static_cast<size_t>(l)];
       if (!lg.is_sliding) continue;
       const int eff_w = dflash2::kv_effective_sliding_window(
           tp2_impl_->spec.sliding_window, lg.swa_ring_cap, tp2_impl_->max_context + engine::kMaxSpecWindow);
-      if (!dflash2::kv_ring_covers_bounds(prefix_len, tp2_impl_->max_committed_since_reset,
-                                          eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
+      if (!dflash2::kv_ring_covers_bounds(prefix_len, mw, eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
         return false;
       }
     }
@@ -4724,13 +4811,13 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
   if (prefix_len <= 0 || prefix_len > impl_->committed_len || prefix_len >= impl_->max_context) {
     return false;
   }
+  const int mw = std::max(impl_->max_committed_since_reset, impl_->max_written_end_since_reset);
   for (int l = 0; l < impl_->spec.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
     if (!lg.is_sliding) continue;
     const int eff_w = dflash2::kv_effective_sliding_window(
         impl_->spec.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow);
-    if (!dflash2::kv_ring_covers_bounds(prefix_len, impl_->max_committed_since_reset,
-                                        eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
+    if (!dflash2::kv_ring_covers_bounds(prefix_len, mw, eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
       return false;
     }
   }
@@ -4748,8 +4835,9 @@ void DFlashDrafter::ingest_contiguous_taps_slot(int slot_id, const uint16_t* d_t
   const auto t0 = std::chrono::steady_clock::now();
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
-  for (int off = 0; off < num_tokens; off += kIngestChunk) {
-    const int chunk = std::min(kIngestChunk, num_tokens - off);
+  const int safe_cap = (impl_->min_swa_ring_cap > 0) ? std::min(kIngestChunk, impl_->min_swa_ring_cap) : kIngestChunk;
+  for (int off = 0; off < num_tokens; off += safe_cap) {
+    const int chunk = std::min(safe_cap, num_tokens - off);
     impl_->ingest_chunk_internal(d_taps_bf16, nullptr, off, start_pos + off, chunk, slot_id);
   }
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
@@ -4757,9 +4845,12 @@ void DFlashDrafter::ingest_contiguous_taps_slot(int slot_id, const uint16_t* d_t
   impl_->slot_committed_len[static_cast<size_t>(slot_id)] = new_len;
   impl_->slot_max_committed[static_cast<size_t>(slot_id)] =
       std::max(impl_->slot_max_committed[static_cast<size_t>(slot_id)], new_len);
+  impl_->slot_max_written_end[static_cast<size_t>(slot_id)] =
+      std::max(impl_->slot_max_written_end[static_cast<size_t>(slot_id)], start_pos + num_tokens);
   if (slot_id == 0) {
     impl_->committed_len = new_len;
     impl_->max_committed_since_reset = impl_->slot_max_committed[0];
+    impl_->max_written_end_since_reset = impl_->slot_max_written_end[0];
   }
   const auto t1 = std::chrono::steady_clock::now();
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -4775,8 +4866,9 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
   const int total = static_cast<int>(row_indices.size());
-  for (int off = 0; off < total; off += kIngestChunk) {
-    const int chunk = std::min(kIngestChunk, total - off);
+  const int safe_cap = (impl_->min_swa_ring_cap > 0) ? std::min(kIngestChunk, impl_->min_swa_ring_cap) : kIngestChunk;
+  for (int off = 0; off < total; off += safe_cap) {
+    const int chunk = std::min(safe_cap, total - off);
     impl_->ingest_chunk_internal(d_taps_bf16, row_indices.data() + off, 0, start_pos + off, chunk, 0);
   }
   if (sync_after) {
@@ -4785,8 +4877,10 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   }
   impl_->committed_len = start_pos + total;
   impl_->max_committed_since_reset = std::max(impl_->max_committed_since_reset, impl_->committed_len);
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start_pos + total);
   impl_->slot_committed_len[0] = impl_->committed_len;
   impl_->slot_max_committed[0] = impl_->max_committed_since_reset;
+  impl_->slot_max_written_end[0] = impl_->max_written_end_since_reset;
   const auto t1 = std::chrono::steady_clock::now();
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -4809,10 +4903,12 @@ void DFlashDrafter::ingest_batch_taps(const uint16_t* d_taps_bf16,
     slot_arr[static_cast<size_t>(i)] = items[static_cast<size_t>(i)].slot_id;
     pos_arr[static_cast<size_t>(i)] = items[static_cast<size_t>(i)].pos;
   }
-  for (int off = 0; off < total; off += kIngestChunk) {
-    const int chunk = std::min(kIngestChunk, total - off);
-    impl_->ingest_chunk_internal(d_taps_bf16, row_idx.data() + off, 0, 0, chunk, 0,
-                                 slot_arr.data() + off, pos_arr.data() + off);
+  const auto safe_chunks =
+      dflash2::plan_safe_batch_ingest_chunks(slot_arr, pos_arr, kIngestChunk, impl_->min_swa_ring_cap);
+  for (const auto& [beg, end] : safe_chunks) {
+    const int chunk = end - beg;
+    impl_->ingest_chunk_internal(d_taps_bf16, row_idx.data() + beg, 0, 0, chunk, 0,
+                                 slot_arr.data() + beg, pos_arr.data() + beg);
   }
   if (sync_after) {
     AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
@@ -4826,9 +4922,12 @@ void DFlashDrafter::ingest_batch_taps(const uint16_t* d_taps_bf16,
     }
     impl_->slot_max_committed[static_cast<size_t>(sid)] =
         std::max(impl_->slot_max_committed[static_cast<size_t>(sid)], impl_->slot_committed_len[static_cast<size_t>(sid)]);
+    impl_->slot_max_written_end[static_cast<size_t>(sid)] =
+        std::max(impl_->slot_max_written_end[static_cast<size_t>(sid)], nlen);
   }
   impl_->committed_len = impl_->slot_committed_len[0];
   impl_->max_committed_since_reset = impl_->slot_max_committed[0];
+  impl_->max_written_end_since_reset = impl_->slot_max_written_end[0];
   const auto t1 = std::chrono::steady_clock::now();
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -4882,6 +4981,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
     vx::fail("DFlashDrafter::propose_block: q_len={} exceeds kMaxSpecWindow={}", q_len, engine::kMaxSpecWindow);
   }
   const int start = impl_->committed_len;
+  impl_->slot_max_written_end[0] = std::max(impl_->slot_max_written_end[0], start + q_len);
+  impl_->max_written_end_since_reset = impl_->slot_max_written_end[0];
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
     if (!lg.is_sliding) {
