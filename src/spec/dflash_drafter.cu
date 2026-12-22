@@ -1896,6 +1896,7 @@ struct DFlashDrafter::Impl {
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
   uint64_t calls = 0;
+  uint64_t reset_gen = 0;
 
   cudaStream_t stream = nullptr;
 
@@ -3063,6 +3064,7 @@ struct DFlashDrafter::Tp2Impl {
     std::fill(slot_committed_len.begin(), slot_committed_len.end(), 0);
     std::fill(slot_max_committed.begin(), slot_max_committed.end(), 0);
     std::fill(slot_max_written_end.begin(), slot_max_written_end.end(), 0);
+    ++reset_gen;
   }
 
   int next_ingest_ll16_sync_id() noexcept {
@@ -3074,6 +3076,7 @@ struct DFlashDrafter::Tp2Impl {
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
   uint64_t calls = 0;
+  uint64_t reset_gen = 0;
 
   RankState rk[2];
 
@@ -3701,6 +3704,9 @@ struct DFlashDrafter::Tp2Impl {
   void ingest_contiguous_taps_slot(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens) {
     validate_slot_id(slot_id, "ingest_contiguous_taps_slot");
     if (!d_taps_bf16 || num_tokens <= 0) return;
+    // Reject gap-ingests into reset/unsynced slots so a post-timeout or unsynced prefill chunk at
+    // `start_pos > slot_committed_len[slot_id]` can never advance watermarks over an uninitialized gap!
+    if (start_pos < 0 || start_pos > slot_committed_len[static_cast<size_t>(slot_id)]) return;
     const auto t0 = std::chrono::steady_clock::now();
     const uint16_t* taps_r[2] = {nullptr, nullptr};
     resolve_rank_taps(d_taps_bf16, taps_r);
@@ -4850,6 +4856,7 @@ int DFlashDrafter::committed_len_slot(int slot_id) const {
 double DFlashDrafter::total_draft_ms() const { return tp2_impl_ ? tp2_impl_->total_ms : impl_->total_ms; }
 double DFlashDrafter::last_propose_ms() const { return tp2_impl_ ? tp2_impl_->last_prop_ms : impl_->last_prop_ms; }
 uint64_t DFlashDrafter::draft_calls() const { return tp2_impl_ ? tp2_impl_->calls : impl_->calls; }
+uint64_t DFlashDrafter::reset_generation() const { return tp2_impl_ ? tp2_impl_->reset_gen : impl_->reset_gen; }
 
 void DFlashDrafter::reset_kv() {
   reset_kv_slot(0);
@@ -4886,6 +4893,7 @@ void DFlashDrafter::reset_all_kv() {
   }
   const int ns = max_slots();
   for (int s = 0; s < ns; ++s) reset_kv_slot(s);
+  ++impl_->reset_gen;
 }
 
 void DFlashDrafter::truncate_kv(int new_len) {
@@ -4928,6 +4936,9 @@ void DFlashDrafter::ingest_contiguous_taps_slot(int slot_id, const uint16_t* d_t
   if (tp2_impl_) { tp2_impl_->ingest_contiguous_taps_slot(slot_id, d_taps_bf16, start_pos, num_tokens); return; }
   impl_->validate_slot_id(slot_id, "ingest_contiguous_taps_slot");
   if (!d_taps_bf16 || num_tokens <= 0) return;
+  // Reject gap-ingests into reset/unsynced slots so an unsynced prefill chunk can never leave an
+  // uninitialized KV hole while falsely reporting `committed_len == start_pos + num_tokens`!
+  if (start_pos < 0 || start_pos > impl_->slot_committed_len[static_cast<size_t>(slot_id)]) return;
   const auto t0 = std::chrono::steady_clock::now();
   AXD_DF_CK(cudaSetDevice(impl_->device));
 

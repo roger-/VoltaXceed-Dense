@@ -2003,22 +2003,71 @@ int cmd_run(int argc, char** argv) {
             int shared = 0;
             bool df_prefix_ok = true;
             if (s > 0 && p.size() > 1) {
-              int lcp0 = 0;
-              const size_t mlen = std::min(p.size() - 1, batch_prompts[0].size());
-              while (static_cast<size_t>(lcp0) < mlen && p[static_cast<size_t>(lcp0)] == batch_prompts[0][static_cast<size_t>(lcp0)]) {
-                ++lcp0;
+              auto compute_donor_lcp = [&](int donor) -> int {
+                const auto& dp = batch_prompts[static_cast<size_t>(donor)];
+                const auto& d_mm = batch_mm_spans[static_cast<size_t>(donor)];
+                const auto& d_tags = batch_block_mm_tags[static_cast<size_t>(donor)];
+                int lcp = 0;
+                const size_t mlen = std::min(p.size() - 1, dp.size());
+                while (static_cast<size_t>(lcp) < mlen &&
+                       p[static_cast<size_t>(lcp)] == dp[static_cast<size_t>(lcp)]) {
+                  const size_t blk = static_cast<size_t>(lcp) / static_cast<size_t>(axd::engine::kKvPageSize);
+                  const uint64_t tp = (blk < p_tags.size()) ? p_tags[blk] : 0ull;
+                  const uint64_t td = (blk < d_tags.size()) ? d_tags[blk] : 0ull;
+                  if (tp != td) break;
+                  ++lcp;
+                }
+                for (const auto& msp : p_mm) {
+                  const int s_lo = std::max(0, msp.token_offset);
+                  const int s_hi = s_lo + std::max(0, msp.num_tokens);
+                  if (lcp > s_lo && lcp < s_hi) lcp = s_lo;
+                }
+                for (const auto& msp : d_mm) {
+                  const int s_lo = std::max(0, msp.token_offset);
+                  const int s_hi = s_lo + std::max(0, msp.num_tokens);
+                  if (lcp > s_lo && lcp < s_hi) lcp = s_lo;
+                }
+                return lcp;
+              };
+              int best_donor = -1;
+              int best_lcp = 0;
+              for (int d = 0; d < s; ++d) {
+                const int lcp_d = compute_donor_lcp(d);
+                if (lcp_d > best_lcp) {
+                  best_lcp = lcp_d;
+                  best_donor = d;
+                }
               }
-              for (const auto& msp : p_mm) {
-                const int s_lo = std::max(0, msp.token_offset);
-                const int s_hi = s_lo + std::max(0, msp.num_tokens);
-                if (lcp0 > s_lo && lcp0 < s_hi) lcp0 = s_lo;
-              }
-              shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, lcp0 > 0 ? 0 : -1, lcp0);
+              shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, best_donor, best_lcp);
               br.total_reused_toks += shared;
               if (shared > 0 && dflash_eng && s < df_max_slots) {
                 const int first_draft_pos = static_cast<int>(p.size());
-                if (dflash_eng->committed_len_slot(0) >= shared &&
-                    dflash_eng->copy_kv_prefix_slot(s, 0, shared, first_draft_pos)) {
+                bool copied = false;
+                // Require an actual token-matching, synced DFlash donor whose LCP >= `shared`
+                // (global-only target pools can match any earlier slot, not just slot 0!).
+                for (int d = 0; d < s && d < df_max_slots; ++d) {
+                  if (!df_synced[static_cast<size_t>(d)]) continue;
+                  // Exclude multimodal prefixes from cross-slot DFlash copy unless both are text-only
+                  // over [0, shared), since raw token IDs alone do not verify image embeddings.
+                  bool mm_overlap = false;
+                  for (const auto& msp : p_mm) {
+                    if (msp.token_offset < shared) { mm_overlap = true; break; }
+                  }
+                  if (!mm_overlap) {
+                    for (const auto& msp : batch_mm_spans[static_cast<size_t>(d)]) {
+                      if (msp.token_offset < shared) { mm_overlap = true; break; }
+                    }
+                  }
+                  if (mm_overlap) continue;
+                  if (compute_donor_lcp(d) < shared) continue;
+                  if (dflash_eng->committed_len_slot(d) >= shared &&
+                      dflash_eng->can_reuse_kv_prefix_slot(d, shared, first_draft_pos) &&
+                      dflash_eng->copy_kv_prefix_slot(s, d, shared, first_draft_pos)) {
+                    copied = true;
+                    break;
+                  }
+                }
+                if (copied) {
                   df_prefix_ok = true;
                 } else {
                   dflash_eng->reset_kv_slot(s);

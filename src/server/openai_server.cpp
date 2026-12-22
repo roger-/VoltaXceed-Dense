@@ -4589,6 +4589,19 @@ void OpenAIServer::scheduler_loop() {
   std::vector<int> slot_df_valid_len(static_cast<size_t>(num_slots), 0);
   std::vector<ActiveBatchSlot> active;
   active.reserve(static_cast<size_t>(num_slots));
+  uint64_t last_df_reset_gen = dflash_drafter_ ? dflash_drafter_->reset_generation() : 0ull;
+  auto sync_dflash_reset_state = [&]() {
+    if (!dflash_drafter_) return;
+    const uint64_t cur = dflash_drafter_->reset_generation();
+    if (cur == last_df_reset_gen) return;
+    last_df_reset_gen = cur;
+    std::fill(slot_df_valid_len.begin(), slot_df_valid_len.end(), 0);
+    slot0_drafters_synced_ = false;
+    for (auto& act : active) {
+      act.dflash_synced = false;
+      act.df_valid_len = 0;
+    }
+  };
   std::shared_ptr<EmbeddingRequest> active_embed;
   std::string fatal_err;
 
@@ -5040,6 +5053,7 @@ void OpenAIServer::scheduler_loop() {
         vx::fail("insufficient KV pool pages for prefill chunk ({} available, {} needed)",
                  target_.kv_pool_available_blocks(), chunk_need);
       }
+      sync_dflash_reset_state();
       if (as.dflash_synced && dflash_drafter_ && as.slot_id < df_max_slots) {
         arm_multislot_taps();
       }
@@ -5051,6 +5065,7 @@ void OpenAIServer::scheduler_loop() {
           chunk_mm,
           as.block_mm_tags);
       as.prefill_cursor += take;
+      sync_dflash_reset_state();
       if (as.dflash_synced && dflash_drafter_ && as.slot_id < df_max_slots) {
         as.df_valid_len = dflash_drafter_->committed_len_slot(as.slot_id);
         as.dflash_synced = (as.df_valid_len == target_.seq_len_slot(as.slot_id));
@@ -5077,6 +5092,11 @@ void OpenAIServer::scheduler_loop() {
         dflash_drafter_->reset_kv_slot(as.slot_id);
         slot_df_valid_len[static_cast<size_t>(as.slot_id)] = 0;
       }
+      // If TP2 timeout triggered a full-drafter reset inside `prefill_slot_chunk`, propagate
+      // invalidation to ALL active & idle slots so none can continue with stale watermarks!
+      sync_dflash_reset_state();
+      as.dflash_synced = false;
+      as.df_valid_len = 0;
       slot_in_use[static_cast<size_t>(as.slot_id)] = 0;
       failed_requests_.fetch_add(1, std::memory_order_relaxed);
       as.st->fail(500, "Internal Server Error", std::string("Inference prefill failed: ") + e.what());
@@ -5170,6 +5190,7 @@ void OpenAIServer::scheduler_loop() {
     std::vector<uint64_t> block_mm_tags =
         engine::PagedKvPool::build_block_mm_tags(prompt_ids.size(), req->req_img_hashes, span_ranges);
 
+    sync_dflash_reset_state();
     // 1) Choose free KV slot with longest same-slot LCP (tie-broken by LRU).
     int best_slot = -1;
     size_t best_lcp = 0;
@@ -5347,19 +5368,47 @@ void OpenAIServer::scheduler_loop() {
           dflash_drafter_->truncate_kv_slot(best_slot, static_cast<int>(attached_lcp));
           slot_has_df_sync = true;
           init_df_len = static_cast<int>(attached_lcp);
-        } else if (used_cross_slot_share && chosen_donor_slot >= 0 && chosen_donor_slot < df_max_slots) {
-          int donor_df_len = slot_df_valid_len[static_cast<size_t>(chosen_donor_slot)];
-          if (donor_df_len == 0) {
-            for (const auto& act : active) {
-              if (act.slot_id == chosen_donor_slot) {
-                donor_df_len = act.df_valid_len;
-                break;
+        } else if (used_cross_slot_share) {
+          // Verify actual donor LCP >= `attached_lcp` before copying DFlash KV: global-only target
+          // pools can match a longer prefix from a different slot than `chosen_donor_slot`!
+          auto try_copy_df_donor = [&](int donor, size_t donor_lcp, int donor_df_len) -> bool {
+            if (donor < 0 || donor >= df_max_slots || donor == best_slot) return false;
+            if (donor_lcp < attached_lcp) return false;
+            if (donor_df_len < static_cast<int>(attached_lcp)) return false;
+            return dflash_drafter_->committed_len_slot(donor) >= static_cast<int>(attached_lcp) &&
+                   dflash_drafter_->can_reuse_kv_prefix_slot(donor, static_cast<int>(attached_lcp), first_draft_pos) &&
+                   dflash_drafter_->copy_kv_prefix_slot(best_slot, donor, static_cast<int>(attached_lcp), first_draft_pos);
+          };
+          bool copied_df = false;
+          if (chosen_donor_slot >= 0 && chosen_donor_slot < df_max_slots && attached_lcp <= chosen_donor_lcp) {
+            int donor_df_len = slot_df_valid_len[static_cast<size_t>(chosen_donor_slot)];
+            if (donor_df_len == 0) {
+              for (const auto& act : active) {
+                if (act.slot_id == chosen_donor_slot && act.dflash_synced) {
+                  donor_df_len = act.df_valid_len;
+                  break;
+                }
               }
             }
+            copied_df = try_copy_df_donor(chosen_donor_slot, chosen_donor_lcp, donor_df_len);
           }
-          if (donor_df_len >= static_cast<int>(attached_lcp) &&
-              dflash_drafter_->can_reuse_kv_prefix_slot(chosen_donor_slot, static_cast<int>(attached_lcp), first_draft_pos) &&
-              dflash_drafter_->copy_kv_prefix_slot(best_slot, chosen_donor_slot, static_cast<int>(attached_lcp), first_draft_pos)) {
+          if (!copied_df) {
+            for (int s = 0; s < num_slots && !copied_df; ++s) {
+              if (s == best_slot || s == chosen_donor_slot || slot_in_use[static_cast<size_t>(s)]) continue;
+              if (slot_df_valid_len[static_cast<size_t>(s)] < static_cast<int>(attached_lcp)) continue;
+              const size_t cand_lcp = compute_slot_prefix_lcp(s, prompt_ids, req->req_img_hashes, mm_spans);
+              copied_df = try_copy_df_donor(s, cand_lcp, slot_df_valid_len[static_cast<size_t>(s)]);
+            }
+            for (const auto& act : active) {
+              if (copied_df) break;
+              if (act.slot_id == best_slot || act.slot_id == chosen_donor_slot || !act.dflash_synced) continue;
+              if (act.df_valid_len < static_cast<int>(attached_lcp)) continue;
+              const size_t cand_lcp =
+                  compute_token_lcp(act.prompt_ids, act.img_hashes, prompt_ids, req->req_img_hashes, mm_spans);
+              copied_df = try_copy_df_donor(act.slot_id, cand_lcp, act.df_valid_len);
+            }
+          }
+          if (copied_df) {
             slot_has_df_sync = true;
             init_df_len = static_cast<int>(attached_lcp);
           } else {
@@ -5516,6 +5565,7 @@ void OpenAIServer::scheduler_loop() {
           continue;
         }
 
+        sync_dflash_reset_state();
         size_t lcp = 0;
         const bool have_external_drafter = (dflash_drafter_ != nullptr || companion_drafter_ != nullptr);
         if (!have_external_drafter || slot0_drafters_synced_) {
@@ -5523,7 +5573,8 @@ void OpenAIServer::scheduler_loop() {
           if (lcp > 0 &&
               (!target_.can_reuse_kv_prefix_slot(0, static_cast<int>(lcp)) ||
                (companion_drafter_ && !companion_drafter_->can_reuse_kv_prefix(static_cast<int>(lcp))) ||
-               (dflash_drafter_ && !dflash_drafter_->can_reuse_kv_prefix(static_cast<int>(lcp))))) {
+               (dflash_drafter_ &&
+                !dflash_drafter_->can_reuse_kv_prefix(static_cast<int>(lcp), static_cast<int>(prompt_ids.size()))))) {
             lcp = 0;
           }
         }
@@ -5708,7 +5759,7 @@ void OpenAIServer::scheduler_loop() {
         save_slot_kv_cache(as.slot_id, as.st->req->req_num, as.prompt_ids, as.res.tokens,
                            as.res.committed_kv_len, std::move(as.img_hashes), std::move(as.img_results));
         slot_df_valid_len[static_cast<size_t>(as.slot_id)] =
-            (dflash_drafter_ && as.slot_id < df_max_slots)
+            (as.dflash_synced && dflash_drafter_ && as.slot_id < df_max_slots)
                 ? std::clamp(as.df_valid_len, 0,
                              std::min(as.res.committed_kv_len, dflash_drafter_->committed_len_slot(as.slot_id)))
                 : 0;
@@ -5776,6 +5827,7 @@ void OpenAIServer::scheduler_loop() {
     std::vector<spec::BatchDraftItem> df_reqs;
     bool any_spec_slot = false;
 
+    sync_dflash_reset_state();
     if (k_budget_per_slot >= 2) {
       slot_plans.resize(static_cast<size_t>(B));
       const int df_blk = dflash_drafter_ ? dflash_drafter_->block_size() : 4;
@@ -5950,7 +6002,10 @@ void OpenAIServer::scheduler_loop() {
         active.clear();
         active_slot_count_.store(0, std::memory_order_release);
         target_.reset_all_kv();
-        if (dflash_drafter_) dflash_drafter_->reset_all_kv();
+        if (dflash_drafter_) {
+          dflash_drafter_->reset_all_kv();
+          last_df_reset_gen = dflash_drafter_->reset_generation();
+        }
         for (auto& sc : slot_caches_) sc = SlotKvCache{};
         slot0_drafters_synced_ = false;
         refresh_telemetry_snapshot(/*solo_running=*/false, 0);
@@ -6017,7 +6072,7 @@ void OpenAIServer::scheduler_loop() {
         save_slot_kv_cache(as.slot_id, as.st->req->req_num, as.prompt_ids, as.res.tokens,
                            as.res.committed_kv_len, std::move(as.img_hashes), std::move(as.img_results));
         slot_df_valid_len[static_cast<size_t>(as.slot_id)] =
-            (dflash_drafter_ && as.slot_id < df_max_slots)
+            (as.dflash_synced && dflash_drafter_ && as.slot_id < df_max_slots)
                 ? std::clamp(as.df_valid_len, 0,
                              std::min(as.res.committed_kv_len, dflash_drafter_->committed_len_slot(as.slot_id)))
                 : 0;
@@ -6109,7 +6164,10 @@ void OpenAIServer::scheduler_loop() {
       active.clear();
       active_slot_count_.store(0, std::memory_order_release);
       target_.reset_all_kv();
-      if (dflash_drafter_) dflash_drafter_->reset_all_kv();
+      if (dflash_drafter_) {
+        dflash_drafter_->reset_all_kv();
+        last_df_reset_gen = dflash_drafter_->reset_generation();
+      }
       for (auto& sc : slot_caches_) sc = SlotKvCache{};
       slot0_drafters_synced_ = false;
       refresh_telemetry_snapshot(/*solo_running=*/false, 0);
@@ -6161,7 +6219,7 @@ void OpenAIServer::scheduler_loop() {
         save_slot_kv_cache(as.slot_id, as.st->req->req_num, as.prompt_ids, as.res.tokens,
                            as.res.committed_kv_len, std::move(as.img_hashes), std::move(as.img_results));
         slot_df_valid_len[static_cast<size_t>(as.slot_id)] =
-            (dflash_drafter_ && as.slot_id < df_max_slots)
+            (as.dflash_synced && dflash_drafter_ && as.slot_id < df_max_slots)
                 ? std::clamp(as.df_valid_len, 0,
                              std::min(as.res.committed_kv_len, dflash_drafter_->committed_len_slot(as.slot_id)))
                 : 0;
