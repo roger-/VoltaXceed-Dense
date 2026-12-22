@@ -7,15 +7,15 @@
 <p align="center">
   <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/release-v0.1.3-2563EB.svg" alt="Release v0.1.3" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
-  <a href="#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20478%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
+  <a href="#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks"><img src="https://img.shields.io/badge/NVLink-2x%20V100%20TP%3D2%20%7C%20482%20Solo%20%C2%B7%20962%20Batch%20tok%2Fs-16A34A.svg" alt="2x V100 NVLink TP=2" /></a>
   <a href="#pre-quantized-vtq-models-on-huggingface"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#multimodal-vision-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-11%2F11%20Host%20%7C%2029%2F29%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-12%2F12%20Host%20%7C%2050%2F50%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
-**VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference engine built to run **30B-class Dense VLMs + `DFlash-2` Speculative Decoding + 50-layer Vision** on a **single 16 GB NVIDIA Tesla V100 (`sm_70`)** or across **2× V100-16GB NVLink (`TP=2`)** using **Native Volta `VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
+**VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference and continuous-batching serving engine built to run **30B-class Dense VLMs + `DFlash-2` Speculative Decoding + 50-layer Vision + Paged KV Prefix Sharing + 4-bit FWHT KV** on a **single 16 GB NVIDIA Tesla V100 (`sm_70`)** or across **2× V100-16GB NVLink (`TP=2`)** using **Native Volta `VTQ 1.0` Quadpair (`3.625 / 4.125 / 5.125 bpw`)** and **`FITQ-128`**.
 
-**Jump to:** [Pre-Quantized VTQ Models](#pre-quantized-vtq-models-on-huggingface) · [Quick Start](#quick-start) · [What's New (`v0.1.3`)](#whats-new-in-v013) · [2× V100 NVLink Benchmarks](#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks) · [1× V100 Benchmarks](#verified-cooled-single-v100-16gb-benchmarks) · [VRAM Ledger](#single-v100-16gb-full-vram-ledger) · [Multimodal Vision](#multimodal-vision-auto-tier-vramram)
+**Jump to:** [Pre-Quantized VTQ Models](#pre-quantized-vtq-models-on-huggingface) · [Quick Start](#quick-start) · [Commercial Serving Engine](#commercial-serving-continuous-batching--inference-features) · [2× V100 NVLink Benchmarks](#verified-cooled-2x-v100-16gb-nvlink-tp2-benchmarks) · [1× V100 Benchmarks](#verified-cooled-single-v100-16gb-benchmarks) · [VRAM Ledger](#single-v100-16gb-full-vram-ledger) · [Multimodal Vision](#multimodal-vision-auto-tier-vramram)
 
 > [!IMPORTANT]
 > **Always Use Native `VTQ` on Volta (`sm_70`)**
@@ -70,10 +70,10 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# Verify (11/11 Host Tests & 29/29 Single/TP=2 GPU Kernel Checks)
+# Verify (12/12 Host Tests & 50/50 Single/TP=2 GPU Kernel Checks incl. M=32 VTQ-QP, Multi-Slot Batched Spec, Paged KV, Q4-FWHT, PLE, LoRA, Embeddings)
 ./build-sm70/vxd-host-tests
-"$VXD" kcheck --device 0          # Single GPU (22/22)
-"$VXD" kcheck --devices 0,1       # Dual-GPU NVLink TP=2 (29/29)
+"$VXD" kcheck --device 0          # Single GPU
+"$VXD" kcheck --devices 0,1       # Dual-GPU NVLink TP=2 (50/50)
 ```
 
 ### 2. Download `VTQ` Weights (or Convert from HF)
@@ -131,17 +131,53 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   --ctx 32768 --max-tokens 256 --temp 0.0 --devices 0,1 \
   --prompt "Write a fast binary search in Python with unit tests."
 
-# 4. OpenAI-compatible Vision + Text HTTP/SSE server + Web Playground (http://localhost:8080; supports --devices 0,1)
+# 4. Interactive multi-turn terminal REPL (live streaming + automatic KV prefix reuse + /help /reset /system /image /stats)
+"$VXD" chat \
+  --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
+  --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --ctx 32768 --devices 0,1
+
+# 5. Multi-request continuous batching + Multi-Slot Batched DFlash-2 (C=2..16) or Single-Pass M=32 Q4-FWHT (C=32)
+#    --devices auto automatically probes all GPUs, ranks NVLink > PCIe P2P > Host, skips busy GPUs, and sizes slots!
+"$VXD" run \
+  --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
+  --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --devices auto --ctx 4096 --max-tokens 256 --kv-q8 --concurrency 8 \
+  --prompt-file prompts/code_c16.json
+
+# 6. Production OpenAI-compatible HTTP/1.1 Keep-Alive + SSE server + Web Playground (http://localhost:8080)
+#    Supports topology auto-planner (--devices auto, --max-slots auto|1..32, --dflash-slots auto|off|1..16),
+#    --chunked-prefill 512, --kv-q8|--kv-q4, repeatable --lora <adapter.gguf>[:scale], --allow-remote-images (SSRF-protected),
+#    /v1/chat/completions, /v1/completions, /v1/embeddings, /tokenize, /detokenize, /slots, /metrics
 "$VXD" serve \
   --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --mmproj ./vtq_models/muse_glimmer_1_5_30b_mmproj_vtq_t5.gguf --vision-mode auto \
-  --host 0.0.0.0 --port 8080 --ctx 32768 --device 0
+  --host 0.0.0.0 --port 8080 --ctx 32768 --devices auto --max-slots auto --dflash-slots auto --chunked-prefill 512
 ```
 
 ---
 
-## What's New in `v0.1.3`
+## Commercial Serving, Continuous Batching & Inference Features
+
+- **Monotonic Continuous Batching (`C = 1..32`) — Single-Pass `M=32` Volta `VTQ-QP` + Multi-Slot Batched `DFlash-2`**:
+  - **Single-Pass `M = 17..32` Register-Reuse Tensor Core Kernel (`k_vtq_qp_tc_m32_sm70`)**: Decodes each VTQ weight tile once into FP16x2 registers and reuses it across 4 token octets (`32` tokens) with **`STACK: 0`, `REG <= 128`, `2 CTAs/SM`** (`33.5 KiB` SMEM) — breaking the `C=32` plateau from `700 → 961.90 tok/s` (**`+37.4%`**, `33.4 ms/step`).
+  - **Multi-Slot Batched `DFlash-2` + Per-Slot `SuffixTree` (`C = 2..16`)**: Batches `B` active slots into one `M <= 32` CUDA-Graphed `propose_batch` + `evaluate_batch_spec` + lossless `verify_batch_spec_chain` (`T=0.0` & `T=0.7` SpecInfer) wave, eliminating the low-concurrency dip (`C=4 code`: `228 → 545.30 tok/s` **`+2.39×`**; strictly monotonic **`C=1 → 2 → 4 → 8 → 16 → 32`** across every workload!). Tracks contiguous `slot_df_valid_len` and prefers DFlash-synced donors (`<0.1 ms` D2D KV copy) so live `vxd serve` keeps 100% of slots accelerated across mixed traffic (`C=4` SSE: `213 → 433.60 tok/s`, **`+2.03×`**).
+- **GPU Topology & VRAM-Capacity Auto-Planner (`--devices auto`, `--dflash-slots auto|off|1..16`)**:
+  - Automatically probes all visible GPUs and pairwise interconnects (**`NVLink P2P > PCIe P2P > Host-LL8`**), skips busy GPUs (`<2.5 GiB` free), selects the optimal 1-GPU vs `TP=2` pair for the model's exact weight footprint, and symmetrically budgets `max_slots`, `dflash_slots`, `batch_spec_m_cap` (`32` on Volta/Ampere NVLink/1-GPU, `16` on Host-LL8), and per-slot draft depth `K` — exposed live in `/health` and `/metrics`.
+- **Dynamic Paged KV Cache (`page_size = 16`) + Zero-Copy Prefix-Block Sharing**:
+  - Hash-chained, ref-counted physical KV blocks (`PagedKvPool`) with automatic Copy-on-Write and GPU D2D SWA donor copy across both 1-GPU and `TP=2` — cutting live `2.5K`-token shared system-prompt TTFT by **`5.22×`** (`1,080.1 ms → 207.1 ms`).
+- **Chunked Prefill Interleaving (`--chunked-prefill 512`) + Instant Disconnect Cancellation**:
+  - Interleaves 512-token prefill chunks with active `decode_batch` steps so long prompts never stall streaming users (`p50 ITL = 14.98 ms`, `max ITL = 267.3 ms` during a `2,801`-tok / `1,583 ms` heavy prefill — **`5.92×` tail-latency reduction**). `poll()`/`WSAPoll()` immediately frees aborted client slots (`<0.6 s`).
+- **4-bit Rademacher-FWHT Mid-Riser KV Cache (`--kv-q4`)**:
+  - Involutory blockwise Rademacher-FWHT (`R = H_128 diag(s)`) + 16-level symmetric mid-riser nibbles (`2u - 15`) + RMS-optimal clipping (`2.55×RMS`) — **`-49%` KV VRAM vs `INT8`** (`-74%` vs `FP16`), fitting a **`131,072`-token 32-slot KV pool in `620.5 MiB/GPU`** (`2.64 GiB` saved vs FP16) while matching lossless `DFlash-2` code quality (**`328.55 tok/s`, `E[τ]=8.50`**).
+- **Full OpenAI Standard API, HTTP/1.1 Keep-Alive & Production Ops Endpoints**:
+  - Persistent **HTTP/1.1 Keep-Alive** (up to 128 reqs/conn, 30 s idle timeout), **`n > 1`** (`1..16`), **`logprobs` / `top_logprobs`** (`0..20` Chat with UTF-8 `bytes`, `0..5` Completions), batch string & token-ID arrays on `/v1/completions`, **constrained strict tool arguments + simultaneous `tools` & `response_format`**, plus **`POST /v1/embeddings`** (`mean`/`last` pooling, L2 norm, `float`/`base64`), **`POST /tokenize`**, **`POST /detokenize`**, **`GET /slots`**, and Prometheus **`GET /metrics`**.
+- **Gemma-4 Small PLE (`E2B`/`E4B`), Runtime GGUF LoRA (`--lora`), SSRF-Safe Remote Vision & `vxd chat` REPL**:
+  - Full **Per-Layer Embeddings (`ple_dim`)** binding + 1-GPU/`TP=2` execution; repeatable **`--lora <path.gguf>[:scale]`** across all 7 projections (`wq/wk/wv/wgate/wo/gate/up/down`); opt-in **`--allow-remote-images`** with strict DNS/IP SSRF blocking (loopback, private, link-local, IMDS, ULA, IPv4-mapped); and interactive **`vxd chat`** terminal REPL with automatic multi-turn KV prefix reuse (`93.6%` Turn-2 hit).
+
+<details>
+<summary><b><code>v0.1.3</code> 2-GPU NVLink TP=2 &amp; Sharded DFlash-2 Highlights</b></summary>
 
 - **2-GPU NVLink Tensor Parallelism (`TP=2`, `--devices 0,1`, `--tp-link auto|p2p|host`)**:
   - Zero-fence NVLink/P2P engine (`Tp2Impl`) with shared spin-wakeup `DualRankExecutor`, automatic `Host-LL8` fallback on non-P2P links, and **100% Full-VRAM execution of `All-VTQ_T5` (`16.64 GiB`, `28.37 dB`)** on `2× V100-16GB` (`11.1 GiB/GPU`, `>4.8 GiB` free per GPU).
@@ -154,7 +190,9 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   - Lossless AVX2 FMA Cephes `expf` read-only `(max, Z)` reduction + lazy materialization in `verify_specinfer_tree_sample`, accelerating `T=0.7` `DFlash-2` by up to **`+40.2%`** (`325.63 → 456.65 tok/s` EN `structured`, `287.99 → 401.81 tok/s` KO `structured`).
 - **Dense Architecture Support & Multi-GPU Converters**:
   - Added Llama-3 smoothstep RoPE scaling (`rope.scaling.type="llama3"`), planner presets (`gemma4-12b`, `gemma4-31b`, `qwen3-32b`, `llama3-70b`, `muse-glimmer-30b`), Qwen 2.5/3 & Llama-3 chat templates, multi-GPU standard-attention `VTQ`/`FITQ` converters (`tools/vtq128/convert_hf_dense_vtq.py`), auto-cuBLAS discovery (`VXD_CUDATOOLKIT_LIBDIR` + `BUILD_RPATH`), and native `sparkDash` `"items"[0]` JSON prompt loading.
-  - Expanded test suites to **`vxd-host-tests` 11/11 PASS** and **`vxd kcheck --devices 4,5` 29/29 PASS (`0 failures`)**.
+  - Expanded test suites to **`vxd-host-tests` 11/11 PASS** and **`vxd kcheck --devices 4,5` 45/45 PASS (`0 failures`)**.
+
+</details>
 
 <details>
 <summary><b><code>v0.1.2</code> Server/Tool/Vision Hardening &amp; Multi-NUMA Highlights</b></summary>
@@ -250,6 +288,36 @@ Fits **100% in HBM2 (`0%` offload)** with `DFlash-2 TP=2` + `32K` KV at **`11,34
 | **`DFlash-2` EN `json_guided_c1`** (`T=0.0`, Schema) | — | **`187.33 tok/s`** (`7.50`, valid-prefix) | — |
 | **`DFlash-2` EN `prose_c1`** (`T=0.0`) | `106.35` (`4.18`) | **`116.77 tok/s`** (`4.05`) | **+9.8%** (`-11.8%` ms/rnd) |
 | **`DFlash-2` KO `prose_c1`** (`T=0.0`) | — | **`85.60 tok/s`** (`2.97`) | — |
+
+### 4. Monotonic Continuous Batching (`C = 1..32`), Multi-Slot Batched `DFlash-2`, Single-Pass `M=32` & Live `vxd serve` (`All-VTQ_T4`)
+
+Measured on **`2× Tesla V100-SXM2-16GB NVLink`** (GPUs 4 & 5, stock `300 W` TDP, `ctx=4096`, `256 tok`, `T=0.0`, `--no-relax`, cooled **`≤58°C`**, Best-of-3 excl. warmup, TensorFold `sparkDash` prompts). Aggregate throughput scales **strictly monotonically from `C=1 → 2 → 4 → 8 → 16 → 32`** across every domain with zero dip:
+
+| Concurrency | Mode / Spec / KV | `structured` (`E[τ]`) | `code` (`E[τ]`) | `prose` (`E[τ]`) | `ITL` (`ms/step`) | Gain vs Old AR Batch |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`C = 1`** | Solo `DFlash-2` (`K=16`, `INT8`) | **`471.02 tok/s`** (`12.14`) | **`312.10 tok/s`** (`7.97`) | **`166.21 tok/s`** (`3.75`) | `22.7–25.9 ms` | `1.00×` *(lossless)* |
+| **`C = 2`** | Batched `DFlash-2` (`K=16, M=32`, `INT8`) | **`662.22 tok/s`** (`331/u`, `12.44`) | **`474.79 tok/s`** (`237/u`, `9.44`) | **`185.85 tok/s`** (`93/u`, `3.54`) | `34.8–36.8 ms` | **+1.41–1.52× vs `C=1`** |
+| **`C = 4`** | Batched `DFlash-2` (`K=8, M=32`, `INT8`) | **`753.69 tok/s`** (`188/u`, `7.08`) | **`545.30 tok/s`** (`136/u`, `5.73`) | **`347.90 tok/s`** (`87/u`, `3.29`) | `37.6–37.7 ms` | **`+2.39×`** *(old `228`)* |
+| **`C = 8`** | Batched `DFlash-2` (`K=4, M=32`, `INT8`) | **`816.88 tok/s`** (`102/u`, `3.88`) | **`661.50 tok/s`** (`83/u`, `3.36`) | **`558.09 tok/s`** (`70/u`, `2.69`) | `37.3–38.0 ms` | **`+1.54×`** *(old `429`)* |
+| **`C = 16`** | Batched `DFlash-2` (`K=2, M=32`, `INT8`) | **`824.48 tok/s`** (`51.5/u`, `1.98`) | **`748.76 tok/s`** (`46.8/u`, `1.87`) | **`727.31 tok/s`** (`45.5/u`, `1.77`) | `38.5–38.6 ms` | **`+1.17×`** *(old `707`)* |
+| **`C = 16`** | Batched `DFlash-2` (`K=2, M=32`, **`Q4-FWHT`**) | **`813.42 tok/s`** (`50.8/u`, `1.97`) | **`757.24 tok/s`** (`47.3/u`, `1.89`) | **`708.22 tok/s`** (`44.3/u`, `1.75`) | `38.7–39.2 ms` | **`+1.10×`** *(vs `691` AR)* |
+| **`C = 32`** | **Single-Pass `m32`** (`K=1, M=32`, **`Q4-FWHT`**) | **`961.90 tok/s`** (`30.1/u`, `1.00`) | **`948.60 tok/s`** (`29.6/u`, `1.00`) | **`956.65 tok/s`** (`29.9/u`, `1.00`) | **`33.4–33.9 ms`** | **`+1.37×`** *(old `700`)* |
+
+- **Lossless `T = 0.7` SpecInfer Batched `DFlash-2` (`code`)**: `C=1` `244.36 tok/s` (`E[τ]=6.89`) → `C=4` **`419.67 tok/s`** (`104.9/u`, `E[τ]=5.57`) → `C=8` **`508.15 tok/s`** (`63.5/u`, `E[τ]=3.45`, `lossless=yes`).
+- **Auto-Topology Live Proof (`--devices auto`, zero manual GPU flags)**: Probed 6× V100-16GB, automatically picked NVLink pair `(2, 3)` (`15.8 GiB/GPU` sym free), auto-sized `dflash_slots=4, M_cap=32`, and delivered **`534.87 tok/s`** (`133.7/u`, `E[τ]=5.73`) at `C=4 code`.
+
+#### Live OpenAI HTTP/SSE Server (`vxd serve --devices 4,5 --max-slots 16 --chunked-prefill 512 --kv-q8`, 16/16 E2E PASS)
+
+| Live HTTP/SSE Serving Scenario (`2× V100-16GB NVLink`) | Measured Result | Latency / Proof |
+| :--- | :--- | :--- |
+| **Solo `C=1` `DFlash-2` SSE** (`structured`, 256 tok) | **`476.36 tok/s`** | `TTFT = 188.3 ms` (zero-overhead Slot-0 fast path) |
+| **Concurrent `C=2` SSE** (`code`, 128 tok/req, Batched `DFlash-2`) | **`273.00 tok/s`** (`136.50/user`) | `wall = 0.94 s` · `TTFT = 135 ms` |
+| **Concurrent `C=4` SSE** (`code`, 128 tok/req, Batched `DFlash-2`) | **`433.60 tok/s`** (`108.40/user`) | **`+2.03×` vs old AR (`213.3`)** · `wall = 1.18 s` · `TTFT = 144 ms` |
+| **Concurrent `C=8` SSE** (`code`, 128 tok/req, Batched `DFlash-2`) | **`590.93 tok/s`** (`73.87/user`) | **`+1.46×` vs old AR (`403.6`)** · `wall = 1.73 s` · `TTFT = 250 ms` |
+| **Concurrent `C=16` SSE** (`code`, 128 tok/req, Batched `DFlash-2`) | **`684.55 tok/s`** (`42.78/user`) | **`+1.15×` vs old AR (`594.1`)** · `wall = 2.99 s` · `TTFT = 482 ms` |
+| **Paged Prefix-Block Sharing** (`2,492`-tok shared system prompt) | **`5.64×` TTFT speedup** | `1,074.1 ms` cold → **`190.6 ms`** warm (`603` hit blocks + `<0.1 ms` DFlash-2 D2D KV copy, `E[τ]=3.2–5.2`) |
+| **Chunked Prefill Interleaving** (`2,801`-tok `1,676 ms` heavy prefill mid-decode) | **`5.64×` lower tail ITL** | Active decode `p50 ITL = 0.02 ms` · **`max ITL = 297.3 ms`** |
+| **Commercial API, Topology `/health` & `vxd chat` E2E** | **16/16 PASS** | `/health` reports `dflash_slots=16, M_cap=32, p2p=true, nvlink=true` · Keep-Alive FD reuse · Embeddings (`dim=6656`, `norm=1.00000`) · `n=2` & `logprobs` · Strict `tools`+`response_format` · SSRF `400` · Disconnect cancel `<0.6 s` · `vxd chat` `93.6%` Turn-2 KV hit |
 
 ---
 

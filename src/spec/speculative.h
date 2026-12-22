@@ -69,6 +69,46 @@ void build_sampling_probs(const float* logits,
                           const SamplingParams& sp,
                           std::vector<float>& probs_out);
 
+// Unified single-token logit sampler used by multi-request continuous batching (penalties + grammar + T=0/T>0).
+int32_t sample_token_from_logits(float* logits,
+                                 int V,
+                                 const SamplingParams& sp,
+                                 std::span<const int32_t> history_tokens,
+                                 std::span<const int32_t> generated_tokens,
+                                 const JsonSchemaGrammar* grammar,
+                                 const JsonGrammarState* g_state,
+                                 std::mt19937_64& rng,
+                                 std::vector<float>& probs_scratch);
+
+struct BatchSpecChainVerifyResult {
+  int accepted_count = 1;  // Number of chain inputs `chain[0 .. accepted_count - 1]` to commit to KV & DFlash
+  std::vector<int32_t> emitted_tokens;  // Newly accepted output tokens `[1 .. min(K, max_emit)]`
+  JsonGrammarState final_g_state{};
+  bool hit_stop = false;
+};
+
+// Lossless linear-chain speculative verifier shared by `vxd serve` and `vxd run --concurrency C`:
+//  - `T == 0.0` (no logits needed when no grammar/penalties): exact greedy AR equivalence via `argmax_rows`.
+//  - `T == 0.0` + grammar/penalties: exact masked greedy verification via `logits_rows`.
+//  - `T > 0.0`: exact SpecInfer rejection sampling (`KL == 0.0`) supporting both DFlash-2 sparse Top-K and Suffix point-mass drafts.
+BatchSpecChainVerifyResult verify_batch_spec_chain(
+    std::span<const int32_t> chain,
+    const int32_t* argmax_rows,
+    float* logits_rows,
+    int V,
+    const SamplingParams& sp,
+    std::span<const int32_t> history_tokens,
+    std::span<const int32_t> generated_tokens,
+    const JsonSchemaGrammar* grammar,
+    const JsonGrammarState* g_state,
+    const int32_t* sparse_ids,
+    const float* sparse_probs,
+    int sel_top_k,
+    int max_emit,
+    const std::function<bool(int32_t)>& is_stop_tok,
+    std::mt19937_64& rng,
+    std::vector<float>& probs_scratch);
+
 struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
   int draft_chain_len = 8;   // Depth when using a companion VRAM draft model
@@ -84,6 +124,7 @@ struct SpecConfig {
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
+  std::function<bool()> should_yield;          // Optional preemption check between speculative rounds (for multi-request batching handoff)
   // Standard OpenAI / HF sampling parameters:
   float top_p = 1.0f;
   int top_k = 0;
@@ -110,6 +151,9 @@ struct SpecResult {
   int committed_kv_len = 0;
   bool hit_stop_token = false;
   bool stopped_by_callback = false;
+  bool yielded = false;
+  int32_t yield_next_token = -1;
+  JsonGrammarState yield_grammar_state{};
 
   double mean_tau() const { return rounds > 0 ? (static_cast<double>(total_accepted) / rounds) : 1.0; }
   double tok_per_sec() const { return gen_ms > 0.0 ? (tokens.size() * 1000.0 / gen_ms) : 0.0; }

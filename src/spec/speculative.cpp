@@ -1270,6 +1270,16 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   } diag;
 
   while (static_cast<int>(res.tokens.size()) < max_new_tokens) {
+    if (cfg.should_yield && cfg.should_yield()) {
+      if (dflash_drafter && dflash_ingest_pending) {
+        dflash_drafter->sync_stream();
+        dflash_ingest_pending = false;
+      }
+      res.yielded = true;
+      res.yield_next_token = cur_tok;
+      if (has_grammar) res.yield_grammar_state = g_state;
+      break;
+    }
     const int rem = max_new_tokens - static_cast<int>(res.tokens.size());
     const int win_budget = std::min(M_cap, rem + 1);
     const bool prose_now = (!has_grammar) && prose_state.prose();
@@ -2295,6 +2305,214 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     res.draft_ms = std::max(0.0, dflash_drafter->total_draft_ms() - df_ms0);
   }
   return res;
+}
+
+int32_t sample_token_from_logits(float* logits,
+                                 int V,
+                                 const SamplingParams& sp,
+                                 std::span<const int32_t> history_tokens,
+                                 std::span<const int32_t> generated_tokens,
+                                 const JsonSchemaGrammar* grammar,
+                                 const JsonGrammarState* g_state,
+                                 std::mt19937_64& rng,
+                                 std::vector<float>& probs_scratch) {
+  if (!logits || V <= 0) return 0;
+  if (sp.has_penalties_or_bias()) {
+    apply_sampling_penalties_and_bias(logits, V, sp, history_tokens, generated_tokens);
+  }
+  if (grammar && g_state) {
+    const int32_t g_top = grammar->mask_logits(*g_state, logits, V);
+    if (sp.temperature <= 0.0f) return g_top;
+  } else if (sp.temperature <= 0.0f) {
+    return argmax_logits(logits, V);
+  }
+  build_sampling_probs(logits, V, sp, probs_scratch);
+  return sample_categorical(probs_scratch, rng);
+}
+
+BatchSpecChainVerifyResult verify_batch_spec_chain(
+    std::span<const int32_t> chain,
+    const int32_t* argmax_rows,
+    float* logits_rows,
+    int V,
+    const SamplingParams& sp,
+    std::span<const int32_t> history_tokens,
+    std::span<const int32_t> generated_tokens,
+    const JsonSchemaGrammar* grammar,
+    const JsonGrammarState* g_state,
+    const int32_t* sparse_ids,
+    const float* sparse_probs,
+    int sel_top_k,
+    int max_emit,
+    const std::function<bool(int32_t)>& is_stop_tok,
+    std::mt19937_64& rng,
+    std::vector<float>& probs_scratch) {
+  BatchSpecChainVerifyResult out;
+  const int K = static_cast<int>(chain.size());
+  if (K <= 0 || max_emit <= 0) {
+    out.accepted_count = 0;
+    return out;
+  }
+  if (g_state) out.final_g_state = *g_state;
+  out.emitted_tokens.reserve(static_cast<size_t>(std::min(K, max_emit)));
+
+  const bool use_logits = (logits_rows != nullptr) &&
+                          (sp.temperature > 0.0f || grammar != nullptr || sp.has_penalties_or_bias());
+
+  // 1) Fast Greedy Path (`T == 0.0`, no grammar/penalties): ZERO full-vocab logit copy!
+  if (!use_logits) {
+    for (int j = 0; j < K - 1; ++j) {
+      const int32_t pred = argmax_rows[j];
+      out.emitted_tokens.push_back(pred);
+      if (is_stop_tok && is_stop_tok(pred)) {
+        out.hit_stop = true;
+        out.accepted_count = j + 1;
+        return out;
+      }
+      if (static_cast<int>(out.emitted_tokens.size()) >= max_emit || pred != chain[static_cast<size_t>(j + 1)]) {
+        out.accepted_count = j + 1;
+        return out;
+      }
+    }
+    const int32_t bonus = argmax_rows[K - 1];
+    out.emitted_tokens.push_back(bonus);
+    if (is_stop_tok && is_stop_tok(bonus)) out.hit_stop = true;
+    out.accepted_count = K;
+    return out;
+  }
+
+  std::vector<int32_t> dyn_gen;
+  if (sp.has_penalties_or_bias()) {
+    dyn_gen.assign(generated_tokens.begin(), generated_tokens.end());
+  }
+
+  // 2) Greedy + Grammar / Penalties Path (`T == 0.0`, `use_logits == true`):
+  if (sp.temperature <= 0.0f) {
+    for (int j = 0; j < K; ++j) {
+      float* row = logits_rows + static_cast<size_t>(j) * static_cast<size_t>(V);
+      const std::span<const int32_t> gen_sp =
+          sp.has_penalties_or_bias() ? std::span<const int32_t>(dyn_gen) : generated_tokens;
+      const int32_t pred = sample_token_from_logits(
+          row, V, sp, history_tokens, gen_sp, grammar, grammar ? &out.final_g_state : nullptr, rng, probs_scratch);
+      out.emitted_tokens.push_back(pred);
+      if (sp.has_penalties_or_bias()) dyn_gen.push_back(pred);
+      if (is_stop_tok && is_stop_tok(pred)) {
+        out.hit_stop = true;
+        out.accepted_count = j + 1;
+        return out;
+      }
+      if (grammar) out.final_g_state = grammar->advance(out.final_g_state, pred);
+      if (static_cast<int>(out.emitted_tokens.size()) >= max_emit) {
+        out.accepted_count = j + 1;
+        return out;
+      }
+      if (j < K - 1 && pred != chain[static_cast<size_t>(j + 1)]) {
+        out.accepted_count = j + 1;
+        return out;
+      }
+    }
+    out.accepted_count = K;
+    return out;
+  }
+
+  // 3) Lossless SpecInfer Linear-Chain Rejection Sampling (`T > 0.0`, exact `KL == 0.0`):
+  std::uniform_real_distribution<double> u01(0.0, 1.0);
+  for (int j = 0; j < K; ++j) {
+    float* row = logits_rows + static_cast<size_t>(j) * static_cast<size_t>(V);
+    const std::span<const int32_t> gen_sp =
+        sp.has_penalties_or_bias() ? std::span<const int32_t>(dyn_gen) : generated_tokens;
+    if (sp.has_penalties_or_bias()) {
+      apply_sampling_penalties_and_bias(row, V, sp, history_tokens, gen_sp);
+    }
+    if (grammar) {
+      (void)grammar->mask_logits(out.final_g_state, row, V);
+    }
+    build_sampling_probs(row, V, sp, probs_scratch);
+
+    if (j == K - 1) {
+      const int32_t bonus = sample_categorical(probs_scratch, rng);
+      out.emitted_tokens.push_back(bonus);
+      if (is_stop_tok && is_stop_tok(bonus)) {
+        out.hit_stop = true;
+      } else if (grammar) {
+        out.final_g_state = grammar->advance(out.final_g_state, bonus);
+      }
+      out.accepted_count = K;
+      return out;
+    }
+
+    const int32_t d_tok = chain[static_cast<size_t>(j + 1)];
+    const bool have_sparse = (sparse_ids != nullptr && sparse_probs != nullptr && sel_top_k > 0);
+    double q_d = 0.0;
+    if (have_sparse) {
+      const int32_t* s_ids = sparse_ids + static_cast<size_t>(j) * static_cast<size_t>(sel_top_k);
+      const float* s_pr = sparse_probs + static_cast<size_t>(j) * static_cast<size_t>(sel_top_k);
+      for (int k = 0; k < sel_top_k; ++k) {
+        if (s_ids[k] == d_tok) {
+          q_d = static_cast<double>(std::max(0.0f, s_pr[k]));
+          break;
+        }
+      }
+    } else {
+      q_d = 1.0;  // Point-mass deterministic draft (e.g. Suffix drafter)
+    }
+
+    const double p_d = (d_tok >= 0 && d_tok < V) ? static_cast<double>(probs_scratch[static_cast<size_t>(d_tok)]) : 0.0;
+    const double accept_prob = (q_d > 0.0) ? std::min(1.0, p_d / q_d) : 0.0;
+    if (p_d > 0.0 && u01(rng) < accept_prob) {
+      out.emitted_tokens.push_back(d_tok);
+      if (sp.has_penalties_or_bias()) dyn_gen.push_back(d_tok);
+      if (is_stop_tok && is_stop_tok(d_tok)) {
+        out.hit_stop = true;
+        out.accepted_count = j + 1;
+        return out;
+      }
+      if (grammar) out.final_g_state = grammar->advance(out.final_g_state, d_tok);
+      if (static_cast<int>(out.emitted_tokens.size()) >= max_emit) {
+        out.accepted_count = j + 1;
+        return out;
+      }
+      continue;
+    }
+
+    // Rejected: sample exact residual distribution `(p - q)_+ / Z_res`:
+    if (have_sparse) {
+      const int32_t* s_ids = sparse_ids + static_cast<size_t>(j) * static_cast<size_t>(sel_top_k);
+      const float* s_pr = sparse_probs + static_cast<size_t>(j) * static_cast<size_t>(sel_top_k);
+      for (int k = 0; k < sel_top_k; ++k) {
+        const int32_t cid = s_ids[k];
+        if (cid >= 0 && cid < V) {
+          probs_scratch[static_cast<size_t>(cid)] =
+              std::max(0.0f, probs_scratch[static_cast<size_t>(cid)] - std::max(0.0f, s_pr[k]));
+        }
+      }
+    } else if (d_tok >= 0 && d_tok < V) {
+      probs_scratch[static_cast<size_t>(d_tok)] = 0.0f;
+    }
+
+    double rsum = 0.0;
+    for (int v = 0; v < V; ++v) rsum += static_cast<double>(probs_scratch[static_cast<size_t>(v)]);
+    int32_t corr = 0;
+    if (rsum > 1e-12) {
+      const float inv_r = static_cast<float>(1.0 / rsum);
+      for (int v = 0; v < V; ++v) probs_scratch[static_cast<size_t>(v)] *= inv_r;
+      corr = sample_categorical(probs_scratch, rng);
+    } else {
+      // Edge case where `p == q` numerically: re-sample directly from `p`!
+      build_sampling_probs(row, V, sp, probs_scratch);
+      corr = sample_categorical(probs_scratch, rng);
+    }
+    out.emitted_tokens.push_back(corr);
+    if (is_stop_tok && is_stop_tok(corr)) {
+      out.hit_stop = true;
+    } else if (grammar) {
+      out.final_g_state = grammar->advance(out.final_g_state, corr);
+    }
+    out.accepted_count = j + 1;
+    return out;
+  }
+  out.accepted_count = K;
+  return out;
 }
 
 }  // namespace axd::spec

@@ -17,13 +17,16 @@
 //         for 100% lossless speculative Byte-Trie constrained decoding.
 //   - Multi-family Chat Templates (`MuseGlimmer` 1.5 multi-segment + ATEM tool calling, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`).
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,6 +36,7 @@
 
 #if defined(AXD_HAVE_CUDA)
 #include "engine/hybrid_engine.h"
+#include "plan/dense_planner.h"
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #include "vision/vision_encoder.h"
@@ -89,6 +93,7 @@ struct ToolDef {
   std::string name;
   std::string description;
   std::string parameters_json;  // JSON Schema object string
+  bool strict = false;          // OpenAI Structured Tool Calling (`function.strict: true`)
 };
 
 enum class ToolChoiceMode : uint8_t {
@@ -209,6 +214,7 @@ class MuseStreamParser {
 
   State state() const { return state_; }
   const std::string& current_recipient() const { return current_recipient_; }
+  const std::string& tool_buf() const { return tool_buf_; }
 
  private:
   void finish_current_body(StepOutput& out, bool final_flush, bool truncated = false);
@@ -240,12 +246,30 @@ struct ServerConfig {
   uint16_t port = 8080;
   std::string model_id = "voltaxceed-dense";
   int default_spec_window = 16;
+  int batch_spec_m_cap = 32;
+  bool enable_batched_spec = true;
   int max_context = 4096;
+  int chunked_prefill_size = 512;
   float default_relax_r = 0.0f;
   float default_relax_r_prose = 0.0f;
   std::string api_key;
   bool allow_local_images = false;
+  bool allow_remote_images = false;
   int max_connections = 64;
+};
+
+struct CompletionsPromptItem {
+  bool is_tokens = false;
+  std::string text;
+  std::vector<int32_t> tokens;
+};
+
+struct TokenLogprobEntry {
+  int32_t token_id = 0;
+  std::string token;
+  float logprob = 0.0f;
+  std::vector<std::pair<std::string, float>> top_logprobs;
+  int text_offset = 0;
 };
 
 struct ParsedSamplingParams {
@@ -269,8 +293,14 @@ bool verify_bearer_auth(std::string_view api_key,
                         std::string_view authorization_header);
 std::string resolve_cors_origin(std::string_view req_origin, bool has_api_key);
 bool parse_strict_content_length(std::string_view sv, size_t max_bytes, size_t& out_len, bool& out_too_large);
+bool should_http_keep_alive(std::string_view http_version, std::string_view connection_hdr);
+std::string base64_encode(std::span<const uint8_t> data);
 bool percent_decode_uri_segment(std::string_view raw, std::string& decoded_out);
 bool parse_completions_prompt(const JsonValue& body, std::string& prompt_out, std::string& err_out);
+bool parse_completions_prompts(const JsonValue& body,
+                               int vocab_size,
+                               std::vector<CompletionsPromptItem>& out,
+                               std::string& err_out);
 bool parse_sampling_params_from_json(const JsonValue& body,
                                      int max_context,
                                      int vocab_size,
@@ -327,6 +357,10 @@ class OpenAIServer {
   // Async-signal-safe stop trigger (safe to invoke directly from SIGINT/SIGTERM handlers).
   void request_stop();
 
+  struct StreamSink;
+  struct BatchRequest;
+  struct EmbeddingRequest;
+
  private:
   struct WorkerSlot {
     std::thread th;
@@ -335,20 +369,30 @@ class OpenAIServer {
 
   void reap_finished_workers();
   void join_all_workers();
+  void stop_scheduler();
+  void scheduler_loop();
+  bool is_stop_tok(int32_t tok_id) const;
+  std::shared_ptr<const spec::VocabByteTrie> get_or_build_vocab_trie();
   void handle_client(uintptr_t sock_handle);
-  size_t compute_kv_prefix_lcp(std::span<const int32_t> prompt_ids,
-                               std::span<const uint64_t> req_img_hashes,
-                               std::span<const engine::MultimodalEmbedSpan> mm_spans) const;
-  bool execute_generation_locked(uintptr_t sock_handle,
-                                 std::string_view cors_origin,
+  size_t compute_slot_prefix_lcp(int slot_id,
                                  std::span<const int32_t> prompt_ids,
-                                 int max_tokens,
-                                 const spec::SpecConfig& scfg,
-                                 std::vector<uint64_t>&& req_img_hashes,
-                                 std::vector<vision::VisionEncodeResult>&& req_img_results,
-                                 const bool& sse_headers_sent,
-                                 const bool& client_disconnected,
-                                 spec::SpecResult& res_out);
+                                 std::span<const uint64_t> req_img_hashes,
+                                 std::span<const engine::MultimodalEmbedSpan> mm_spans) const;
+
+  struct SlotSnapshot {
+    int id = 0;
+    std::string state = "idle";  // "idle", "prefilling", "decoding", "solo"
+    uint64_t req_id = 0;
+    int seq_len = 0;
+    int n_decoded = 0;
+    int cached_tokens = 0;
+  };
+  struct SlotKvCache {
+    std::vector<int32_t> tokens;
+    std::vector<uint64_t> img_hashes;
+    std::vector<vision::VisionEncodeResult> img_results;
+    uint64_t last_used_seq = 0;
+  };
 
   engine::HybridDenseEngine& target_;
   engine::HybridDenseEngine* companion_drafter_ = nullptr;
@@ -363,13 +407,35 @@ class OpenAIServer {
   int32_t muse_eot_tok_id_ = -1;       // `<|eot|>` on Muse Glimmer
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
   int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+
+  std::mutex vocab_trie_mu_;
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
-  std::mutex engine_mu_;
-  std::vector<int32_t> cached_kv_tokens_;
-  std::vector<uint64_t> cached_img_hashes_;
-  std::vector<vision::VisionEncodeResult> cached_img_results_;
-  uint64_t req_seq_ = 0;
+  // Owned exclusively by `scheduler_thread_` (no concurrent GPU access):
+  std::vector<SlotKvCache> slot_caches_;
+  bool slot0_drafters_synced_ = false;
+
+  // Scheduler queue & live concurrency / Prometheus telemetry:
+  std::mutex sched_mu_;
+  std::condition_variable sched_cv_;
+  std::deque<std::shared_ptr<BatchRequest>> pending_queue_;
+  std::deque<std::shared_ptr<EmbeddingRequest>> pending_embed_queue_;
+  bool scheduler_stopped_ = false;
+  std::atomic<int> active_slot_count_{0};
+  std::atomic<int> pending_req_count_{0};
+  std::atomic<uint64_t> req_seq_{0};
+  std::atomic<uint64_t> total_requests_{0};
+  std::atomic<uint64_t> completed_requests_{0};
+  std::atomic<uint64_t> failed_requests_{0};
+  std::atomic<uint64_t> total_prompt_tokens_{0};
+  std::atomic<uint64_t> total_cached_prompt_tokens_{0};
+  std::atomic<uint64_t> total_generated_tokens_{0};
+  std::thread scheduler_thread_;
+
+  // Thread-safe `/slots` & `/metrics` snapshot refreshed by `scheduler_thread_`:
+  mutable std::mutex slots_snap_mu_;
+  std::vector<SlotSnapshot> slots_snap_;
+  engine::KvPoolStats kv_pool_snap_;
 
   std::mutex workers_mu_;
   std::vector<std::unique_ptr<WorkerSlot>> workers_;

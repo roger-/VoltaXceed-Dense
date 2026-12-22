@@ -1541,6 +1541,276 @@ __global__ void __launch_bounds__(256, 3) k_vtq_qp_tc_m16_sm70(
   }
 }
 
+template <int VTYPE>
+struct alignas(16) VtqQpTcM32Smem {
+  static constexpr int kChunkBlks = 4;                      // 4 * 128 = 512 cols/barrier (0 division on load!)
+  static constexpr int kTokStrideU4 = kChunkBlks * 16 + 1;  // 65 uint4 -> 0 bank conflicts on LDS.128!
+  vx::quant::vtq::VtqSmemCb cb;
+  uint4 x_u4[32][kTokStrideU4];  // 33.28 KiB -> 2 CTAs/SM = 67.6 KiB <= 96 KiB Volta SMEM (128 regs/thread, STACK:0!)
+  int is_last_split;
+};
+
+// Single-Pass High-Throughput `M = 17..32` (`NP = 4`) 256-Thread (`64` rows/CTA, `2 CTAs/SM = 16 warps/SM`, `STACK:0`)
+// Direct Register-Reuse Volta Quadpair `m8n8k4` Kernel:
+//   - Decodes each VTQ weight tile ONCE into FP16x2 `a0[8], a1[8]` and reuses it across ALL 4 token octets (`M = 17..32`)!
+//   - Eliminates both the `M >= 32` strip-unpack fallback AND `2 x M=16` double-weight-read micro-batching!
+template <int VTYPE, typename OutSegT, bool SPLIT_K = true, bool ALIGNED = true>
+__global__ void __launch_bounds__(256, 2) k_vtq_qp_tc_m32_sm70(
+    const uint8_t* __restrict__ weight_qp, int N, int K,
+    const __half* __restrict__ x_rot_qp_f16, int M,
+    OutSegT out_segs, bool accumulate,
+    int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
+  using namespace vx::quant::vtq;
+  static constexpr int BB = Traits<VTYPE>::kBlockBytes;
+  static constexpr int TB = Traits<VTYPE>::kTileBytes;
+  static constexpr int kChunkBlks = VtqQpTcM32Smem<VTYPE>::kChunkBlks;
+  __shared__ VtqQpTcM32Smem<VTYPE> sm;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int q = lane_quadpair(lane);
+  const int j = lane_row(lane);
+  const int ra = (lane & 1) + 4 * (lane >> 4);
+  const int rr = 4 * q + (lane & 1) + (lane & 16);
+
+  init_vtq_smem_cb(sm.cb, tid);
+  __syncthreads();
+
+  const int nb = K >> 7;
+  const int tile = static_cast<int>(blockIdx.x);
+  if (tile * 64 >= N) return;
+  const int full_rows = N & ~7;
+  (void)BB;
+  (void)full_rows;
+  const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+  const int b_start = SPLIT_K ? ((s * nb) / S) : 0;
+  const int b_end = SPLIT_K ? (((s + 1) * nb) / S) : nb;
+
+  const int row0 = tile * 64 + warp * 8;
+  float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc2[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  if (b_start < b_end) {
+    const bool fast_qp = ALIGNED ? (row0 < N) : (row0 + 8 <= full_rows);
+    const uint8_t* rg_base = fast_qp ? (weight_qp + static_cast<size_t>(row0 >> 3) * nb * TB) : nullptr;
+    const uint8_t* tail_base = (!ALIGNED && !fast_qp && row0 < N)
+                                   ? (weight_qp + static_cast<size_t>(full_rows >> 3) * nb * TB)
+                                   : nullptr;
+    (void)tail_base;
+
+    for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
+      const int chunk_blks = min(kChunkBlks, b_end - b0);
+      const int valid_u4 = chunk_blks * 16;
+
+      VtqQpRaw<VTYPE> r_cur, r_nxt;
+      if (fast_qp) {
+        vtq_qp_load_raw<VTYPE>(rg_base + static_cast<size_t>(b0) * TB, lane, j, r_cur);
+      }
+
+      // 8 warps x 4 tokens/warp = 32 tokens; 64 uint4/tok = 2 coalesced warp loads/tok (ZERO division!):
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int tok = warp * 4 + p;
+        const uint4* x_tok = reinterpret_cast<const uint4*>(
+            x_rot_qp_f16 + static_cast<size_t>(tok) * K + b0 * 128);
+        const bool tok_ok = (tok < M);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int ku4 = c * 32 + lane;
+          sm.x_u4[tok][ku4] = (tok_ok && ku4 < valid_u4) ? __ldg(x_tok + ku4) : make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      __syncthreads();
+
+      auto run_octet = [&](const uint4* xp, const uint32_t a0[8], const uint32_t a1[8],
+                           float sa, float sb, float acc[8]) {
+        float sub[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const uint4 xv = xp[u];
+          vtq_mma_m8n8k4(sub, a0[2 * u], a1[2 * u], xv.x, xv.y);
+          vtq_mma_m8n8k4(sub, a0[2 * u + 1], a1[2 * u + 1], xv.z, xv.w);
+        }
+        acc[0] = __fmaf_rn(sa, sub[0], acc[0]);
+        acc[1] = __fmaf_rn(sa, sub[1], acc[1]);
+        acc[2] = __fmaf_rn(sb, sub[2], acc[2]);
+        acc[3] = __fmaf_rn(sb, sub[3], acc[3]);
+        acc[4] = __fmaf_rn(sa, sub[4], acc[4]);
+        acc[5] = __fmaf_rn(sa, sub[5], acc[5]);
+        acc[6] = __fmaf_rn(sb, sub[6], acc[6]);
+        acc[7] = __fmaf_rn(sb, sub[7], acc[7]);
+      };
+
+      if (fast_qp) {
+        for (int bl = 0; bl < chunk_blks; ++bl) {
+          if (bl + 1 < chunk_blks) {
+            vtq_qp_load_raw<VTYPE>(rg_base + static_cast<size_t>(b0 + bl + 1) * TB, lane, j, r_nxt);
+          }
+          float d = 0.0f;
+          uint32_t mw[8];
+          vtq_qp_decode_raw_cb<VTYPE>(r_cur, sm.cb, d, mw);
+          const float sa = __shfl_sync(0xFFFFFFFFu, d, rr);
+          const float sb = __shfl_sync(0xFFFFFFFFu, d, rr + 2);
+          uint32_t a0[8], a1[8];
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            bytes4_to_half2x2_0x6000(mw[k], a0[k], a1[k]);
+          }
+          const int x_col = bl * 16 + q * 4;
+          run_octet(&sm.x_u4[j][x_col], a0, a1, sa, sb, acc0);
+          run_octet(&sm.x_u4[8 + j][x_col], a0, a1, sa, sb, acc1);
+          run_octet(&sm.x_u4[16 + j][x_col], a0, a1, sa, sb, acc2);
+          run_octet(&sm.x_u4[24 + j][x_col], a0, a1, sa, sb, acc3);
+          r_cur = r_nxt;
+        }
+      } else if constexpr (!ALIGNED) {
+        if (row0 < N) {
+          const int g_row = row0 + j;
+          for (int bl = 0; bl < chunk_blks; ++bl) {
+            const int b = b0 + bl;
+            float d = 0.0f;
+            uint32_t mw[8];
+            if (g_row < N) {
+              const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + b) * BB;
+              d = f16_to_f32(rd_u16_le(blk));
+              decode_slice_canonical<VTYPE>(blk + 2, q, mw);
+            } else {
+#pragma unroll
+              for (int z = 0; z < 8; ++z) mw[z] = 0x80808080u;
+            }
+            const float sa = __shfl_sync(0xFFFFFFFFu, d, rr);
+            const float sb = __shfl_sync(0xFFFFFFFFu, d, rr + 2);
+            uint32_t a0[8], a1[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              bytes4_to_half2x2_0x6000(mw[k], a0[k], a1[k]);
+            }
+            const int x_col = bl * 16 + q * 4;
+            run_octet(&sm.x_u4[j][x_col], a0, a1, sa, sb, acc0);
+            run_octet(&sm.x_u4[8 + j][x_col], a0, a1, sa, sb, acc1);
+            run_octet(&sm.x_u4[16 + j][x_col], a0, a1, sa, sb, acc2);
+            run_octet(&sm.x_u4[24 + j][x_col], a0, a1, sa, sb, acc3);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    acc0[i] += __shfl_xor_sync(0xFFFFFFFFu, acc0[i], 4);
+    acc0[i] += __shfl_xor_sync(0xFFFFFFFFu, acc0[i], 8);
+    acc1[i] += __shfl_xor_sync(0xFFFFFFFFu, acc1[i], 4);
+    acc1[i] += __shfl_xor_sync(0xFFFFFFFFu, acc1[i], 8);
+    acc2[i] += __shfl_xor_sync(0xFFFFFFFFu, acc2[i], 4);
+    acc2[i] += __shfl_xor_sync(0xFFFFFFFFu, acc2[i], 8);
+    acc3[i] += __shfl_xor_sync(0xFFFFFFFFu, acc3[i], 4);
+    acc3[i] += __shfl_xor_sync(0xFFFFFFFFu, acc3[i], 8);
+  }
+
+  if constexpr (!SPLIT_K) {
+    (void)S; (void)split_ws; (void)split_cnt;
+    if (q == 0) {
+      const int r_pair[2] = {row0 + ra, row0 + ra + 2};
+      const int c_base = (lane & 2);
+      auto store_row = [&](int r,
+                           float a00, float a01, float a04, float a05,
+                           float a10, float a11, float a14, float a15,
+                           float a20, float a21, float a24, float a25,
+                           float a30, float a31, float a34, float a35) {
+        if (r >= N) return;
+        float* p0 = nullptr;
+        int ldy = 0;
+        if (out_segs.nseg <= 1 || r < out_segs.end_row[0]) {
+          p0 = out_segs.y[0] + r;
+          ldy = out_segs.ldy[0];
+        } else if (r < out_segs.end_row[1]) {
+          p0 = out_segs.y[1] + (r - out_segs.end_row[0]);
+          ldy = out_segs.ldy[1];
+        } else if (r < out_segs.end_row[2]) {
+          p0 = out_segs.y[2] + (r - out_segs.end_row[1]);
+          ldy = out_segs.ldy[2];
+        } else {
+          p0 = out_segs.y[3] + (r - out_segs.end_row[2]);
+          ldy = out_segs.ldy[3];
+        }
+        auto wr = [&](int t, float v) {
+          if (t < M) {
+            float* dst = p0 + static_cast<size_t>(t) * ldy;
+            *dst = accumulate ? (*dst + v) : v;
+          }
+        };
+        wr(c_base + 0, a00); wr(c_base + 1, a01); wr(c_base + 4, a04); wr(c_base + 5, a05);
+        wr(8 + c_base + 0, a10); wr(8 + c_base + 1, a11); wr(8 + c_base + 4, a14); wr(8 + c_base + 5, a15);
+        wr(16 + c_base + 0, a20); wr(16 + c_base + 1, a21); wr(16 + c_base + 4, a24); wr(16 + c_base + 5, a25);
+        wr(24 + c_base + 0, a30); wr(24 + c_base + 1, a31); wr(24 + c_base + 4, a34); wr(24 + c_base + 5, a35);
+      };
+      store_row(r_pair[0],
+                acc0[0], acc0[1], acc0[4], acc0[5],
+                acc1[0], acc1[1], acc1[4], acc1[5],
+                acc2[0], acc2[1], acc2[4], acc2[5],
+                acc3[0], acc3[1], acc3[4], acc3[5]);
+      store_row(r_pair[1],
+                acc0[2], acc0[3], acc0[6], acc0[7],
+                acc1[2], acc1[3], acc1[6], acc1[7],
+                acc2[2], acc2[3], acc2[6], acc2[7],
+                acc3[2], acc3[3], acc3[6], acc3[7]);
+    }
+  } else {
+    if (q == 0) {
+      const int r0 = row0 + ra;
+      const int r2 = r0 + 2;
+      const int c0 = (lane & 2);
+      float* ws_base = split_ws + static_cast<size_t>(s) * 32 * N;
+      auto wr_ws = [&](int r, int t, float v) {
+        if (r < N && t < M) ws_base[static_cast<size_t>(t) * N + r] = v;
+      };
+      wr_ws(r0, c0 + 0, acc0[0]); wr_ws(r0, c0 + 1, acc0[1]); wr_ws(r0, c0 + 4, acc0[4]); wr_ws(r0, c0 + 5, acc0[5]);
+      wr_ws(r2, c0 + 0, acc0[2]); wr_ws(r2, c0 + 1, acc0[3]); wr_ws(r2, c0 + 4, acc0[6]); wr_ws(r2, c0 + 5, acc0[7]);
+      wr_ws(r0, 8 + c0 + 0, acc1[0]); wr_ws(r0, 8 + c0 + 1, acc1[1]); wr_ws(r0, 8 + c0 + 4, acc1[4]); wr_ws(r0, 8 + c0 + 5, acc1[5]);
+      wr_ws(r2, 8 + c0 + 0, acc1[2]); wr_ws(r2, 8 + c0 + 1, acc1[3]); wr_ws(r2, 8 + c0 + 4, acc1[6]); wr_ws(r2, 8 + c0 + 5, acc1[7]);
+      wr_ws(r0, 16 + c0 + 0, acc2[0]); wr_ws(r0, 16 + c0 + 1, acc2[1]); wr_ws(r0, 16 + c0 + 4, acc2[4]); wr_ws(r0, 16 + c0 + 5, acc2[5]);
+      wr_ws(r2, 16 + c0 + 0, acc2[2]); wr_ws(r2, 16 + c0 + 1, acc2[3]); wr_ws(r2, 16 + c0 + 4, acc2[6]); wr_ws(r2, 16 + c0 + 5, acc2[7]);
+      wr_ws(r0, 24 + c0 + 0, acc3[0]); wr_ws(r0, 24 + c0 + 1, acc3[1]); wr_ws(r0, 24 + c0 + 4, acc3[4]); wr_ws(r0, 24 + c0 + 5, acc3[5]);
+      wr_ws(r2, 24 + c0 + 0, acc3[2]); wr_ws(r2, 24 + c0 + 1, acc3[3]); wr_ws(r2, 24 + c0 + 4, acc3[6]); wr_ws(r2, 24 + c0 + 5, acc3[7]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence();
+      sm.is_last_split =
+          (atomicInc(&split_cnt[tile], static_cast<unsigned int>(S - 1)) == static_cast<unsigned int>(S - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sm.is_last_split) {
+      __threadfence();
+      const int tile_rows = min(64, N - tile * 64);
+      const int total_cells = M * tile_rows;
+      for (int e = tid; e < total_cells; e += 256) {
+        const int t = e / tile_rows;
+        const int r_loc = e - t * tile_rows;
+        const int g_row = tile * 64 + r_loc;
+        float sum = 0.0f;
+        for (int ks = 0; ks < S; ++ks) {
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * 32 + t) * N + g_row;
+#if defined(__CUDA_ARCH__)
+          float val;
+          asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
+          sum += val;
+#else
+          sum += *p_ws;
+#endif
+        }
+        float* dst = out_segs.ptr(t, g_row);
+        *dst = accumulate ? (*dst + sum) : sum;
+      }
+    }
+  }
+}
+
 // Coalesced 256B Full-Sector `VTQ-QP` / Canonical Strip-Unpacker -> FP16 `[n_rows, K]` in Quadpair `[q][z]` column order
 // (Fast `VtqSmemCb` + `0x6000` FP16x2 `__hmul2` -> `708+ GB/s`, `REG:53, STACK:0`!):
 template <int VTYPE>

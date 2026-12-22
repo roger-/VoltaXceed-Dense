@@ -338,8 +338,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.hw = hw;
   p.opts = opts;
   const int tp = std::max(1, opts.tp_world);
+  const int slots = std::clamp(opts.max_slots, 1, 32);
   p.tp_world = tp;
   p.tp_nvlink = (tp > 1) && opts.tp_nvlink;
+  p.max_slots = slots;
   p.layers.resize(m.n_layer);
 
   // 1. Strict physical GDDR6 WDDM safety margin (applied ONCE here on raw physical free VRAM; overrideable via --vram-margin-mb).
@@ -350,32 +352,40 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
 
-  // 2. Exact per-GPU KV Cache sizing (INT8 + FP16 per-head scale = ~1.03125 B/elem vs FP16 = 2.0 B/elem).
-  const double elem_bytes = opts.kv_fp8_or_q8 ? 1.03125 : 2.0;
-  uint64_t kv_opt = 0;
-  uint64_t kv_naive = 0;
+  // 2. Exact per-GPU KV Cache sizing (Q4-FWHT = 0.5156 B/elem, INT8 = 1.03125 B/elem, FP16 = 2.0 B/elem).
+  const double elem_bytes = opts.kv_q4_fwht ? 0.515625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
   const int ctx = std::max(64, opts.max_context);
+  const int global_pool_tokens = (opts.kv_pool_tokens > 0)
+                                     ? std::max(ctx, opts.kv_pool_tokens)
+                                     : (ctx * slots);
+  p.kv_pool_tokens = global_pool_tokens;
+  uint64_t kv_opt_total = 0;
+  uint64_t kv_naive_total = 0;
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
     const bool kv_sharded = (tp > 1) && (ls.n_head_kv >= tp) && (ls.n_head_kv % tp == 0);
     const int n_hkv_local = kv_sharded ? (ls.n_head_kv / tp) : ls.n_head_kv;
     const int kv_dim_local = n_hkv_local * ls.head_dim;
 
-    // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
-    kv_naive += static_cast<uint64_t>(ctx) * 2ull * kv_dim_local * 2ull;
+    // Naive baseline is always FP16 full-context (2 B * K + V on all layers x slots).
+    kv_naive_total += static_cast<uint64_t>(ctx) * static_cast<uint64_t>(slots) * 2ull * kv_dim_local * 2ull;
 
-    const int eff_tokens = ls.is_sliding
-                               ? std::min(ctx, ls.sliding_window + 512 + std::max(16, opts.spec_window_m) + 8)
-                               : ctx;
+    const uint64_t eff_tokens_total =
+        ls.is_sliding
+            ? (static_cast<uint64_t>(std::min(ctx, ls.sliding_window + 512 + std::max(16, opts.spec_window_m) + 8)) *
+               static_cast<uint64_t>(slots))
+            : static_cast<uint64_t>(global_pool_tokens);
     if (ls.k_eq_v && opts.unified_global_kv) {
       const int stored_dim_per_head = ls.head_dim + ls.rope_dim;
-      kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * n_hkv_local * stored_dim_per_head * elem_bytes));
+      kv_opt_total += static_cast<uint64_t>(
+          std::ceil(static_cast<double>(eff_tokens_total) * n_hkv_local * stored_dim_per_head * elem_bytes));
     } else {
-      kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * kv_dim_local * elem_bytes));
+      kv_opt_total += static_cast<uint64_t>(
+          std::ceil(static_cast<double>(eff_tokens_total) * 2.0 * kv_dim_local * elem_bytes));
     }
   }
-  p.kv_cache_vram_bytes = kv_opt;
-  p.naive_kv_cache_bytes = kv_naive;
+  p.kv_cache_vram_bytes = kv_opt_total;
+  p.naive_kv_cache_bytes = kv_naive_total;
 
   // Per-GPU sharded layer sizes under TP=tp (rank 0 upper bound):
   std::vector<uint64_t> eff_layer_attn_bytes(static_cast<size_t>(m.n_layer), 0);
@@ -788,10 +798,18 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
     out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
                        gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
   }
-  out += std::format("   - {} KV Cache (ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
-                     p.opts.kv_fp8_or_q8 ? "INT8" : "FP16", p.opts.max_context, mib(p.kv_cache_vram_bytes),
-                     gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
-                     gib(p.naive_kv_cache_bytes));
+  const char* kv_lbl = p.opts.kv_q4_fwht ? "Q4-FWHT" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16");
+  if (p.max_slots > 1) {
+    out += std::format("   - {} Paged KV (ctx={} x {} slots, pool={} tok) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                       kv_lbl, p.opts.max_context, p.max_slots, p.kv_pool_tokens, mib(p.kv_cache_vram_bytes),
+                       gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
+                       gib(p.naive_kv_cache_bytes));
+  } else {
+    out += std::format("   - {} KV Cache (ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                       kv_lbl, p.opts.max_context, mib(p.kv_cache_vram_bytes),
+                       gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
+                       gib(p.naive_kv_cache_bytes));
+  }
   out += std::format("   - Workspace + PingPong   : {:6.1f} MiB  (Exact 2-layer DMA ring: {:.1f} MiB)\n",
                      mib(p.workspace_vram_bytes), mib(p.dma_pingpong_vram_bytes));
   out += std::format("   - VRAM Drafter (M={:2d})    : {:6.1f} MiB\n",
@@ -831,6 +849,309 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                      (p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core" : "Double-Buffered H2D + Tensor Core");
   out += std::format("================================================================================\n");
   return out;
+}
+
+TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
+                                              const std::vector<GpuCandidate>& gpus,
+                                              const std::vector<GpuPairLink>& links,
+                                              const PlanOptions& base_opts,
+                                              uint64_t drafter_vram_tp1,
+                                              uint64_t drafter_vram_tp2,
+                                              bool allow_tp2) {
+  TopologySelection sel;
+  if (gpus.empty()) {
+    sel.devices = {0};
+    sel.tp_world = 1;
+    sel.link_label = "single-gpu";
+    sel.reason = "no probed GPUs; defaulting to device 0";
+    return sel;
+  }
+
+  auto make_env_single = [](const GpuCandidate& g) {
+    HardwareEnvelope e;
+    e.gpu_name = g.name;
+    e.cc_major = g.cc_major > 0 ? g.cc_major : 7;
+    e.cc_minor = g.cc_minor;
+    e.is_wddm = g.is_wddm;
+    e.vram_total_bytes = g.vram_total_bytes;
+    e.vram_free_bytes = g.vram_free_bytes > 0 ? g.vram_free_bytes : g.vram_total_bytes;
+    e.gddr_bw_gbs = g.hbm_bw_gbs > 10.0 ? g.hbm_bw_gbs : 320.0;
+    return e;
+  };
+
+  auto try_eval = [&](const HardwareEnvelope& env, int tp, bool nvlink, uint64_t df_vram,
+                      bool& out_full_vram, double& out_ffn_ratio, uint64_t& out_spare) -> bool {
+    PlanOptions o = base_opts;
+    o.tp_world = tp;
+    o.tp_nvlink = (tp > 1) && nvlink;
+    o.max_slots = std::max(1, base_opts.max_slots);
+    o.drafter_vram_bytes = df_vram;
+    o.tp_keep_full_head_on_rank0 = (tp > 1) && (df_vram > 0) && !nvlink && (drafter_vram_tp2 == 0);
+    try {
+      const auto sp = build_split_plan(model, env, o);
+      out_full_vram = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer);
+      out_ffn_ratio = sp.ffn_vram_ratio;
+      out_spare = (sp.usable_vram_budget > sp.total_vram_used_bytes)
+                      ? (sp.usable_vram_budget - sp.total_vram_used_bytes)
+                      : 0ull;
+      return true;
+    } catch (...) {
+      out_full_vram = false;
+      out_ffn_ratio = 0.0;
+      out_spare = 0ull;
+      return false;
+    }
+  };
+
+  // 1) Pick the best single GPU (most Full-VRAM fit -> highest free VRAM -> highest BW/CC).
+  size_t best_single_idx = 0;
+  bool best_single_full = false;
+  double best_single_ffn = -1.0;
+  uint64_t best_single_spare = 0;
+  double best_single_score = -1e18;
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    const auto env = make_env_single(gpus[i]);
+    bool full = false;
+    double ffn_r = 0.0;
+    uint64_t spare = 0;
+    const bool ok = try_eval(env, 1, false, drafter_vram_tp1, full, ffn_r, spare);
+    const double free_gib = static_cast<double>(env.vram_free_bytes) / 1073741824.0;
+    const double score = (ok ? 1e6 : 0.0) + (full ? 5e5 : 0.0) + ffn_r * 1e5 +
+                         free_gib * 100.0 + env.gddr_bw_gbs * 0.25 + env.cc_major * 20.0;
+    if (score > best_single_score) {
+      best_single_score = score;
+      best_single_idx = i;
+      best_single_full = full;
+      best_single_ffn = ffn_r;
+      best_single_spare = spare;
+    }
+  }
+
+  if (gpus.size() < 2 || !allow_tp2) {
+    const auto& g = gpus[best_single_idx];
+    sel.devices = {g.device_id};
+    sel.tp_world = 1;
+    sel.link_label = "single-gpu";
+    sel.reason = std::format("single GPU {} ({:.1f} GiB free, {:.0f}% FFN VRAM)",
+                             g.device_id, g.vram_free_bytes / 1073741824.0,
+                             std::max(0.0, best_single_ffn) * 100.0);
+    return sel;
+  }
+
+  auto find_link = [&](int a, int b) -> GpuPairLink {
+    for (const auto& lk : links) {
+      if ((lk.dev_a == a && lk.dev_b == b) || (lk.dev_a == b && lk.dev_b == a)) return lk;
+    }
+    GpuPairLink def;
+    def.dev_a = a;
+    def.dev_b = b;
+    return def;
+  };
+
+  // 2) Evaluate every candidate 2-GPU pair (preferring NVLink > PCIe P2P > Host-LL8, matching CC, max symmetric free VRAM).
+  bool have_valid_pair = false;
+  size_t best_a = 0, best_b = 1;
+  GpuPairLink best_link{};
+  uint64_t best_pair_spare = 0;
+  double best_pair_score = -1e18;
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    for (size_t j = i + 1; j < gpus.size(); ++j) {
+      const auto& ga = gpus[i];
+      const auto& gb = gpus[j];
+      const auto lk = find_link(ga.device_id, gb.device_id);
+      HardwareEnvelope env = make_env_single(ga);
+      const auto env_b = make_env_single(gb);
+      env.vram_total_bytes = std::min(env.vram_total_bytes, env_b.vram_total_bytes);
+      env.vram_free_bytes = std::min(env.vram_free_bytes, env_b.vram_free_bytes);
+      env.gddr_bw_gbs = std::min(env.gddr_bw_gbs, env_b.gddr_bw_gbs);
+
+      const uint64_t df_vram = (lk.p2p_supported && drafter_vram_tp2 > 0) ? drafter_vram_tp2 : drafter_vram_tp1;
+      bool full = false;
+      double ffn_r = 0.0;
+      uint64_t spare = 0;
+      if (!try_eval(env, 2, lk.nvlink_active, df_vram, full, ffn_r, spare) || !full) {
+        continue;
+      }
+
+      const double sym_free_gib = static_cast<double>(env.vram_free_bytes) / 1073741824.0;
+      const double link_bonus = lk.nvlink_active ? 1e6
+                              : (lk.p2p_supported ? (4e5 + lk.p2p_bi_gbs * 1000.0) : 0.0);
+      const double arch_bonus = (ga.cc_major == gb.cc_major) ? 5e4 : 0.0;
+      const double sym_ratio = static_cast<double>(std::min(ga.vram_total_bytes, gb.vram_total_bytes)) /
+                               static_cast<double>(std::max<uint64_t>(1ull, std::max(ga.vram_total_bytes, gb.vram_total_bytes)));
+      const double score = link_bonus + arch_bonus + sym_free_gib * 500.0 + sym_ratio * 2e4 + env.gddr_bw_gbs;
+      if (!have_valid_pair || score > best_pair_score) {
+        have_valid_pair = true;
+        best_pair_score = score;
+        best_a = i;
+        best_b = j;
+        best_link = lk;
+        best_pair_spare = spare;
+      }
+    }
+  }
+
+  // 3) Choose 2-GPU TP=2 vs Best 1-GPU:
+  //    - Model does NOT fit 100% Full-VRAM on best 1-GPU, and DOES fit on best 2-GPU pair -> ALWAYS pick TP=2!
+  //    - Active NVLink P2P pair -> ALWAYS pick TP=2 (doubles HBM2 BW + doubles KV/DFlash capacity)!
+  //    - Fast PCIe P2P pair (>= 18 GB/s bi or PIX switch) when 1-GPU has < 2.5 GiB spare VRAM (tight for batching/DFlash) -> pick TP=2!
+  //    - Non-P2P (Host-LL8) when 1-GPU ALREADY fits 100% Full-VRAM -> stay on 1-GPU (avoids cross-PCIe Host-LL8 penalty)!
+  const bool fast_pcie_p2p =
+      best_link.p2p_supported && (best_link.p2p_bi_gbs >= 18.0 || best_link.topo == vx::probe::PairTopo::Pix);
+  const bool single_tight = (best_single_spare < (2560ull * 1024 * 1024));
+  const bool prefer_tp2 = have_valid_pair &&
+                          (!best_single_full || best_link.nvlink_active || (fast_pcie_p2p && single_tight));
+
+  if (prefer_tp2) {
+    const auto& ga = gpus[best_a];
+    const auto& gb = gpus[best_b];
+    sel.devices = {ga.device_id, gb.device_id};
+    sel.tp_world = 2;
+    sel.tp_p2p = best_link.p2p_supported;
+    sel.tp_nvlink = best_link.nvlink_active;
+    sel.link_label = best_link.nvlink_active
+                         ? "NVLink-P2P"
+                         : (best_link.p2p_supported ? "PCIe-P2P" : "PCIe-Host-LL8");
+    const uint64_t sym_free = std::min(ga.vram_free_bytes, gb.vram_free_bytes);
+    sel.reason = std::format("2x TP=2 ({},{}) via {} ({:.1f} GiB/GPU sym free, {:.1f} GiB/GPU spare)",
+                             ga.device_id, gb.device_id, sel.link_label,
+                             sym_free / 1073741824.0, best_pair_spare / 1073741824.0);
+    return sel;
+  }
+
+  const auto& g = gpus[best_single_idx];
+  sel.devices = {g.device_id};
+  sel.tp_world = 1;
+  sel.link_label = "single-gpu";
+  sel.reason = have_valid_pair
+                   ? std::format("1x GPU {} ({:.1f} GiB free, {:.1f} GiB spare; skipped non-NVLink TP=2)",
+                                 g.device_id, g.vram_free_bytes / 1073741824.0, best_single_spare / 1073741824.0)
+                   : std::format("1x GPU {} ({:.1f} GiB free, {:.0f}% FFN VRAM; TP=2 Full-VRAM infeasible)",
+                                 g.device_id, g.vram_free_bytes / 1073741824.0, std::max(0.0, best_single_ffn) * 100.0);
+  return sel;
+}
+
+ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& model,
+                                                const HardwareEnvelope& hw,
+                                                const PlanOptions& base_opts,
+                                                int requested_max_slots,
+                                                int requested_dflash_slots,
+                                                bool has_dflash,
+                                                uint64_t dflash_base_vram_bytes,
+                                                uint64_t dflash_kv_per_slot_bytes,
+                                                bool tp_p2p_active) {
+  ServingTopologyPlan tp_plan;
+  tp_plan.tp_world = std::max(1, base_opts.tp_world);
+  tp_plan.tp_p2p = (tp_plan.tp_world > 1) && tp_p2p_active;
+  tp_plan.tp_nvlink = (tp_plan.tp_world > 1) && base_opts.tp_nvlink && tp_p2p_active;
+
+  // Baseline single-slot plan (guarantees we NEVER sacrifice FFN VRAM residency when auto-sizing batch/DFlash slots!).
+  PlanOptions o1 = base_opts;
+  o1.max_slots = 1;
+  o1.drafter_vram_bytes = has_dflash ? (dflash_base_vram_bytes + dflash_kv_per_slot_bytes) : base_opts.drafter_vram_bytes;
+  const auto sp1 = build_split_plan(model, hw, o1);
+  const bool full_vram = (sp1.ffn_vram_ratio >= 0.999 && sp1.attn_layers_in_vram == model.n_layer);
+
+  // Batch verify M_cap:
+  //  - Full-VRAM Volta sm_70 (`k_vtq_qp_tc_m32_sm70`) & Ampere+ sm_80+ (`IMMA`): M_cap = 32!
+  //  - CPU/DMA Hybrid offload (PCIe-bound): M_cap = 16 (keeps hybrid step latency tight).
+  tp_plan.batch_spec_m_cap = (full_vram && hw.cc_major >= 7) ? 32 : 16;
+
+  // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio`):
+  if (requested_max_slots > 0) {
+    tp_plan.max_slots = std::clamp(requested_max_slots, 1, 32);
+  } else {
+    const std::vector<int> cands = base_opts.kv_q4_fwht ? std::vector<int>{32, 16, 8, 4, 2, 1}
+                                                        : std::vector<int>{16, 8, 4, 2, 1};
+    tp_plan.max_slots = 1;
+    for (int cand : cands) {
+      if (cand == 1) { tp_plan.max_slots = 1; break; }
+      PlanOptions oc = o1;
+      oc.max_slots = cand;
+      try {
+        const auto spc = build_split_plan(model, hw, oc);
+        if (spc.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3) {
+          tp_plan.max_slots = cand;
+          break;
+        }
+      } catch (...) {
+      }
+    }
+  }
+
+  // Check whether switching to Q4-FWHT KV would unlock higher concurrency on tight cards:
+  if (!base_opts.kv_q4_fwht && tp_plan.max_slots < 16 && requested_max_slots == 0) {
+    PlanOptions oq4 = o1;
+    oq4.kv_q4_fwht = true;
+    oq4.kv_fp8_or_q8 = false;
+    oq4.max_slots = std::min(32, std::max(8, tp_plan.max_slots * 2));
+    try {
+      const auto spq4 = build_split_plan(model, hw, oq4);
+      if (spq4.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3) {
+        tp_plan.prefer_q4_kv_hint = true;
+      }
+    } catch (...) {
+    }
+  }
+
+  // 2) Resolve `dflash_slots` (`1 .. min(max_slots, 16)`) strictly from spare VRAM AFTER target KV + weights + 256 MiB reserve!
+  if (!has_dflash || requested_dflash_slots < 0) {
+    tp_plan.dflash_slots = 0;
+  } else if (requested_dflash_slots > 0) {
+    tp_plan.dflash_slots = std::clamp(requested_dflash_slots, 1, std::min(tp_plan.max_slots, 16));
+  } else {
+    const int max_df_cap = std::min(tp_plan.max_slots, tp_plan.batch_spec_m_cap / 2);  // Up to 16 when M_cap=32!
+    tp_plan.dflash_slots = 1;
+    constexpr uint64_t kHeadroomGuardBytes = 256ull * 1024 * 1024;
+    if (max_df_cap >= 2 && dflash_kv_per_slot_bytes > 0) {
+      for (int cand = max_df_cap; cand >= 2; --cand) {
+        PlanOptions od = base_opts;
+        od.max_slots = tp_plan.max_slots;
+        od.drafter_vram_bytes = dflash_base_vram_bytes +
+                                static_cast<uint64_t>(cand) * dflash_kv_per_slot_bytes +
+                                kHeadroomGuardBytes;
+        try {
+          const auto spd = build_split_plan(model, hw, od);
+          if (spd.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 && spd.drafter_vram_bytes >= od.drafter_vram_bytes) {
+            tp_plan.dflash_slots = cand;
+            break;
+          }
+        } catch (...) {
+        }
+      }
+    }
+  }
+
+  tp_plan.use_batched_spec = (tp_plan.max_slots >= 2) && (tp_plan.batch_spec_m_cap >= 4);
+  const char* link_str = (tp_plan.tp_world == 1)
+                             ? "1x-GPU"
+                             : (tp_plan.tp_nvlink ? "2x-NVLink-P2P"
+                                                  : (tp_plan.tp_p2p ? "2x-PCIe-P2P" : "2x-Host-LL8"));
+  tp_plan.summary = std::format(
+      "{} (sm_{}{}, {:.1f} GiB/GPU usable) -> max_slots={}, dflash_slots={}, M_cap={}, batch_spec={}",
+      link_str, hw.cc_major, hw.cc_minor, sp1.usable_vram_budget / 1073741824.0,
+      tp_plan.max_slots, tp_plan.dflash_slots, tp_plan.batch_spec_m_cap,
+      (tp_plan.dflash_slots >= 2) ? "DFlash2+Suffix" : "Suffix");
+  return tp_plan;
+}
+
+int choose_batch_spec_window(int active_batch_size,
+                             const ServingTopologyPlan& topo,
+                             int drafter_block_size,
+                             bool slot_has_dflash,
+                             bool slot_has_suffix_hit) {
+  if (!topo.use_batched_spec || active_batch_size < 2) return 1;
+  const int m_cap = std::max(2, topo.batch_spec_m_cap);
+  const int k_budget = m_cap / active_batch_size;
+  if (k_budget < 2) return 1;  // e.g. B = 17..32 at M_cap = 32 -> pure single-pass m32 AR!
+  if (slot_has_dflash && active_batch_size <= topo.dflash_slots) {
+    const int blk_cap = std::max(2, drafter_block_size);
+    return std::clamp(k_budget, 2, blk_cap);
+  }
+  if (slot_has_suffix_hit) {
+    return std::clamp(k_budget, 2, 4);
+  }
+  return 1;
 }
 
 }  // namespace axd::plan

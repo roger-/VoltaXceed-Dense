@@ -94,11 +94,12 @@ add_library(vxdhost STATIC
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
   src/ref/dense_ref.cpp
+  src/lora/lora_adapter.cpp
   src/vision/vision_image.cpp
 )
 target_include_directories(vxdhost PUBLIC src third_party)
 if(WIN32)
-  target_link_libraries(vxdhost PUBLIC synchronization ws2_32 shell32)
+  target_link_libraries(vxdhost PUBLIC synchronization ws2_32 shell32 winhttp)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(vxdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
