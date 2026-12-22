@@ -5337,12 +5337,13 @@ void OpenAIServer::scheduler_loop() {
 
       // Synchronize Multi-Slot DFlash-2 KV cache with attached target KV prefix (O(1) truncate or <0.1 ms D2D copy!).
       if (dflash_drafter_ && best_slot < df_max_slots) {
+        const int first_draft_pos = static_cast<int>(prompt_ids.size());
         if (attached_lcp == 0) {
           dflash_drafter_->reset_kv_slot(best_slot);
           slot_has_df_sync = true;
           init_df_len = 0;
         } else if (!used_cross_slot_share && prev_best_df_len >= static_cast<int>(attached_lcp) &&
-                   dflash_drafter_->committed_len_slot(best_slot) >= static_cast<int>(attached_lcp)) {
+                   dflash_drafter_->can_reuse_kv_prefix_slot(best_slot, static_cast<int>(attached_lcp), first_draft_pos)) {
           dflash_drafter_->truncate_kv_slot(best_slot, static_cast<int>(attached_lcp));
           slot_has_df_sync = true;
           init_df_len = static_cast<int>(attached_lcp);
@@ -5357,8 +5358,8 @@ void OpenAIServer::scheduler_loop() {
             }
           }
           if (donor_df_len >= static_cast<int>(attached_lcp) &&
-              dflash_drafter_->committed_len_slot(chosen_donor_slot) >= static_cast<int>(attached_lcp)) {
-            dflash_drafter_->copy_kv_prefix_slot(best_slot, chosen_donor_slot, static_cast<int>(attached_lcp));
+              dflash_drafter_->can_reuse_kv_prefix_slot(chosen_donor_slot, static_cast<int>(attached_lcp), first_draft_pos) &&
+              dflash_drafter_->copy_kv_prefix_slot(best_slot, chosen_donor_slot, static_cast<int>(attached_lcp), first_draft_pos)) {
             slot_has_df_sync = true;
             init_df_len = static_cast<int>(attached_lcp);
           } else {

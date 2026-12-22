@@ -1033,7 +1033,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
       cfg.reuse_prefix_len < static_cast<int>(prompt.size()) &&
       target.can_reuse_kv_prefix(cfg.reuse_prefix_len) &&
       (!companion_drafter || companion_drafter->can_reuse_kv_prefix(cfg.reuse_prefix_len)) &&
-      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cfg.reuse_prefix_len))) {
+      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cfg.reuse_prefix_len, static_cast<int>(prompt.size())))) {
     reuse_n = cfg.reuse_prefix_len;
     target.truncate_kv(reuse_n);
     if (companion_drafter) companion_drafter->truncate_kv(reuse_n);

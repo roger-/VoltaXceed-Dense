@@ -1859,11 +1859,9 @@ struct HybridDenseEngine::Tp2Impl::State {
           const auto dr = kv_pool.fill_dirty_slot_page_table(s, host_row, page_table_stride);
           if (dr.hi > dr.lo) {
             pt_dirty_ranges.emplace_back(s, dr);
-            kv_pool.clear_dirty_slot(s);
           }
         }
       }
-      page_table_dirty = false;
     }
 
     exec->run_both([&](int r) {
@@ -2554,6 +2552,18 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
       }
     });
+
+    // Clear dirty page-table state ONLY after both GPU ranks successfully queued their H2D syncs
+    // (preserving dirty ranges / forcing full sync on any exception inside `run_both()`).
+    if (need_pt_sync) {
+      if (!pt_full_sync) {
+        for (const auto& [s, dr] : pt_dirty_ranges) {
+          (void)dr;
+          kv_pool.clear_dirty_slot(s);
+        }
+      }
+      page_table_dirty = false;
+    }
 
     if (fetch.sync) {
       check_and_handle_timeout("forward_body");
