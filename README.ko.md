@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/release-v0.1.4-2563EB.svg" alt="Release v0.1.4" /></a>
+  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.6"><img src="https://img.shields.io/badge/release-v0.1.6-2563EB.svg" alt="Release v0.1.6" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
   <a href="#멀티-gpu-tp2--tp4-극한-콜렉티브-및-6-토폴로지-실측-벤치마크-v016"><img src="https://img.shields.io/badge/TP%3D4%20NVLink-4x%20V100%20%7C%20739%20Solo%20%C2%B7%201093%20C%3D16%20tok%2Fs-16A34A.svg" alt="4x V100 NVLink TP=4" /></a>
   <a href="#허깅페이스-vtq-모델-다운로드"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#멀티모달-비전-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-14%2F14%20Host%20%7C%2040%2F40%201--GPU%20%C2%B7%2051%2F51%20TP%3D2%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-15%2F15%20Host%20%7C%201--GPU%20%C2%B7%20TP%3D2%2F4%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
 **VoltaXceed-Dense (`vxd`)**는 **1× / 2× / 4× NVIDIA Tesla V100 (`sm_70`, 16 GB / 32 GB)** 환경의 **NVLink, PCIe P2P(`PIX`), 비-P2P PCIe(`NODE`/Host)** 전 토폴로지(`TP=1/2/4`)를 지원하는 네이티브 C++20/CUDA 추론·연속 배칭 서빙 엔진입니다.
@@ -75,13 +75,13 @@
 
 ## 빠른 시작
 
-### 1. 프리빌드 릴리즈 (`v0.1.4` Linux `sm_70`) 또는 소스 빌드
+### 1. 프리빌드 릴리즈 (`v0.1.6` Linux `sm_70`) 또는 소스 빌드
 
 ```bash
 # 방법 A: Linux x86_64 Volta sm_70 프리빌드 바이너리 (CUDA 12.x)
 curl -LO \
-  https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.4/voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
+  https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.6/voltaxceed-dense-v0.1.6-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.6-linux-x86_64-sm70.tar.gz
 export VXD=./vxd
 
 # 방법 B: 소스 빌드 (CUDA 12.8 / 12.9, -Werror 경고 0)
@@ -89,7 +89,7 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# 무결성 검증: CUDA 호스트 테스트 14/14 & 단일 GPU · TP=2 · TP=4 전 토폴로지 kcheck 0 failures
+# 무결성 검증: CUDA 호스트 테스트 15/15 & 단일 GPU · TP=2 · TP=4 전 토폴로지 kcheck 0 failures
 ./build-sm70/vxd-host-tests
 "$VXD" kcheck --device 0                         # 단일 GPU (40/40)
 "$VXD" kcheck --devices 0,1                      # 듀얼 GPU TP=2 (NVLink / PCIe P2P / Host)

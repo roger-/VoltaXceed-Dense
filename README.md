@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/release-v0.1.4-2563EB.svg" alt="Release v0.1.4" /></a>
+  <a href="https://github.com/wjsghk7664/VoltaXceed-Dense/releases/tag/v0.1.6"><img src="https://img.shields.io/badge/release-v0.1.6-2563EB.svg" alt="Release v0.1.6" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20%7C%20Ampere%20sm__86-0D9488.svg" alt="CUDA sm_70 | sm_86" /></a>
   <a href="#multi-gpu-tp2--tp4-extreme-collectives--6-topology-benchmarks-v016"><img src="https://img.shields.io/badge/TP%3D4%20NVLink-4x%20V100%20%7C%20739%20Solo%20%C2%B7%201093%20C%3D16%20tok%2Fs-16A34A.svg" alt="4x V100 NVLink TP=4" /></a>
   <a href="#pre-quantized-vtq-models-on-huggingface"><img src="https://img.shields.io/badge/HuggingFace-VTQ%203.6%20%7C%204.1%20%7C%205.1%20bpw-F59E0B.svg" alt="HF VTQ" /></a>
   <a href="#multimodal-vision-auto-tier-vramram"><img src="https://img.shields.io/badge/Vision-50L%20Auto--Tier%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-14%2F14%20Host%20%7C%2040%2F40%201--GPU%20%C2%B7%2051%2F51%20TP%3D2%20kcheck-059669.svg" alt="Tests" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-15%2F15%20Host%20%7C%201--GPU%20%C2%B7%20TP%3D2%2F4%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
 **VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference and continuous-batching serving engine for **1× / 2× / 4× NVIDIA Tesla V100 (`sm_70`, 16 GB / 32 GB)** across **NVLink, PCIe P2P (`PIX`), and non-P2P PCIe (`NODE`/Host)** topologies (`TP=1/2/4`).
@@ -75,13 +75,13 @@ Each repository bundles the `Muse-Glimmer-1.5-30B` **`VTQ`** main GGUF alongside
 
 ## Quick Start
 
-### 1. Download Prebuilt Release (`v0.1.4` Linux `sm_70`) or Build from Source
+### 1. Download Prebuilt Release (`v0.1.6` Linux `sm_70`) or Build from Source
 
 ```bash
 # Option A: Prebuilt Linux x86_64 Volta sm_70 binaries (CUDA 12.x)
 curl -LO \
-  https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.4/voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
-tar -xzf voltaxceed-dense-v0.1.4-linux-x86_64-sm70.tar.gz
+  https://github.com/wjsghk7664/VoltaXceed-Dense/releases/download/v0.1.6/voltaxceed-dense-v0.1.6-linux-x86_64-sm70.tar.gz
+tar -xzf voltaxceed-dense-v0.1.6-linux-x86_64-sm70.tar.gz
 export VXD=./vxd
 
 # Option B: Build from source (CUDA 12.8 / 12.9, -Werror clean)
@@ -89,7 +89,7 @@ cmake -B build-sm70 -DCMAKE_BUILD_TYPE=Release -DVXD_CUDA_ARCH=70-real -DVXD_WER
 cmake --build build-sm70 -j
 export VXD=./build-sm70/vxd
 
-# Verify: 14/14 CUDA Host Tests & 0-failure GPU Kernel Checks across 1-GPU, TP=2, and TP=4 topologies
+# Verify: 15/15 CUDA Host Tests & 0-failure GPU Kernel Checks across 1-GPU, TP=2, and TP=4 topologies
 ./build-sm70/vxd-host-tests
 "$VXD" kcheck --device 0                         # Single GPU (40/40)
 "$VXD" kcheck --devices 0,1                      # Dual-GPU TP=2 (NVLink / PCIe P2P / Host)
