@@ -2726,6 +2726,47 @@ void test_gpu_topology_and_batched_spec_planner() {
     const auto sp_final = axd::plan::build_split_plan(muse_vtq4, tight_env, final_po);
     AXD_EXPECT(sp_final.ffn_vram_ratio >= 0.999,
                "Auto max_slots with explicit dflash_slots always yields a feasible final build_split_plan");
+
+    // Case F (PR #5 R3 P1 regression): `--spec-m 1` + loaded file drafter (DFlash or Companion) preserves
+    // full auto `max_slots` capacity AND reserves loaded drafter VRAM consistently in `build_split_plan`!
+    {
+      const auto v100 = axd::plan::make_preset_card("v100-16g");
+      axd::plan::PlanOptions po2_m1 = po;
+      po2_m1.tp_world = 2;
+      po2_m1.tp_nvlink = true;
+      po2_m1.spec_window_m = 1;
+      po2_m1.drafter_loaded = true;
+      const auto sp_m1_df = axd::plan::build_serving_topology_plan(
+          muse_vtq4, v100, po2_m1, /*requested_max_slots=*/0, /*requested_dflash_slots=*/0,
+          /*has_dflash=*/true, 960 * kMiB, 80 * kMiB, /*tp_p2p_active=*/true);
+      AXD_EXPECT(sp_m1_df.max_slots == 16 && sp_m1_df.dflash_slots >= 8,
+                 "--spec-m 1 with loaded DFlash preserves full 16-slot auto serving capacity (never collapses to 1)");
+
+      axd::plan::PlanOptions fin_m1 = po2_m1;
+      fin_m1.max_slots = sp_m1_df.max_slots;
+      fin_m1.drafter_vram_bytes = 960 * kMiB + static_cast<uint64_t>(sp_m1_df.dflash_slots) * 80 * kMiB;
+      const auto bp_m1 = axd::plan::build_split_plan(muse_vtq4, v100, fin_m1);
+      AXD_EXPECT(bp_m1.drafter_vram_bytes == fin_m1.drafter_vram_bytes && bp_m1.ffn_vram_ratio >= 0.999,
+                 "build_split_plan honors drafter_loaded VRAM reserve even when spec_window_m == 1");
+
+      // Also verify Companion (`has_dflash=false`, `drafter_loaded=true`) with `--spec-m 1`:
+      axd::plan::PlanOptions po2_comp = po2_m1;
+      po2_comp.drafter_vram_bytes = 871 * kMiB;
+      const auto sp_m1_comp = axd::plan::build_serving_topology_plan(
+          muse_vtq4, v100, po2_comp, /*requested_max_slots=*/0, /*requested_dflash_slots=*/0,
+          /*has_dflash=*/false, 0, 0, /*tp_p2p_active=*/true);
+      AXD_EXPECT(sp_m1_comp.max_slots == 16,
+                 "--spec-m 1 with loaded Companion preserves full 16-slot auto serving capacity");
+
+      // And verify unloaded default (`drafter_loaded=false`, `spec_window_m=1`) still zeroes default drafter reserve:
+      axd::plan::PlanOptions po_unloaded = po;
+      po_unloaded.spec_window_m = 1;
+      po_unloaded.drafter_loaded = false;
+      po_unloaded.drafter_vram_bytes = 1380 * kMiB;
+      const auto bp_unloaded = axd::plan::build_split_plan(muse_vtq4, v100, po_unloaded);
+      AXD_EXPECT(bp_unloaded.drafter_vram_bytes == 0,
+                 "Unloaded drafter with spec_window_m == 1 (e.g. vxd plan --spec-m 1) keeps 0 drafter reserve");
+    }
   }
 
   std::printf(" [PASS] GPU Topology Auto-Selector, ServingTopologyPlan & PagedKvPool Spec-Truncate\n");

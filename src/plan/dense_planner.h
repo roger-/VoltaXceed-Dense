@@ -42,6 +42,7 @@ struct PlanOptions {
   bool kv_q4_fwht = false;               // 4-bit FWHT-128 KV (`--kv-q4`): ~49% smaller KV VRAM than INT8 (~74% vs FP16)!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
+  bool drafter_loaded = false;                         // True when a file drafter (DFlash/Companion) is loaded in VRAM regardless of spec_window_m
   uint64_t mmproj_vram_bytes = 0;                      // Mandatory pre-FFN Vision Encoder VRAM reserve
   uint64_t mmproj_optional_vram_bytes = 0;             // Optional Vision Encoder VRAM claimed from spare VRAM AFTER text FFN
   uint64_t mmproj_offload_activation_bytes = 0;        // Extra transient vision activation headroom reserved before FFN when text already offloads

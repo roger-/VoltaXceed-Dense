@@ -399,7 +399,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     eff_bytes_attn_total += eff_layer_attn_bytes[static_cast<size_t>(l)];
     eff_bytes_ffn_total += eff_layer_ffn_bytes[static_cast<size_t>(l)];
   }
-  p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
+  // Reserve VRAM whenever speculative decoding is enabled OR an external file drafter is actually loaded in VRAM.
+  p.drafter_vram_bytes = (opts.spec_window_m > 1 || opts.drafter_loaded) ? opts.drafter_vram_bytes : 0;
   // Under TP>1, LM head is vocab-sharded across TP ranks unless Rank 0 explicitly retains the full head
   // (e.g. single-GPU DFlash sharing Rank 0's output head when DFlash itself is not TP2-sharded).
   const uint64_t eff_bytes_head =
@@ -965,6 +966,12 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       break;
   }
 
+  const bool force_drafter_reserve =
+      (drafter_kind == DrafterTopologyKind::Companion ||
+       drafter_kind == DrafterTopologyKind::DFlashTp1 ||
+       drafter_kind == DrafterTopologyKind::DFlashTp2 ||
+       (drafter_kind == DrafterTopologyKind::AutoLegacy && (drafter_vram_tp1 > 0 || drafter_vram_tp2 > 0)));
+
   auto try_eval = [&](const HardwareEnvelope& env, int tp, bool nvlink, uint64_t df_vram,
                       bool keep_full_head_rank0,
                       bool& out_full_vram, double& out_ffn_ratio, uint64_t& out_spare) -> bool {
@@ -973,6 +980,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     o.tp_nvlink = (tp > 1) && nvlink;
     o.max_slots = std::max(1, base_opts.max_slots);
     o.drafter_vram_bytes = df_vram;
+    o.drafter_loaded = base_opts.drafter_loaded || (force_drafter_reserve && df_vram > 0);
     if (tp > 1 && lora_vram_tp2 > 0) o.lora_vram_bytes = lora_vram_tp2;
     o.tp_keep_full_head_on_rank0 = (tp > 1) && keep_full_head_rank0;
     try {
@@ -1147,6 +1155,7 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
   PlanOptions o1 = base_opts;
   o1.max_slots = 1;
   o1.drafter_vram_bytes = has_dflash ? (dflash_base_vram_bytes + dflash_kv_per_slot_bytes) : base_opts.drafter_vram_bytes;
+  o1.drafter_loaded = base_opts.drafter_loaded || has_dflash;
   const auto sp1 = build_split_plan(model, hw, o1);
   const bool full_vram = (sp1.ffn_vram_ratio >= 0.999 && sp1.attn_layers_in_vram == model.n_layer);
 
@@ -1170,10 +1179,11 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
         const int df_c = std::clamp(requested_dflash_slots, 1, std::min(cand, 16));
         oc.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(df_c) * dflash_kv_per_slot_bytes;
       }
+      const uint64_t expected_df_vram = (oc.spec_window_m > 1 || oc.drafter_loaded) ? oc.drafter_vram_bytes : 0ull;
       try {
         const auto spc = build_split_plan(model, hw, oc);
         if (spc.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
-            (oc.drafter_vram_bytes == 0 || spc.drafter_vram_bytes >= oc.drafter_vram_bytes)) {
+            spc.drafter_vram_bytes >= expected_df_vram) {
           tp_plan.max_slots = cand;
           break;
         }
@@ -1188,9 +1198,15 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
     oq4.kv_q4_fwht = true;
     oq4.kv_fp8_or_q8 = false;
     oq4.max_slots = std::min(32, std::max(8, tp_plan.max_slots * 2));
+    if (has_dflash && requested_dflash_slots > 0 && dflash_kv_per_slot_bytes > 0) {
+      const int df_c = std::clamp(requested_dflash_slots, 1, std::min(oq4.max_slots, 16));
+      oq4.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(df_c) * dflash_kv_per_slot_bytes;
+    }
+    const uint64_t expected_q4_df = (oq4.spec_window_m > 1 || oq4.drafter_loaded) ? oq4.drafter_vram_bytes : 0ull;
     try {
       const auto spq4 = build_split_plan(model, hw, oq4);
-      if (spq4.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3) {
+      if (spq4.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
+          spq4.drafter_vram_bytes >= expected_q4_df) {
         tp_plan.prefer_q4_kv_hint = true;
       }
     } catch (...) {
@@ -1210,6 +1226,7 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
       for (int cand = max_df_cap; cand >= 2; --cand) {
         PlanOptions od = base_opts;
         od.max_slots = tp_plan.max_slots;
+        od.drafter_loaded = true;
         od.drafter_vram_bytes = dflash_base_vram_bytes +
                                 static_cast<uint64_t>(cand) * dflash_kv_per_slot_bytes +
                                 kHeadroomGuardBytes;

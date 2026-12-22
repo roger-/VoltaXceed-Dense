@@ -1653,6 +1653,7 @@ int cmd_run(int argc, char** argv) {
 
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
+  popts.drafter_loaded = use_companion;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
@@ -2628,6 +2629,7 @@ int cmd_serve(int argc, char** argv) {
 
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
+  popts.drafter_loaded = use_companion;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
@@ -2856,6 +2858,7 @@ int cmd_chat(int argc, char** argv) {
 
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
+  popts.drafter_loaded = (comp.draft_mf != nullptr);
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
