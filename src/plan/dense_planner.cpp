@@ -379,14 +379,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
         ls.is_sliding
             ? (static_cast<uint64_t>(swa_alloc_toks) * static_cast<uint64_t>(slots))
             : static_cast<uint64_t>(global_pool_tokens);
-    if (ls.k_eq_v && opts.unified_global_kv) {
-      const int stored_dim_per_head = ls.head_dim + ls.rope_dim;
-      kv_opt_total += static_cast<uint64_t>(
-          std::ceil(static_cast<double>(eff_tokens_total) * n_hkv_local * stored_dim_per_head * elem_bytes));
-    } else {
-      kv_opt_total += static_cast<uint64_t>(
-          std::ceil(static_cast<double>(eff_tokens_total) * 2.0 * kv_dim_local * elem_bytes));
-    }
+    // Both `HybridDenseEngine` and `Tp2DenseEngine` allocate separate `d_k_cache` and `d_v_cache` buffers
+    // (`2 * kv_dim_local`) even on `k_eq_v` layers (Gemma-4 applies weighted k_norm + RoPE to K and weightless
+    // v_norm without RoPE to V, so cached K and V tensors differ). Match exact GPU VRAM allocation here.
+    kv_opt_total += static_cast<uint64_t>(
+        std::ceil(static_cast<double>(eff_tokens_total) * 2.0 * kv_dim_local * elem_bytes));
   }
   p.kv_cache_vram_bytes = kv_opt_total;
   p.naive_kv_cache_bytes = kv_naive_total;
@@ -410,17 +407,56 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
           ? ((m.bytes_head + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp))
           : m.bytes_head;
 
-  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for prefill buffers, PLE scratch & LoRA FP32 weights!).
+  // 3. Exact Activation + Prefill/DMA Staging Workspace (model-dimension exact for mb=prefill_chunk_tokens,
+  //    d_logits, global KV scratch tokens, PLE scratch & LoRA FP32 weights; preserves 264 MiB floor for smaller models).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : eff_layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
+  int max_q_local = 0, max_kv_local = 0, max_ff_local = 0;
+  bool any_attn_gate = false;
+  uint64_t glob_scratch_kv_bytes = 0;
+  for (int l = 0; l < m.n_layer; ++l) {
+    const auto& ls = m.layers[l];
+    const int n_h_local = (tp > 1) ? ((ls.n_head + tp - 1) / tp) : ls.n_head;
+    const bool kv_sharded = (tp > 1) && (ls.n_head_kv >= tp) && (ls.n_head_kv % tp == 0);
+    const int n_hkv_local = kv_sharded ? (ls.n_head_kv / tp) : ls.n_head_kv;
+    const int kv_dim_local = n_hkv_local * ls.head_dim;
+    const int tot_blks = (ls.n_ff + 127) / 128;
+    const int ff_local = (tp > 1) ? (((tot_blks + tp - 1) / tp) * 128) : ls.n_ff;
+    max_q_local = std::max(max_q_local, n_h_local * ls.head_dim);
+    max_kv_local = std::max(max_kv_local, kv_dim_local);
+    max_ff_local = std::max(max_ff_local, ff_local);
+    if (ls.has_attn_gate) any_attn_gate = true;
+    if (!ls.is_sliding) {
+      // Engines allocate `(global_scratch_base + kMaxSpecWindow + 8)` tokens per global layer (`+40` scratch slots).
+      glob_scratch_kv_bytes += static_cast<uint64_t>(
+          std::ceil(static_cast<double>(std::max(32, opts.spec_window_m) + 8) * 2.0 * kv_dim_local * elem_bytes));
+    }
+  }
+  const uint64_t mb_ws = static_cast<uint64_t>(std::max(1, opts.prefill_chunk_tokens));
+  const int max_k_local = std::max({m.n_embd, max_q_local, max_ff_local});
+  const uint64_t max_nb128_local = static_cast<uint64_t>((max_k_local + 127) / 128);
+  const uint64_t act_ws_bytes =
+      mb_ws * (4ull * static_cast<uint64_t>(m.n_embd) * sizeof(float) +
+               static_cast<uint64_t>(any_attn_gate ? 3 : 2) * static_cast<uint64_t>(max_q_local) * sizeof(float) +
+               2ull * static_cast<uint64_t>(max_kv_local) * sizeof(float) +
+               2ull * static_cast<uint64_t>(max_ff_local) * sizeof(float) +
+               max_nb128_local * 128ull * 2ull /* d_x_rot_f16 */ +
+               2ull * sizeof(int32_t));
+  const int vocab_local =
+      (tp > 1 && !opts.tp_keep_full_head_on_rank0) ? ((m.n_vocab + tp - 1) / tp) : m.n_vocab;
+  const uint64_t logits_ws_bytes =
+      static_cast<uint64_t>(std::max(32, opts.spec_window_m)) * static_cast<uint64_t>(vocab_local) * sizeof(float);
   const uint64_t tp_p2p_ws = (tp > 1) ? (64ull * 1024 * 1024) : 0ull;
   const uint64_t ple_ws_bytes =
       (m.ple_dim > 0 && m.bytes_ple_vram > 0)
-          ? (static_cast<uint64_t>(std::max(1, opts.prefill_chunk_tokens)) *
+          ? (mb_ws *
              (2ull * static_cast<uint64_t>(m.n_layer) * static_cast<uint64_t>(m.ple_dim) +
               static_cast<uint64_t>(m.ple_dim)) * sizeof(float))
           : 0ull;
-  const uint64_t base_ws = 264ull * 1024 * 1024 + tp_p2p_ws + ple_ws_bytes;
+  const uint64_t base_ws =
+      std::max<uint64_t>(264ull * 1024 * 1024,
+                         act_ws_bytes + logits_ws_bytes + glob_scratch_kv_bytes + 64ull * 1024 * 1024) +
+      tp_p2p_ws + ple_ws_bytes;
   p.ple_lora_vram_bytes = m.bytes_ple_vram + opts.lora_vram_bytes;
   p.mmproj_vram_bytes = opts.mmproj_vram_bytes;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.ple_lora_vram_bytes +
@@ -448,9 +484,17 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                          : 0ull;
   }
 
-  // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
-  p.dma_pingpong_vram_bytes = (!fits_all_vram) ? std::min<uint64_t>(360ull * 1024 * 1024, max_l_ffn * 3 + 16ull * 1024 * 1024) : 0ull;
-  p.workspace_vram_bytes = base_ws + p.dma_pingpong_vram_bytes;
+  // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers + non-SP `d_xq` & router scratch
+  // when model spills to host RAM (`!fits_all_vram`). Do NOT cap below `2 * max_l_ffn` (needed for 70B 252 MiB/layer).
+  const uint64_t hybrid_extra_ws =
+      (!fits_all_vram)
+          ? (mb_ws * max_nb128_local * 144ull /* d_xq FitqAct128 */ +
+             static_cast<uint64_t>(std::max(32, opts.spec_window_m)) * static_cast<uint64_t>(max_ff_local) * sizeof(float) +
+             64ull * 1024 * 1024 /* CUDA/cuBLAS allocator fragmentation cushion when VRAM is filled to capacity */)
+          : 0ull;
+  p.dma_pingpong_vram_bytes =
+      (!fits_all_vram) ? (max_l_ffn * 2ull + 16ull * 1024 * 1024) : 0ull;
+  p.workspace_vram_bytes = base_ws + p.dma_pingpong_vram_bytes + hybrid_extra_ws;
   p.host_embd_ple_bytes = m.bytes_embd + m.bytes_ple_ram;
 
   uint64_t rem_vram = p.usable_vram_budget;
@@ -643,7 +687,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   if (exact_pp < p.dma_pingpong_vram_bytes) {
     const uint64_t refund = p.dma_pingpong_vram_bytes - exact_pp;
     p.dma_pingpong_vram_bytes = exact_pp;
-    p.workspace_vram_bytes = base_ws + exact_pp;
+    p.workspace_vram_bytes = base_ws + exact_pp + hybrid_extra_ws;
     rem_vram += refund;
   }
 
@@ -1166,6 +1210,25 @@ int choose_batch_spec_window(int active_batch_size,
     return std::clamp(k_budget, 2, 4);
   }
   return 1;
+}
+
+HardwareEnvelope remaining_vram_envelope_for_companion(const HardwareEnvelope& base_hw,
+                                                       const SplitPlan& target_plan) {
+  HardwareEnvelope rem = base_hw;
+  // `target_plan.total_vram_used_bytes` already includes `target_plan.drafter_vram_bytes` (reserved specifically for
+  // this companion) and `target_plan.mmproj_vram_bytes`. Deduct everything else on Rank 0 from the usable budget.
+  const uint64_t target_non_drafter =
+      (target_plan.total_vram_used_bytes > target_plan.drafter_vram_bytes)
+          ? (target_plan.total_vram_used_bytes - target_plan.drafter_vram_bytes)
+          : 0ull;
+  const uint64_t budget_base =
+      (target_plan.usable_vram_budget > 0)
+          ? target_plan.usable_vram_budget
+          : std::min(base_hw.vram_total_bytes, base_hw.vram_free_bytes);
+  const uint64_t rem_usable = (budget_base > target_non_drafter) ? (budget_base - target_non_drafter) : 0ull;
+  rem.vram_total_bytes = rem_usable;
+  rem.vram_free_bytes = rem_usable;
+  return rem;
 }
 
 }  // namespace axd::plan

@@ -120,6 +120,8 @@ class DFlashDrafter {
   int block_size() const;
   bool has_candidate_selector() const;
   int selector_top_k() const;
+  bool has_sparse_proposal() const;
+  int proposal_top_k() const;
   int committed_len() const;
   int committed_len_slot(int slot_id) const;
   double total_draft_ms() const;

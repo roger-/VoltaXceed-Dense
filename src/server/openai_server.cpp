@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -4571,8 +4572,8 @@ void OpenAIServer::scheduler_loop() {
   const bool has_spec_path =
       (dflash_drafter_ != nullptr || companion_drafter_ != nullptr || cfg_.default_spec_window > 1);
   const int df_max_slots = dflash_drafter_ ? dflash_drafter_->max_slots() : 0;
-  const int df_top_k = (dflash_drafter_ && dflash_drafter_->has_candidate_selector())
-                           ? dflash_drafter_->selector_top_k()
+  const int df_top_k = (dflash_drafter_ && dflash_drafter_->has_sparse_proposal())
+                           ? dflash_drafter_->proposal_top_k()
                            : 0;
   const int total_pool_blocks = std::max(1, target_.kv_pool_stats().total_blocks);
   plan::ServingTopologyPlan topo_plan;
@@ -5891,7 +5892,14 @@ void OpenAIServer::scheduler_loop() {
         std::vector<spec::BatchTapIngestItem> tap_ingests;
         tap_ingests.reserve(static_cast<size_t>(M_total));
 
+        bool any_slot_grammar = false;
         for (int bi = 0; bi < B; ++bi) {
+          if (active[decode_indices[static_cast<size_t>(bi)]].active_grammar != nullptr) {
+            any_slot_grammar = true;
+            break;
+          }
+        }
+        auto run_srv_verify_slot = [&](int bi, std::vector<float>& scratch) {
           const auto& sp_item = slot_plans[static_cast<size_t>(bi)];
           auto& as = active[decode_indices[static_cast<size_t>(bi)]];
           const int rem_gen = std::max(1, as.max_tokens - static_cast<int>(as.res.tokens.size()));
@@ -5918,8 +5926,38 @@ void OpenAIServer::scheduler_loop() {
               rem_gen,
               [&](int32_t tid) { return is_stop_tok(tid); },
               as.rng,
-              probs_scratch);
+              scratch);
+        };
+        if (any_need_logits && !any_slot_grammar && B >= 4 && V >= 32768) {
+          const int n_thr = std::min(B, 8);
+          std::vector<std::thread> workers;
+          std::vector<std::exception_ptr> worker_excs(static_cast<size_t>(n_thr));
+          workers.reserve(static_cast<size_t>(n_thr));
+          for (int t = 0; t < n_thr; ++t) {
+            workers.emplace_back([&, t, n_thr]() {
+              try {
+                std::vector<float> local_scratch;
+                for (int bi = t; bi < B; bi += n_thr) {
+                  run_srv_verify_slot(bi, local_scratch);
+                }
+              } catch (...) {
+                worker_excs[static_cast<size_t>(t)] = std::current_exception();
+              }
+            });
+          }
+          for (auto& w : workers) w.join();
+          for (const auto& ep : worker_excs) {
+            if (ep) std::rethrow_exception(ep);
+          }
+        } else {
+          for (int bi = 0; bi < B; ++bi) {
+            run_srv_verify_slot(bi, probs_scratch);
+          }
+        }
 
+        for (int bi = 0; bi < B; ++bi) {
+          const auto& sp_item = slot_plans[static_cast<size_t>(bi)];
+          auto& as = active[decode_indices[static_cast<size_t>(bi)]];
           const auto& vr = vr_list[static_cast<size_t>(bi)];
           spec_commits.push_back(engine::BatchSpecCommit{
               as.slot_id, sp_item.chain.data(), vr.accepted_count});

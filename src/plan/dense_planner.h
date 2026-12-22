@@ -228,6 +228,11 @@ int choose_batch_spec_window(int active_batch_size,
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 HardwareEnvelope make_preset_card(std::string_view card_slug);
+// Derives the remaining Rank-0 VRAM envelope available for a co-resident Companion Drafter after the target model
+// is placed (preserving the target's `drafter_vram_bytes` reservation for the companion and preventing stale
+// full-card `max_batch=4096` workspace over-allocation OOMs on tight 16 GB TP=2 / 32 GB 1-GPU setups).
+HardwareEnvelope remaining_vram_envelope_for_companion(const HardwareEnvelope& base_hw,
+                                                       const SplitPlan& target_plan);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 

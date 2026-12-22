@@ -144,6 +144,7 @@ static __global__ void __launch_bounds__(256) k_tp2_ll16_allreduce_f32(
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag) {
   const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
   const int n_pkts = (total + 2) / 3;
   const int tid_g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   const int grid_stride = static_cast<int>(gridDim.x) * 256;
@@ -166,10 +167,11 @@ static __global__ void __launch_bounds__(256) k_tp2_ll16_allreduce_f32(
     uint32_t spins = 0;
     while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
       if ((++spins & 16383u) == 0u) {
+        if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
         if (t_end == 0ull) {
           t_end = tp2_gtime() + kTp2WaitNs;
         } else if (tp2_gtime() > t_end) {
-          if (d_timeout_flag) *d_timeout_flag = 1u;
+          if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
           return;
         }
       }
@@ -204,6 +206,7 @@ static __global__ void __launch_bounds__(256) k_tp2_ll16_allreduce_bf16(
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag) {
   const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
   const int n_pkts = (total + 5) / 6;
   const int tid_g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   const int grid_stride = static_cast<int>(gridDim.x) * 256;
@@ -233,10 +236,11 @@ static __global__ void __launch_bounds__(256) k_tp2_ll16_allreduce_bf16(
     uint32_t spins = 0;
     while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
       if ((++spins & 16383u) == 0u) {
+        if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
         if (t_end == 0ull) {
           t_end = tp2_gtime() + kTp2WaitNs;
         } else if (tp2_gtime() > t_end) {
-          if (d_timeout_flag) *d_timeout_flag = 1u;
+          if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
           return;
         }
       }
@@ -327,6 +331,7 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
   const int b1 = ((cta_id + 1) * nb) / C;
   const int n_blk = b1 - b0;
   if (n_blk <= 0) return;
+  if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
 
   const int col0 = b0 << 7;
   const int elems_cta = n_blk << 7;
@@ -367,9 +372,10 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
       uint32_t spins = 0;
       while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
         if ((++spins & 16383u) == 0u) {
+          if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
           if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
           else if (tp2_gtime() > t_end) {
-            if (d_timeout_flag) *d_timeout_flag = 1u;
+            if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
             return;
           }
         }
@@ -426,9 +432,10 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
       uint32_t spins = 0;
       while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
         if ((++spins & 16383u) == 0u) {
+          if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
           if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
           else if (tp2_gtime() > t_end) {
-            if (d_timeout_flag) *d_timeout_flag = 1u;
+            if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
             return;
           }
         }
@@ -478,9 +485,10 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
           uint32_t spins = 0;
           while (tp2_ld_u32_vol(&bar.seq_p) != seq) {
             if ((++spins & 16383u) == 0u) {
+              if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) break;
               if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
               else if (tp2_gtime() > t_end) {
-                if (d_timeout_flag) *d_timeout_flag = 1u;
+                if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
                 break;
               }
             }
@@ -577,9 +585,10 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
         uint32_t spins = 0;
         while (tp2_ld_u32_vol(&bar.seq_n) != seq) {
           if ((++spins & 16383u) == 0u) {
+            if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) break;
             if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
             else if (tp2_gtime() > t_end) {
-              if (d_timeout_flag) *d_timeout_flag = 1u;
+              if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
               break;
             }
           }
@@ -651,6 +660,7 @@ static __global__ void __launch_bounds__(THREADS) k_tp2_ll16_allreduce_fused_nor
   const int lane = tid & 31;
 
   const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
   const int n_pkts_row = (D + 2) / 3;
   const size_t pkt_base = static_cast<size_t>(m) * static_cast<size_t>(n_pkts_row);
   const float* sub_m = d_sub + static_cast<size_t>(m) * D;
@@ -677,10 +687,11 @@ static __global__ void __launch_bounds__(THREADS) k_tp2_ll16_allreduce_fused_nor
     uint32_t spins = 0;
     while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
       if ((++spins & 16383u) == 0u) {
+        if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
         if (t_end == 0ull) {
           t_end = tp2_gtime() + kTp2WaitNs;
         } else if (tp2_gtime() > t_end) {
-          if (d_timeout_flag) *d_timeout_flag = 1u;
+          if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
           return;
         }
       }
@@ -831,6 +842,7 @@ static __global__ void __launch_bounds__(256) k_tp2_ll8_host_allreduce_f32(
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag) {
   const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
   const int tid_g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   const int grid_stride = static_cast<int>(gridDim.x) * 256;
 
@@ -846,10 +858,11 @@ static __global__ void __launch_bounds__(256) k_tp2_ll8_host_allreduce_f32(
     while ((rv = tp2_ld_u2_vol(mp)).y != seq) {
       tp2_nanosleep(32);
       if ((++spins & 16383u) == 0u) {
+        if (d_timeout_flag && tp2_ld_u32_vol(d_timeout_flag) != 0u) return;
         if (t_end == 0ull) {
           t_end = tp2_gtime() + kTp2WaitNs;
         } else if (tp2_gtime() > t_end) {
-          if (d_timeout_flag) *d_timeout_flag = 1u;
+          if (d_timeout_flag) tp2_st_u32_vol(d_timeout_flag, 1u);
           return;
         }
       }

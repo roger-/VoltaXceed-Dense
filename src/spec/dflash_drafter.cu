@@ -468,7 +468,10 @@ static __global__ void __launch_bounds__(256) k_grouped_dynamic_causal_conv(
 // Multi-Slot FP16 Block-Diffusion FlashAttention (d=128 fast path & general d<=256):
 // Each query row `m` belongs to isolated DFlash KV slot `batch_slot_ids[m]` with prefix `batch_prefix_lens[m]`
 // and attends to its own slot's committed prefix + its own user's draft block via `block_mask[m]`.
-static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
+// Templated for `HEAD_DIM = 128 / 256` (zero local-memory spills on Gemma-4 DFlash `d=256`)
+// with optional fused in-register `AttnOut -> VTQ 2x64 FWHT` epilogue!
+template <int HEAD_DIM>
+static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_fast(
     const float* __restrict__ q,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
@@ -480,12 +483,17 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
     const uint32_t* __restrict__ block_mask,
     const int32_t* __restrict__ batch_slot_ids,
     const int32_t* __restrict__ batch_prefix_lens,
-    float* __restrict__ attn_out) {
+    float* __restrict__ attn_out,
+    __half* __restrict__ vtq_rot_f16_out = nullptr,
+    bool write_attn_out = true) {
+  static_assert(HEAD_DIM == 128 || HEAD_DIM == 256, "Unsupported DFlash HEAD_DIM");
   constexpr int kWarps = 8;
-  __shared__ float s_q[128];
+  constexpr int kN = HEAD_DIM >> 5;
+  constexpr int kNBlk = HEAD_DIM >> 7;
+  __shared__ alignas(16) float s_q[HEAD_DIM];
   __shared__ float s_max[kWarps];
   __shared__ float s_sum[kWarps];
-  __shared__ float s_out[kWarps][128];
+  __shared__ alignas(16) float s_out[kWarps][HEAD_DIM];
 
   const int h = static_cast<int>(blockIdx.x);
   const int m = static_cast<int>(blockIdx.y);
@@ -494,13 +502,13 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
   const int lane = tid & 31;
   const int hkv = (h * n_head_kv) / n_head;
 
-  const float* q_src = q + (static_cast<size_t>(m) * n_head + h) * 128;
-  if (tid < 128) s_q[tid] = __ldg(q_src + tid);
+  const float* q_src = q + (static_cast<size_t>(m) * n_head + h) * HEAD_DIM;
+  if (tid < HEAD_DIM) s_q[tid] = __ldg(q_src + tid);
   __syncthreads();
 
-  float q_reg[4];
+  float q_reg[kN];
 #pragma unroll
-  for (int u = 0; u < 4; ++u) q_reg[u] = s_q[u * 32 + lane];
+  for (int u = 0; u < kN; ++u) q_reg[u] = s_q[u * 32 + lane];
 
   const int req_slot = batch_slot_ids[m];
   const size_t slot_base = static_cast<size_t>(req_slot) * static_cast<size_t>(slot_kv_stride);
@@ -510,24 +518,26 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
   const int hist_begin = max(0, min_pos);
   const int hist_end = min(eff_prefix_len, pos_m + 1);
 
-  float o_acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float o_acc[kN];
+#pragma unroll
+  for (int u = 0; u < kN; ++u) o_acc[u] = 0.0f;
   float m_max = -1e30f;
   float l_sum = 0.0f;
 
   auto attend_slot = [&](size_t abs_slot) {
-    const size_t elem_off = (abs_slot * static_cast<size_t>(n_head_kv) + static_cast<size_t>(hkv)) * 128;
+    const size_t elem_off = (abs_slot * static_cast<size_t>(n_head_kv) + static_cast<size_t>(hkv)) * HEAD_DIM;
     const __half* kh = k_cache + elem_off;
     const __half* vh = v_cache + elem_off;
     float dot = 0.0f;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) dot = __fmaf_rn(q_reg[u], __half2float(__ldg(kh + u * 32 + lane)), dot);
+    for (int u = 0; u < kN; ++u) dot = __fmaf_rn(q_reg[u], __half2float(__ldg(kh + u * 32 + lane)), dot);
     dot = kern::gpu::warp_reduce_sum(dot) * attn_scale;
     const float m_new = fmaxf(m_max, dot);
     const float alpha = __expf(m_max - m_new);
     const float beta = __expf(dot - m_new);
     l_sum = l_sum * alpha + beta;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) {
+    for (int u = 0; u < kN; ++u) {
       o_acc[u] = __fmaf_rn(beta, __half2float(__ldg(vh + u * 32 + lane)), o_acc[u] * alpha);
     }
     m_max = m_new;
@@ -538,7 +548,7 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
     for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
       attend_slot(slot_base + static_cast<size_t>(loc));
       loc += kWarps;
-      if (is_sliding && loc >= ring_mod) loc -= ring_mod;
+      while (is_sliding && loc >= ring_mod) loc -= ring_mod;
     }
   }
 
@@ -555,7 +565,7 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
     s_sum[warp] = l_sum;
   }
 #pragma unroll
-  for (int u = 0; u < 4; ++u) s_out[warp][u * 32 + lane] = o_acc[u];
+  for (int u = 0; u < kN; ++u) s_out[warp][u * 32 + lane] = o_acc[u];
   __syncthreads();
 
   if (warp == 0) {
@@ -572,14 +582,37 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
       g_sum += s_sum[w] * w_scale[w];
     }
     const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
-    float* out_h = attn_out + (static_cast<size_t>(m) * n_head + h) * 128;
+    float* out_h = (attn_out && write_attn_out)
+                       ? (attn_out + (static_cast<size_t>(m) * n_head + h) * HEAD_DIM)
+                       : nullptr;
+    if (vtq_rot_f16_out) {
+      const int nb_vtq = n_head * kNBlk;
+      const int b_base = h * kNBlk;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int d = u * 32 + lane;
-      float val = 0.0f;
+      for (int blk = 0; blk < kNBlk; ++blk) {
+        const int base = blk * 128 + lane * 4;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
 #pragma unroll
-      for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], w_scale[w], val);
-      out_h[d] = val * inv_sum;
+        for (int w = 0; w < kWarps; ++w) {
+          const float4 sv = *reinterpret_cast<const float4*>(&s_out[w][base]);
+          v0 = __fmaf_rn(sv.x, w_scale[w], v0);
+          v1 = __fmaf_rn(sv.y, w_scale[w], v1);
+          v2 = __fmaf_rn(sv.z, w_scale[w], v2);
+          v3 = __fmaf_rn(sv.w, w_scale[w], v3);
+        }
+        v0 *= inv_sum; v1 *= inv_sum; v2 *= inv_sum; v3 *= inv_sum;
+        if (out_h) *reinterpret_cast<float4*>(out_h + base) = make_float4(v0, v1, v2, v3);
+        kern::gpu::store_vtq_rot128_f16_block(v0, v1, v2, v3, m, b_base + blk, nb_vtq, lane, vtq_rot_f16_out);
+      }
+    } else if (out_h) {
+#pragma unroll
+      for (int u = 0; u < kN; ++u) {
+        const int d = u * 32 + lane;
+        float val = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], w_scale[w], val);
+        out_h[d] = val * inv_sum;
+      }
     }
   }
 }
@@ -652,7 +685,7 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn(
     for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
       attend_slot(slot_base + static_cast<size_t>(loc));
       loc += kWarps;
-      if (is_sliding && loc >= ring_mod) loc -= ring_mod;
+      while (is_sliding && loc >= ring_mod) loc -= ring_mod;
     }
   }
 
@@ -693,26 +726,38 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn(
   }
 }
 
-inline void launch_df_flash_batch_attn(
+inline bool launch_df_flash_batch_attn(
     cudaStream_t stream,
     const float* d_q, const __half* d_k_cache, const __half* d_v_cache,
     int M, int n_head, int n_head_kv, int head_dim, float attn_scale,
     bool is_sliding, int sliding_window, int ring_mod, int slot_kv_stride,
     const int32_t* d_positions, const int32_t* d_kv_slots, const uint32_t* d_block_mask,
     const int32_t* d_batch_slot_ids, const int32_t* d_batch_prefix_lens,
-    float* d_attn_out) {
+    float* d_attn_out,
+    __half* d_vtq_rot_f16_out = nullptr,
+    bool write_attn_out = true) {
   const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
   if (head_dim == 128) {
-    k_df_flash_batch_attn_d128<<<grid, 256, 0, stream>>>(
+    k_df_flash_batch_attn_fast<128><<<grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, n_head, n_head_kv, attn_scale,
         is_sliding, sliding_window, ring_mod, slot_kv_stride,
-        d_positions, d_kv_slots, d_block_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out);
-  } else {
-    k_df_flash_batch_attn<<<grid, 256, 0, stream>>>(
-        d_q, d_k_cache, d_v_cache, M, n_head, n_head_kv, head_dim, attn_scale,
-        is_sliding, sliding_window, ring_mod, slot_kv_stride,
-        d_positions, d_kv_slots, d_block_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out);
+        d_positions, d_kv_slots, d_block_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out,
+        d_vtq_rot_f16_out, write_attn_out);
+    return d_vtq_rot_f16_out != nullptr;
   }
+  if (head_dim == 256) {
+    k_df_flash_batch_attn_fast<256><<<grid, 256, 0, stream>>>(
+        d_q, d_k_cache, d_v_cache, M, n_head, n_head_kv, attn_scale,
+        is_sliding, sliding_window, ring_mod, slot_kv_stride,
+        d_positions, d_kv_slots, d_block_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out,
+        d_vtq_rot_f16_out, write_attn_out);
+    return d_vtq_rot_f16_out != nullptr;
+  }
+  k_df_flash_batch_attn<<<grid, 256, 0, stream>>>(
+      d_q, d_k_cache, d_v_cache, M, n_head, n_head_kv, head_dim, attn_scale,
+      is_sliding, sliding_window, ring_mod, slot_kv_stride,
+      d_positions, d_kv_slots, d_block_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out);
+  return false;
 }
 
 // Two-stage exact Top-K (`top_k <= 32`) + Full-Vocab Log-Sum-Exp (`stage1_lse -> out_row_mass = Z_topK / Z_full`)
@@ -1706,6 +1751,242 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel_batch(
   }
 }
 
+inline constexpr int kDefaultSparseTopK = 16;
+
+inline bool dflash_v1_sparse_enabled() {
+  static const bool en = []() {
+    const char* e = std::getenv("VXD_DFLASH_V1_SPARSE");
+    return !e || !*e || std::atoi(e) != 0;
+  }();
+  return en;
+}
+
+// Single-warp (`32`-thread) DFlash v1 GPU Top-K Proposal & Sparse T > 0 Sampler (`~4 us`, CUDA Graph safe!).
+// Unlocks VoltaXceed's full Multi-Branch SpecTree, adaptive M=8/16 tile packing, Grammar Top-16 Rescue,
+// Prose Fast-Head (`m8`), and zero-D2H lossless SpecInfer T > 0 verification on DFlash v1 models (Gemma-4, Qwen3).
+static __global__ void __launch_bounds__(32) k_dflash_v1_proposal(
+    const float* __restrict__ cand_unary,      // [n_draft, top_k] (sorted descending)
+    const int32_t* __restrict__ cand_ids,      // [n_draft, top_k]
+    const float* __restrict__ row_mass,        // [n_draft] (exact Z_top_k / Z_full)
+    int n_vocab, int n_draft, int top_k,
+    int32_t* __restrict__ draft_tokens_out,    // [n_draft]
+    float* __restrict__ cand_probs_out,        // [n_draft, top_k] (when temperature > 0)
+    DFlashProposal* __restrict__ prop_out,
+    const DFlashStepMeta* __restrict__ meta_ptr) {
+  __shared__ float s_u[kMaxSelTopK];
+  __shared__ int32_t s_id[kMaxSelTopK];
+  __shared__ float s_q[kMaxSelTopK];
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const float temperature = meta_ptr ? meta_ptr->temperature : 0.0f;
+  const uint64_t rng_seed = meta_ptr ? meta_ptr->rng_seed : 0ULL;
+
+  if (prop_out) {
+    if (lane == 0) prop_out->n_draft = n_draft;
+    if (lane < DFlashProposal::kMaxDraft) {
+      prop_out->toks[lane] = 0;
+      prop_out->probs[lane] = 0.0f;
+      prop_out->alt_tok[lane] = -1;
+      prop_out->alt_prob[lane] = 0.0f;
+      prop_out->alt_cont1[lane] = -1;
+      prop_out->alt_cont1_prob[lane] = 0.0f;
+      prop_out->alt_cont2[lane] = -1;
+      prop_out->alt_cont2_prob[lane] = 0.0f;
+    }
+    if (lane < DFlashProposal::kRootTopK) {
+      prop_out->root_rank_tok[lane] = -1;
+      prop_out->root_rank_prob[lane] = 0.0f;
+    }
+    if (lane < 8) {
+      prop_out->root_rank_cont1[lane] = -1;
+      prop_out->root_rank_cont1_prob[lane] = 0.0f;
+    }
+    if (lane < DFlashProposal::kStep1TopK) {
+      prop_out->step1_rank_tok[lane] = -1;
+      prop_out->step1_rank_prob[lane] = 0.0f;
+    }
+    if (lane < DFlashProposal::kStep2TopK) {
+      prop_out->step2_rank_tok[lane] = -1;
+      prop_out->step2_rank_prob[lane] = 0.0f;
+    }
+  }
+  __syncwarp();
+
+  for (int pos = 0; pos < n_draft; ++pos) {
+    const size_t base = static_cast<size_t>(pos) * top_k;
+    if (lane < top_k) {
+      s_u[lane] = cand_unary[base + lane];
+      const int32_t raw_id = cand_ids[base + lane];
+      s_id[lane] = (raw_id >= 0 && raw_id < n_vocab) ? raw_id : 0;
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+      const float u0 = s_u[0];
+      float esum = 0.0f;
+      for (int k = 0; k < top_k; ++k) {
+        if (s_u[k] > -1e30f && u0 > -1e30f) esum += __expf(s_u[k] - u0);
+      }
+      const float mass = (row_mass && isfinite(row_mass[pos])) ? fminf(1.0f, fmaxf(0.0f, row_mass[pos])) : 1.0f;
+      const float p0_full = (esum > 0.0f) ? (mass / esum) : 0.0f;
+
+      int chosen_k = 0;
+      float chosen_prob = p0_full;
+      if (temperature > 0.0f) {
+        const float inv_t = 1.0f / fmaxf(1e-5f, temperature);
+        const float mx = (u0 > -1e30f) ? (u0 * inv_t) : 0.0f;
+        double qsum = 0.0;
+        for (int k = 0; k < top_k; ++k) {
+          const float e = (s_u[k] > -1e30f && u0 > -1e30f) ? expf(s_u[k] * inv_t - mx) : 0.0f;
+          s_q[k] = e;
+          qsum += static_cast<double>(e);
+        }
+        const float inv_q = (qsum > 1e-30) ? static_cast<float>(1.0 / qsum) : 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+          const float qv = (qsum > 1e-30) ? (s_q[k] * inv_q) : ((k == 0) ? 1.0f : 0.0f);
+          s_q[k] = qv;
+          if (cand_probs_out) cand_probs_out[base + k] = qv;
+        }
+        double r_u = splitmix64_u01(rng_seed ^ (static_cast<uint64_t>(pos + 1) * 0xBF58476D1CE4E5B9ULL));
+        int last_nz = 0;
+        chosen_k = -1;
+        for (int k = 0; k < top_k; ++k) {
+          const float qv = s_q[k];
+          if (qv > 0.0f) last_nz = k;
+          r_u -= static_cast<double>(qv);
+          if (r_u <= 0.0 && qv > 0.0f) {
+            chosen_k = k;
+            break;
+          }
+        }
+        if (chosen_k < 0) chosen_k = last_nz;
+        const float p_chosen = (s_u[chosen_k] > -1e30f && u0 > -1e30f) ? (p0_full * __expf(s_u[chosen_k] - u0)) : 0.0f;
+        chosen_prob = fmaxf(p_chosen, fminf(mass, 0.85f * mass));
+      }
+
+      const int32_t chosen_id = s_id[chosen_k];
+      draft_tokens_out[pos] = chosen_id;
+
+      if (prop_out) {
+        prop_out->toks[pos] = chosen_id;
+        prop_out->probs[pos] = chosen_prob;
+
+        // Second-best distinct candidate (cand_unary is already sorted descending!)
+        for (int k = 0; k < top_k; ++k) {
+          if (k == chosen_k || s_u[k] <= -1e30f) continue;
+          const int32_t alt_id = s_id[k];
+          if (alt_id != chosen_id) {
+            prop_out->alt_tok[pos] = alt_id;
+            prop_out->alt_prob[pos] = p0_full * __expf(s_u[k] - u0);
+            break;
+          }
+        }
+
+        if (pos <= 2) {
+          const int lim = (pos == 0) ? ((top_k < DFlashProposal::kRootTopK) ? top_k : DFlashProposal::kRootTopK)
+                        : (pos == 1) ? ((top_k < DFlashProposal::kStep1TopK) ? top_k : DFlashProposal::kStep1TopK)
+                                     : ((top_k < DFlashProposal::kStep2TopK) ? top_k : DFlashProposal::kStep2TopK);
+          int out_idx = 0;
+          for (int step_k = 0; step_k < top_k && out_idx < lim; ++step_k) {
+            const int kk = (step_k == 0) ? chosen_k : ((step_k <= chosen_k) ? (step_k - 1) : step_k);
+            if (s_u[kk] <= -1e30f) continue;
+            const int32_t cid = s_id[kk];
+            bool dup = false;
+            for (int u = 0; u < out_idx; ++u) {
+              const int32_t prev_id = (pos == 0) ? prop_out->root_rank_tok[u]
+                                    : (pos == 1) ? prop_out->step1_rank_tok[u]
+                                                 : prop_out->step2_rank_tok[u];
+              if (prev_id == cid) { dup = true; break; }
+            }
+            if (dup) continue;
+            const float pr = (step_k == 0) ? chosen_prob : (p0_full * __expf(s_u[kk] - u0));
+            if (pos == 0) {
+              prop_out->root_rank_tok[out_idx] = cid;
+              prop_out->root_rank_prob[out_idx] = pr;
+            } else if (pos == 1) {
+              prop_out->step1_rank_tok[out_idx] = cid;
+              prop_out->step1_rank_prob[out_idx] = pr;
+            } else {
+              prop_out->step2_rank_tok[out_idx] = cid;
+              prop_out->step2_rank_prob[out_idx] = pr;
+            }
+            ++out_idx;
+          }
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+// Grid-B Parallel Multi-Slot DFlash v1 Top-K Sampler (`<<<B, 32>>>`, ~4 us, CUDA Graph safe!).
+static __global__ void __launch_bounds__(32) k_dflash_v1_proposal_batch(
+    const float* __restrict__ cand_unary,
+    const int32_t* __restrict__ cand_ids,
+    int n_vocab, int top_k,
+    const DFlashBatchSelItem* __restrict__ batch_items,
+    int32_t* __restrict__ draft_tokens_out,
+    float* __restrict__ cand_probs_out) {
+  __shared__ float s_u[kMaxSelTopK];
+  __shared__ int32_t s_id[kMaxSelTopK];
+  __shared__ float s_q[kMaxSelTopK];
+
+  const int b = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const DFlashBatchSelItem item = batch_items[b];
+
+  for (int pos = 0; pos < item.n_draft; ++pos) {
+    const int gpos = item.row_off + pos;
+    const size_t base = static_cast<size_t>(gpos) * top_k;
+    if (lane < top_k) {
+      s_u[lane] = cand_unary[base + lane];
+      const int32_t raw_id = cand_ids[base + lane];
+      s_id[lane] = (raw_id >= 0 && raw_id < n_vocab) ? raw_id : 0;
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+      int chosen_k = 0;
+      if (item.temperature > 0.0f) {
+        const float inv_t = 1.0f / fmaxf(1e-5f, item.temperature);
+        const float u0 = s_u[0];
+        const float mx = (u0 > -1e30f) ? (u0 * inv_t) : 0.0f;
+        double qsum = 0.0;
+        for (int k = 0; k < top_k; ++k) {
+          const float e = (s_u[k] > -1e30f && u0 > -1e30f) ? expf(s_u[k] * inv_t - mx) : 0.0f;
+          s_q[k] = e;
+          qsum += static_cast<double>(e);
+        }
+        const float inv_q = (qsum > 1e-30) ? static_cast<float>(1.0 / qsum) : 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+          const float qv = (qsum > 1e-30) ? (s_q[k] * inv_q) : ((k == 0) ? 1.0f : 0.0f);
+          s_q[k] = qv;
+          if (cand_probs_out) cand_probs_out[base + k] = qv;
+        }
+        double r_u = splitmix64_u01(item.rng_seed ^ (static_cast<uint64_t>(pos + 1) * 0xBF58476D1CE4E5B9ULL));
+        int last_nz = 0;
+        chosen_k = -1;
+        for (int k = 0; k < top_k; ++k) {
+          const float qv = s_q[k];
+          if (qv > 0.0f) last_nz = k;
+          r_u -= static_cast<double>(qv);
+          if (r_u <= 0.0 && qv > 0.0f) {
+            chosen_k = k;
+            break;
+          }
+        }
+        if (chosen_k < 0) chosen_k = last_nz;
+      } else if (cand_probs_out) {
+        for (int k = 0; k < top_k; ++k) {
+          cand_probs_out[base + k] = (k == 0) ? 1.0f : 0.0f;
+        }
+      }
+      draft_tokens_out[gpos] = s_id[chosen_k];
+    }
+    __syncwarp();
+  }
+}
+
 static __global__ void __launch_bounds__(256) k_ctx_kv_prep_and_cache_write(
     const float* __restrict__ k_raw,
     const float* __restrict__ v_raw,
@@ -1893,8 +2174,10 @@ struct DFlashDrafter::Impl {
   float* d_output_norm = nullptr;
   std::vector<LayerGpu> layers;
 
-  // Optional DFlash-2 `CandidateSelector`
+  // Optional DFlash-2 `CandidateSelector` (+ unified GPU Top-K sparse proposal for DFlash v1!)
   bool has_selector = false;
+  bool use_sparse_prop = false;
+  int sparse_top_k = kDefaultSparseTopK;
   DeviceWeight2D w_sel_hidden;  // [selector_rank, n_embd] (FITQ-SP)
   DeviceWeight2D w_sel_pred;    // [n_vocab, selector_rank] (Split-Q8 / F16 / F32)
   DeviceWeight2D w_sel_succ;    // [n_vocab, selector_rank] (Split-Q8 / F16 / F32)
@@ -2044,6 +2327,8 @@ struct DFlashDrafter::Impl {
       has_selector = true;
       spec.is_dflash2 = true;
     }
+    use_sparse_prop = has_selector || dflash_v1_sparse_enabled();
+    sparse_top_k = has_selector ? spec.selector_top_k : kDefaultSparseTopK;
 
     layers.resize(static_cast<size_t>(spec.n_layer));
     bool any_conv = false;
@@ -2164,7 +2449,7 @@ struct DFlashDrafter::Impl {
       cuda_graph_disabled = true;
     }
 
-    if (has_selector) {
+    if (use_sparse_prop) {
       const size_t s1_elems = mw * kTopKChunks * kMaxSelTopK;
       const size_t ck_elems = mw * kMaxSelTopK;
       AXD_DF_CK(cudaMalloc(&d_topk_s1_val, s1_elems * sizeof(float)));
@@ -2174,7 +2459,9 @@ struct DFlashDrafter::Impl {
       AXD_DF_CK(cudaMalloc(&d_cand_ids, ck_elems * sizeof(int32_t)));
       AXD_DF_CK(cudaMalloc(&d_row_mass, mw * sizeof(float)));
       AXD_DF_CK(cudaMalloc(&d_cand_probs, ck_elems * sizeof(float)));
-      AXD_DF_CK(cudaMalloc(&d_sel_hidden, mw * spec.selector_rank * sizeof(float)));
+      if (has_selector) {
+        AXD_DF_CK(cudaMalloc(&d_sel_hidden, mw * spec.selector_rank * sizeof(float)));
+      }
       AXD_DF_CK(cudaMalloc(&d_proposal, sizeof(DFlashProposal)));
       AXD_DF_CK(cudaMallocHost(&h_proposal_pin, sizeof(DFlashProposal)));
     }
@@ -2582,13 +2869,20 @@ struct DFlashDrafter::Impl {
             d_batch_slot_ids, lg.kv_cap_tokens);
 
         const uint32_t* layer_mask = lg.is_causal ? reinterpret_cast<const uint32_t*>(d_row_idx) : d_bidir_mask;
-        launch_df_flash_batch_attn(
+        const bool wo_fuse_vtq = df_is_vtq(lg.wo.type) && lg.wo.fitq_sp && use_wmma_fp16 && (d_x_rot_f16 != nullptr) &&
+                                 (spec.head_dim == 128 || spec.head_dim == 256);
+        const bool wo_fused = launch_df_flash_batch_attn(
             stream, d_q, lg.d_k_cache, lg.d_v_cache,
             M_total, spec.n_head, spec.n_head_kv, spec.head_dim, attn_scale,
             lg.is_sliding, lg.is_sliding ? spec.sliding_window : 0, ring_or_cap, lg.kv_cap_tokens,
-            d_positions, d_slots, layer_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out);
+            d_positions, d_slots, layer_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out,
+            wo_fuse_vtq ? d_x_rot_f16 : nullptr, /*write_attn_out=*/!wo_fuse_vtq);
 
-        linear_proj(lg.wo, d_attn_out, M_total, d_proj_tmp);
+        if (wo_fused) {
+          linear_prequant(lg.wo, d_attn_out, M_total, d_proj_tmp);
+        } else {
+          linear_proj(lg.wo, d_attn_out, M_total, d_proj_tmp);
+        }
         const float* d_attn_res = d_proj_tmp;
         if (lg.has_attn_conv) {
           k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, stream>>>(
@@ -2680,29 +2974,37 @@ struct DFlashDrafter::Impl {
                                           d_w_unpack_scratch, unpack_scratch_bytes,
                                           head.fitq_sp);
 
-      if (has_selector) {
-        if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
-          linear_prequant(w_sel_hidden, d_x_norm, n_draft_total, d_sel_hidden);
-        } else {
-          linear_proj(w_sel_hidden, d_x_norm, n_draft_total, d_sel_hidden);
+      if (use_sparse_prop) {
+        if (has_selector) {
+          if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
+            linear_prequant(w_sel_hidden, d_x_norm, n_draft_total, d_sel_hidden);
+          } else {
+            linear_proj(w_sel_hidden, d_x_norm, n_draft_total, d_sel_hidden);
+          }
         }
         if (spec.output_multiplier != 1.0f || spec.final_logit_softcap > 0.0f) {
           const int ltot = n_draft_total * head.n_vocab;
           k_scale_and_softcap_inplace<<<(ltot + 255) / 256, 256, 0, stream>>>(
               d_logits, ltot, spec.output_multiplier, spec.final_logit_softcap);
         }
-        const int top_k = spec.selector_top_k;
+        const int top_k = sparse_top_k;
         const dim3 s1_grid(static_cast<unsigned>(kTopKChunks), static_cast<unsigned>(n_draft_total));
         k_topk_stage1<<<s1_grid, 256, 0, stream>>>(
             d_logits, head.n_vocab, top_k, d_topk_s1_val, d_topk_s1_idx, d_topk_s1_lse);
         k_topk_stage2<<<n_draft_total, 256, 0, stream>>>(
             d_topk_s1_val, d_topk_s1_idx, d_topk_s1_lse, top_k, d_cand_unary, d_cand_ids, d_row_mass);
-        k_dflash2_selector_parallel_batch<<<B, 512, 0, stream>>>(
-            d_cand_unary, d_cand_ids, d_sel_hidden,
-            w_sel_pred.d_ptr, w_sel_pred.type, w_sel_pred.row_bytes, w_sel_pred.split_q8_256,
-            w_sel_succ.d_ptr, w_sel_succ.type, w_sel_succ.row_bytes, w_sel_succ.split_q8_256,
-            head.n_vocab, spec.selector_rank, top_k,
-            d_batch_sel, d_argmax, any_stochastic ? d_cand_probs : nullptr);
+        if (has_selector) {
+          k_dflash2_selector_parallel_batch<<<B, 512, 0, stream>>>(
+              d_cand_unary, d_cand_ids, d_sel_hidden,
+              w_sel_pred.d_ptr, w_sel_pred.type, w_sel_pred.row_bytes, w_sel_pred.split_q8_256,
+              w_sel_succ.d_ptr, w_sel_succ.type, w_sel_succ.row_bytes, w_sel_succ.split_q8_256,
+              head.n_vocab, spec.selector_rank, top_k,
+              d_batch_sel, d_argmax, any_stochastic ? d_cand_probs : nullptr);
+        } else {
+          k_dflash_v1_proposal_batch<<<B, 32, 0, stream>>>(
+              d_cand_unary, d_cand_ids, head.n_vocab, top_k,
+              d_batch_sel, d_argmax, any_stochastic ? d_cand_probs : nullptr);
+        }
       } else {
         kern::gpu::launch_logit_softcap_and_argmax(stream, d_logits, n_draft_total, head.n_vocab,
                                                    spec.final_logit_softcap, d_argmax,
@@ -2759,14 +3061,14 @@ struct DFlashDrafter::Impl {
                                 static_cast<size_t>(n_draft_total) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream));
     }
-    if (has_selector && sparse_cand_ids_out) {
+    if (use_sparse_prop && sparse_cand_ids_out) {
       AXD_DF_CK(cudaMemcpyAsync(sparse_cand_ids_out, d_cand_ids,
-                                static_cast<size_t>(n_draft_total * spec.selector_top_k) * sizeof(int32_t),
+                                static_cast<size_t>(n_draft_total * sparse_top_k) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream));
     }
-    if (has_selector && sparse_cand_probs_out && any_stochastic) {
+    if (use_sparse_prop && sparse_cand_probs_out && any_stochastic) {
       AXD_DF_CK(cudaMemcpyAsync(sparse_cand_probs_out, d_cand_probs,
-                                static_cast<size_t>(n_draft_total * spec.selector_top_k) * sizeof(float),
+                                static_cast<size_t>(n_draft_total * sparse_top_k) * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream));
     }
     AXD_DF_CK(cudaStreamSynchronize(stream));
@@ -2953,6 +3255,8 @@ struct DFlashDrafter::Tp2Impl {
   std::vector<int> slot_max_committed;
   float eff_embd_scale = 1.0f;
   bool has_selector = false;
+  bool use_sparse_prop = false;
+  int sparse_top_k = kDefaultSparseTopK;
   bool cuda_graph_disabled = false;
   bool ll16_fp32 = false;
   int common_sm_count = 80;
@@ -3015,6 +3319,8 @@ struct DFlashDrafter::Tp2Impl {
       has_selector = true;
       spec.is_dflash2 = true;
     }
+    use_sparse_prop = has_selector || dflash_v1_sparse_enabled();
+    sparse_top_k = has_selector ? spec.selector_top_k : kDefaultSparseTopK;
     for (int l = 0; l < spec.n_layer; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
       if (mf.tensor(p + "attn_conv_base.weight") != nullptr || mf.tensor(p + "ffn_conv_base.weight") != nullptr) {
@@ -3216,7 +3522,7 @@ struct DFlashDrafter::Tp2Impl {
 
       const size_t s1_elems = mw * kTopKChunks * kMaxSelTopK;
       const size_t ck_elems = mw * kMaxSelTopK;
-      if (has_selector) {
+      if (use_sparse_prop) {
         AXD_DF_CK(cudaMalloc(&rs.d_topk_s1_val, s1_elems * sizeof(float)));
         AXD_DF_CK(cudaMalloc(&rs.d_topk_s1_idx, s1_elems * sizeof(int32_t)));
         AXD_DF_CK(cudaMalloc(&rs.d_topk_s1_lse, mw * kTopKChunks * sizeof(float)));
@@ -3230,10 +3536,12 @@ struct DFlashDrafter::Tp2Impl {
         AXD_DF_CK(cudaMalloc(&rs.d_peer_lse, mw * sizeof(float)));
         AXD_DF_CK(cudaMalloc(&rs.d_peer_topk_seq, sizeof(uint32_t)));
         AXD_DF_CK(cudaMemset(rs.d_peer_topk_seq, 0, sizeof(uint32_t)));
-        if (has_selector) {
+        if (use_sparse_prop) {
           AXD_DF_CK(cudaMalloc(&rs.d_row_mass, mw * sizeof(float)));
           AXD_DF_CK(cudaMalloc(&rs.d_cand_probs, ck_elems * sizeof(float)));
-          AXD_DF_CK(cudaMalloc(&rs.d_sel_hidden, mw * spec.selector_rank * sizeof(float)));
+          if (has_selector) {
+            AXD_DF_CK(cudaMalloc(&rs.d_sel_hidden, mw * spec.selector_rank * sizeof(float)));
+          }
           AXD_DF_CK(cudaMalloc(&rs.d_proposal, sizeof(DFlashProposal)));
           AXD_DF_CK(cudaMallocHost(&rs.h_proposal_pin, sizeof(DFlashProposal)));
         }
@@ -3721,8 +4029,8 @@ struct DFlashDrafter::Tp2Impl {
                      float temperature, uint64_t rng_seed,
                      int32_t* sparse_cand_ids_out, float* sparse_cand_probs_out,
                      DFlashProposal* proposal_out, int max_draft_out) {
-    if (proposal_out && !has_selector) {
-      vx::fail("DFlashDrafter(TP=2)::propose_block: proposal_out requires a DFlash-2 candidate selector");
+    if (proposal_out && !use_sparse_prop) {
+      vx::fail("DFlashDrafter(TP=2)::propose_block: proposal_out requires sparse proposal mode");
     }
     if (verify_size <= 1) return;
     const int q_len = std::min(verify_size, spec.block_size);
@@ -3875,7 +4183,9 @@ struct DFlashDrafter::Tp2Impl {
               /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
               rs.d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
-          kern::gpu::launch_flash_attention<false>(
+          const bool wo_fuse_vtq = df_is_vtq(lg.wo.type) && lg.wo.fitq_sp && rs.use_wmma_fp16 &&
+                                   (rs.d_x_rot_f16 != nullptr) && (spec.head_dim == 128 || spec.head_dim == 256);
+          const bool wo_fused = kern::gpu::launch_flash_attention<false>(
               rs.stream,
               rs.d_q, lg.d_k_cache, lg.d_v_cache,
               q_len, /*prefix_len=*/0, lg.n_head_local, lg.n_head_kv_local, spec.head_dim,
@@ -3885,9 +4195,15 @@ struct DFlashDrafter::Tp2Impl {
               lg.is_causal ? nullptr : rs.d_bidir_mask,
               rs.d_attn_out,
               nullptr, nullptr,
-              &rs.d_step_meta->prefix_len);
+              &rs.d_step_meta->prefix_len,
+              nullptr, 0, 0,
+              wo_fuse_vtq ? rs.d_x_rot_f16 : nullptr, /*write_attn_out=*/!wo_fuse_vtq);
 
-          linear_proj(r, lg.wo, rs.d_attn_out, q_len, rs.d_proj_tmp);
+          if (wo_fused) {
+            linear_prequant(r, lg.wo, rs.d_attn_out, q_len, rs.d_proj_tmp);
+          } else {
+            linear_proj(r, lg.wo, rs.d_attn_out, q_len, rs.d_proj_tmp);
+          }
           if (lg.has_attn_conv) {
             allreduce_ll16(r, rs.d_proj_tmp, nullptr, q_len, &rs.d_step_meta->tp_epoch, 2 * l);
             k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, rs.stream>>>(
@@ -3981,13 +4297,13 @@ struct DFlashDrafter::Tp2Impl {
         }
 
         const int head_sync_id = 2 * spec.n_layer;
-        if (has_selector) {
+        if (use_sparse_prop) {
           if (head.local_rows > 0 && (spec.output_multiplier != 1.0f || spec.final_logit_softcap > 0.0f)) {
             const int ltot = n_draft * head.local_rows;
             k_scale_and_softcap_inplace<<<(ltot + 255) / 256, 256, 0, rs.stream>>>(
                 rs.d_logits, ltot, spec.output_multiplier, spec.final_logit_softcap);
           }
-          const int top_k = spec.selector_top_k;
+          const int top_k = sparse_top_k;
           const dim3 s1_grid(static_cast<unsigned>(kTopKChunks), static_cast<unsigned>(n_draft));
           k_topk_stage1<<<s1_grid, 256, 0, rs.stream>>>(
               rs.d_logits, head.local_rows, top_k,
@@ -4003,27 +4319,39 @@ struct DFlashDrafter::Tp2Impl {
                 rk[0].d_peer_cand_unary, rk[0].d_peer_cand_ids, rk[0].d_peer_lse, rk[0].d_peer_topk_seq,
                 &rs.d_step_meta->tp_epoch, head_sync_id);
           } else {
-            // Overlap `w_sel_hidden` projection with Rank 1's ~2 KB NVLink Top-K push!
-            if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
-              linear_prequant(0, rs.w_sel_hidden, rs.d_x_norm, n_draft, rs.d_sel_hidden);
-            } else {
-              linear_proj(0, rs.w_sel_hidden, rs.d_x_norm, n_draft, rs.d_sel_hidden);
+            if (has_selector) {
+              // Overlap `w_sel_hidden` projection with Rank 1's ~2 KB NVLink Top-K push!
+              if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
+                linear_prequant(0, rs.w_sel_hidden, rs.d_x_norm, n_draft, rs.d_sel_hidden);
+              } else {
+                linear_proj(0, rs.w_sel_hidden, rs.d_x_norm, n_draft, rs.d_sel_hidden);
+              }
             }
             k_tp2_merge_topk_and_mass<<<n_draft, 32, 0, rs.stream>>>(
                 rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
                 rs.d_peer_cand_unary, rs.d_peer_cand_ids, rs.d_peer_lse,
                 rs.d_peer_topk_seq, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
                 top_k, rs.d_row_mass);
-            k_dflash2_selector_parallel<<<1, 512, 0, rs.stream>>>(
-                rs.d_cand_unary, rs.d_cand_ids, rs.d_row_mass, rs.d_sel_hidden,
-                rs.w_sel_pred.d_ptr, rs.w_sel_pred.type, rs.w_sel_pred.row_bytes, rs.w_sel_pred.split_q8_256,
-                rs.w_sel_succ.d_ptr, rs.w_sel_succ.type, rs.w_sel_succ.row_bytes, rs.w_sel_succ.split_q8_256,
-                head.n_vocab, n_draft, spec.selector_rank, top_k,
-                0, 0.0f, 0ULL,
-                rs.d_argmax,
-                stochastic ? rs.d_cand_probs : nullptr,
-                want_prop ? rs.d_proposal : nullptr,
-                rs.d_step_meta);
+            if (has_selector) {
+              k_dflash2_selector_parallel<<<1, 512, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_row_mass, rs.d_sel_hidden,
+                  rs.w_sel_pred.d_ptr, rs.w_sel_pred.type, rs.w_sel_pred.row_bytes, rs.w_sel_pred.split_q8_256,
+                  rs.w_sel_succ.d_ptr, rs.w_sel_succ.type, rs.w_sel_succ.row_bytes, rs.w_sel_succ.split_q8_256,
+                  head.n_vocab, n_draft, spec.selector_rank, top_k,
+                  0, 0.0f, 0ULL,
+                  rs.d_argmax,
+                  stochastic ? rs.d_cand_probs : nullptr,
+                  want_prop ? rs.d_proposal : nullptr,
+                  rs.d_step_meta);
+            } else {
+              k_dflash_v1_proposal<<<1, 32, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_row_mass,
+                  head.n_vocab, n_draft, top_k,
+                  rs.d_argmax,
+                  stochastic ? rs.d_cand_probs : nullptr,
+                  want_prop ? rs.d_proposal : nullptr,
+                  rs.d_step_meta);
+            }
           }
         } else {
           kern::gpu::launch_logit_softcap_and_argmax(
@@ -4077,8 +4405,8 @@ struct DFlashDrafter::Tp2Impl {
 
       // 1-Trip D2H + StreamSync on both GPUs!
       if (r == 0) {
-        if (has_selector) {
-          const int top_k = spec.selector_top_k;
+        if (use_sparse_prop) {
+          const int top_k = sparse_top_k;
           if (proposal_out) {
             AXD_DF_CK(cudaMemcpyAsync(rs.h_proposal_pin, rs.d_proposal,
                                       sizeof(DFlashProposal), cudaMemcpyDeviceToHost, rs.stream));
@@ -4354,13 +4682,20 @@ struct DFlashDrafter::Tp2Impl {
               rs.d_batch_slot_ids, lg.kv_cap_tokens);
 
           const uint32_t* layer_mask = lg.is_causal ? reinterpret_cast<const uint32_t*>(rs.d_row_idx) : rs.d_bidir_mask;
-          launch_df_flash_batch_attn(
+          const bool wo_fuse_vtq = df_is_vtq(lg.wo.type) && lg.wo.fitq_sp && rs.use_wmma_fp16 &&
+                                   (rs.d_x_rot_f16 != nullptr) && (spec.head_dim == 128 || spec.head_dim == 256);
+          const bool wo_fused = launch_df_flash_batch_attn(
               rs.stream, rs.d_q, lg.d_k_cache, lg.d_v_cache,
               M_total, lg.n_head_local, lg.n_head_kv_local, spec.head_dim, attn_scale,
               lg.is_sliding, lg.is_sliding ? spec.sliding_window : 0, ring_or_cap, lg.kv_cap_tokens,
-              rs.d_positions, d_slots, layer_mask, rs.d_batch_slot_ids, rs.d_batch_prefix_lens, rs.d_attn_out);
+              rs.d_positions, d_slots, layer_mask, rs.d_batch_slot_ids, rs.d_batch_prefix_lens, rs.d_attn_out,
+              wo_fuse_vtq ? rs.d_x_rot_f16 : nullptr, /*write_attn_out=*/!wo_fuse_vtq);
 
-          linear_proj(r, lg.wo, rs.d_attn_out, M_total, rs.d_proj_tmp);
+          if (wo_fused) {
+            linear_prequant(r, lg.wo, rs.d_attn_out, M_total, rs.d_proj_tmp);
+          } else {
+            linear_proj(r, lg.wo, rs.d_attn_out, M_total, rs.d_proj_tmp);
+          }
           if (lg.has_attn_conv) {
             allreduce_ll16(r, rs.d_proj_tmp, nullptr, M_total, &rs.d_step_meta->tp_epoch, 2 * l);
             k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, rs.stream>>>(
@@ -4457,13 +4792,13 @@ struct DFlashDrafter::Tp2Impl {
         }
 
         const int head_sync_id = 2 * spec.n_layer;
-        if (has_selector) {
+        if (use_sparse_prop) {
           if (head.local_rows > 0 && (spec.output_multiplier != 1.0f || spec.final_logit_softcap > 0.0f)) {
             const int ltot = n_draft_total * head.local_rows;
             k_scale_and_softcap_inplace<<<(ltot + 255) / 256, 256, 0, rs.stream>>>(
                 rs.d_logits, ltot, spec.output_multiplier, spec.final_logit_softcap);
           }
-          const int top_k = spec.selector_top_k;
+          const int top_k = sparse_top_k;
           const dim3 s1_grid(static_cast<unsigned>(kTopKChunks), static_cast<unsigned>(n_draft_total));
           k_topk_stage1<<<s1_grid, 256, 0, rs.stream>>>(
               rs.d_logits, head.local_rows, top_k,
@@ -4479,22 +4814,30 @@ struct DFlashDrafter::Tp2Impl {
                 rk[0].d_peer_cand_unary, rk[0].d_peer_cand_ids, rk[0].d_peer_lse, rk[0].d_peer_topk_seq,
                 &rs.d_step_meta->tp_epoch, head_sync_id);
           } else {
-            if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
-              linear_prequant(0, rs.w_sel_hidden, rs.d_x_norm, n_draft_total, rs.d_sel_hidden);
-            } else {
-              linear_proj(0, rs.w_sel_hidden, rs.d_x_norm, n_draft_total, rs.d_sel_hidden);
+            if (has_selector) {
+              if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
+                linear_prequant(0, rs.w_sel_hidden, rs.d_x_norm, n_draft_total, rs.d_sel_hidden);
+              } else {
+                linear_proj(0, rs.w_sel_hidden, rs.d_x_norm, n_draft_total, rs.d_sel_hidden);
+              }
             }
             k_tp2_merge_topk_and_mass<<<n_draft_total, 32, 0, rs.stream>>>(
                 rs.d_cand_unary, rs.d_cand_ids, rs.d_shard_lse,
                 rs.d_peer_cand_unary, rs.d_peer_cand_ids, rs.d_peer_lse,
                 rs.d_peer_topk_seq, &rs.d_step_meta->tp_epoch, head_sync_id, rs.d_timeout_flag,
                 top_k, rs.d_row_mass);
-            k_dflash2_selector_parallel_batch<<<B, 512, 0, rs.stream>>>(
-                rs.d_cand_unary, rs.d_cand_ids, rs.d_sel_hidden,
-                rs.w_sel_pred.d_ptr, rs.w_sel_pred.type, rs.w_sel_pred.row_bytes, rs.w_sel_pred.split_q8_256,
-                rs.w_sel_succ.d_ptr, rs.w_sel_succ.type, rs.w_sel_succ.row_bytes, rs.w_sel_succ.split_q8_256,
-                head.n_vocab, spec.selector_rank, top_k,
-                rs.d_batch_sel, rs.d_argmax, any_stochastic ? rs.d_cand_probs : nullptr);
+            if (has_selector) {
+              k_dflash2_selector_parallel_batch<<<B, 512, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, rs.d_sel_hidden,
+                  rs.w_sel_pred.d_ptr, rs.w_sel_pred.type, rs.w_sel_pred.row_bytes, rs.w_sel_pred.split_q8_256,
+                  rs.w_sel_succ.d_ptr, rs.w_sel_succ.type, rs.w_sel_succ.row_bytes, rs.w_sel_succ.split_q8_256,
+                  head.n_vocab, spec.selector_rank, top_k,
+                  rs.d_batch_sel, rs.d_argmax, any_stochastic ? rs.d_cand_probs : nullptr);
+            } else {
+              k_dflash_v1_proposal_batch<<<B, 32, 0, rs.stream>>>(
+                  rs.d_cand_unary, rs.d_cand_ids, head.n_vocab, top_k,
+                  rs.d_batch_sel, rs.d_argmax, any_stochastic ? rs.d_cand_probs : nullptr);
+            }
           }
         } else {
           kern::gpu::launch_logit_softcap_and_argmax(
@@ -4552,14 +4895,14 @@ struct DFlashDrafter::Tp2Impl {
                                     static_cast<size_t>(n_draft_total) * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost, rs.stream));
         }
-        if (has_selector && sparse_cand_ids_out) {
+        if (use_sparse_prop && sparse_cand_ids_out) {
           AXD_DF_CK(cudaMemcpyAsync(sparse_cand_ids_out, rs.d_cand_ids,
-                                    static_cast<size_t>(n_draft_total * spec.selector_top_k) * sizeof(int32_t),
+                                    static_cast<size_t>(n_draft_total * sparse_top_k) * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost, rs.stream));
         }
-        if (has_selector && sparse_cand_probs_out && any_stochastic) {
+        if (use_sparse_prop && sparse_cand_probs_out && any_stochastic) {
           AXD_DF_CK(cudaMemcpyAsync(sparse_cand_probs_out, rs.d_cand_probs,
-                                    static_cast<size_t>(n_draft_total * spec.selector_top_k) * sizeof(float),
+                                    static_cast<size_t>(n_draft_total * sparse_top_k) * sizeof(float),
                                     cudaMemcpyDeviceToHost, rs.stream));
         }
       }
@@ -4613,6 +4956,13 @@ int DFlashDrafter::max_slots() const { return tp2_impl_ ? tp2_impl_->num_slots :
 int DFlashDrafter::block_size() const { return spec().block_size; }
 bool DFlashDrafter::has_candidate_selector() const { return tp2_impl_ ? tp2_impl_->has_selector : impl_->has_selector; }
 int DFlashDrafter::selector_top_k() const { return spec().selector_top_k; }
+bool DFlashDrafter::has_sparse_proposal() const {
+  return tp2_impl_ ? tp2_impl_->use_sparse_prop : impl_->use_sparse_prop;
+}
+int DFlashDrafter::proposal_top_k() const {
+  if (!has_sparse_proposal()) return 0;
+  return tp2_impl_ ? tp2_impl_->sparse_top_k : impl_->sparse_top_k;
+}
 int DFlashDrafter::committed_len() const { return tp2_impl_ ? tp2_impl_->committed_len : impl_->committed_len; }
 int DFlashDrafter::committed_len_slot(int slot_id) const {
   if (tp2_impl_) {
@@ -4839,8 +5189,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
   const int q_len = std::min(verify_size, impl_->spec.block_size);
   const int n_draft_body = q_len - 1;
   const int n_draft = (max_draft_out > 0 && max_draft_out < n_draft_body) ? max_draft_out : n_draft_body;
-  if (proposal_out && !impl_->has_selector) {
-    vx::fail("DFlashDrafter::propose_block: proposal_out requires a DFlash-2 candidate selector");
+  if (proposal_out && !impl_->use_sparse_prop) {
+    vx::fail("DFlashDrafter::propose_block: proposal_out requires sparse proposal mode");
   }
   const auto t0 = std::chrono::steady_clock::now();
   AXD_DF_CK(cudaSetDevice(impl_->device));
@@ -4953,7 +5303,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
           /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
           impl_->d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
-      kern::gpu::launch_flash_attention<false>(
+      const bool wo_fuse_vtq = df_is_vtq(lg.wo.type) && lg.wo.fitq_sp && impl_->use_wmma_fp16 &&
+                               (impl_->d_x_rot_f16 != nullptr) && (s.head_dim == 128 || s.head_dim == 256);
+      const bool wo_fused = kern::gpu::launch_flash_attention<false>(
           impl_->stream,
           impl_->d_q, lg.d_k_cache, lg.d_v_cache,
           q_len, /*prefix_len=*/0, s.n_head, s.n_head_kv, s.head_dim,
@@ -4963,9 +5315,15 @@ void DFlashDrafter::propose_block(int32_t root_token,
           lg.is_causal ? nullptr : impl_->d_bidir_mask,
           impl_->d_attn_out,
           nullptr, nullptr,
-          &impl_->d_step_meta->prefix_len);
+          &impl_->d_step_meta->prefix_len,
+          nullptr, 0, 0,
+          wo_fuse_vtq ? impl_->d_x_rot_f16 : nullptr, /*write_attn_out=*/!wo_fuse_vtq);
 
-      impl_->linear_proj(lg.wo, impl_->d_attn_out, q_len, impl_->d_proj_tmp);
+      if (wo_fused) {
+        impl_->linear_prequant(lg.wo, impl_->d_attn_out, q_len, impl_->d_proj_tmp);
+      } else {
+        impl_->linear_proj(lg.wo, impl_->d_attn_out, q_len, impl_->d_proj_tmp);
+      }
       const float* d_attn_res = impl_->d_proj_tmp;
       if (lg.has_attn_conv) {
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
@@ -5054,11 +5412,13 @@ void DFlashDrafter::propose_block(int32_t root_token,
                                         impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
                                         head.fitq_sp);
 
-    if (impl_->has_selector) {
-      if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
-        impl_->linear_prequant(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
-      } else {
-        impl_->linear_proj(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
+    if (impl_->use_sparse_prop) {
+      if (impl_->has_selector) {
+        if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {
+          impl_->linear_prequant(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
+        } else {
+          impl_->linear_proj(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
+        }
       }
 
       if (s.output_multiplier != 1.0f || s.final_logit_softcap > 0.0f) {
@@ -5066,7 +5426,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
         k_scale_and_softcap_inplace<<<(ltot + 255) / 256, 256, 0, impl_->stream>>>(
             impl_->d_logits, ltot, s.output_multiplier, s.final_logit_softcap);
       }
-      const int top_k = s.selector_top_k;
+      const int top_k = impl_->sparse_top_k;
       const dim3 s1_grid(static_cast<unsigned>(kTopKChunks), static_cast<unsigned>(n_draft));
       k_topk_stage1<<<s1_grid, 256, 0, impl_->stream>>>(
           impl_->d_logits, head.n_vocab, top_k,
@@ -5075,16 +5435,26 @@ void DFlashDrafter::propose_block(int32_t root_token,
           impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse,
           top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
 
-      k_dflash2_selector_parallel<<<1, 512, 0, impl_->stream>>>(
-          impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass, impl_->d_sel_hidden,
-          impl_->w_sel_pred.d_ptr, impl_->w_sel_pred.type, impl_->w_sel_pred.row_bytes, impl_->w_sel_pred.split_q8_256,
-          impl_->w_sel_succ.d_ptr, impl_->w_sel_succ.type, impl_->w_sel_succ.row_bytes, impl_->w_sel_succ.split_q8_256,
-          head.n_vocab, n_draft, s.selector_rank, top_k,
-          0, 0.0f, 0ULL,
-          impl_->d_argmax,
-          stochastic ? impl_->d_cand_probs : nullptr,
-          want_prop ? impl_->d_proposal : nullptr,
-          impl_->d_step_meta);
+      if (impl_->has_selector) {
+        k_dflash2_selector_parallel<<<1, 512, 0, impl_->stream>>>(
+            impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass, impl_->d_sel_hidden,
+            impl_->w_sel_pred.d_ptr, impl_->w_sel_pred.type, impl_->w_sel_pred.row_bytes, impl_->w_sel_pred.split_q8_256,
+            impl_->w_sel_succ.d_ptr, impl_->w_sel_succ.type, impl_->w_sel_succ.row_bytes, impl_->w_sel_succ.split_q8_256,
+            head.n_vocab, n_draft, s.selector_rank, top_k,
+            0, 0.0f, 0ULL,
+            impl_->d_argmax,
+            stochastic ? impl_->d_cand_probs : nullptr,
+            want_prop ? impl_->d_proposal : nullptr,
+            impl_->d_step_meta);
+      } else {
+        k_dflash_v1_proposal<<<1, 32, 0, impl_->stream>>>(
+            impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass,
+            head.n_vocab, n_draft, top_k,
+            impl_->d_argmax,
+            stochastic ? impl_->d_cand_probs : nullptr,
+            want_prop ? impl_->d_proposal : nullptr,
+            impl_->d_step_meta);
+      }
     } else {
       kern::gpu::launch_logit_softcap_and_argmax(impl_->stream, impl_->d_logits, n_draft, head.n_vocab,
                                                  s.final_logit_softcap, impl_->d_argmax,
@@ -5138,8 +5508,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
   }
   if (!launched_graph) emit_propose_gpu();
 
-  if (impl_->has_selector) {
-    const int top_k = s.selector_top_k;
+  if (impl_->use_sparse_prop) {
+    const int top_k = impl_->sparse_top_k;
     if (proposal_out) {
       AXD_DF_CK(cudaMemcpyAsync(impl_->h_proposal_pin, impl_->d_proposal,
                                 sizeof(DFlashProposal), cudaMemcpyDeviceToHost, impl_->stream));

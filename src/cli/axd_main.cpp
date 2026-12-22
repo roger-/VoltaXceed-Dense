@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -198,11 +199,37 @@ PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_ar
     out.drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*out.draft_mf, max_ctx, df_tp, std::max(1, dflash_slots));
   } else {
     const auto d_bound = axd::model::bind_dense_gguf(*out.draft_mf);
-    out.drafter_vram_reserve = d_bound.spec.total_model_bytes() + 128ull * 1024 * 1024;
+    // Reserve companion weights + baseline KV/M=512 workspace so Rank-0 target allocation leaves safe headroom.
+    out.drafter_vram_reserve = d_bound.spec.total_model_bytes() + 256ull * 1024 * 1024;
     out.draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
         axd::ref::load_raw_weights_from_gguf(*out.draft_mf, d_bound));
   }
   return out;
+}
+
+std::unique_ptr<axd::engine::HybridDenseEngine> create_companion_drafter_engine(
+    const axd::ref::RawDenseWeights& draft_rw,
+    const axd::plan::HardwareEnvelope& base_hw,
+    const axd::plan::SplitPlan& target_plan,
+    const axd::engine::EngineConfig& target_ecfg,
+    int max_ctx,
+    int kv_fmt) {
+  axd::plan::PlanOptions dpopts;
+  dpopts.max_context = max_ctx;
+  dpopts.spec_window_m = 1;
+  dpopts.kv_fp8_or_q8 = (kv_fmt == 1);
+  dpopts.kv_q4_fwht = (kv_fmt == 2);
+  dpopts.drafter_vram_bytes = 0;
+  // Margin was already deducted in `target_plan.usable_vram_budget`; avoid double-deducting on remaining VRAM.
+  dpopts.vram_margin_mb_override = 0;
+  const auto d_hw = axd::plan::remaining_vram_envelope_for_companion(base_hw, target_plan);
+  const auto dplan = axd::plan::build_split_plan(draft_rw.spec, d_hw, dpopts);
+  axd::engine::EngineConfig d_ecfg = target_ecfg;
+  d_ecfg.tp_devices.clear();
+  d_ecfg.keep_full_head_on_rank0 = false;
+  d_ecfg.max_slots = 1;
+  d_ecfg.lora_stack = nullptr;
+  return std::make_unique<axd::engine::HybridDenseEngine>(draft_rw, dplan, d_ecfg);
 }
 
 struct ResolvedGpuTopology {
@@ -1684,19 +1711,7 @@ int cmd_run(int argc, char** argv) {
                 drafter_vram_reserve / 1048576.0,
                 std::chrono::duration<double>(td1 - td0).count());
   } else if (use_companion && draft_rw) {
-    axd::plan::PlanOptions dpopts;
-    dpopts.max_context = max_ctx;
-    dpopts.spec_window_m = 1;
-    dpopts.kv_fp8_or_q8 = (kv_fmt == 1);
-    dpopts.kv_q4_fwht = (kv_fmt == 2);
-    dpopts.drafter_vram_bytes = 0;
-    const auto dplan = axd::plan::build_split_plan(draft_rw->spec, hw, dpopts);
-    axd::engine::EngineConfig d_ecfg = ecfg;
-    d_ecfg.tp_devices.clear();
-    d_ecfg.keep_full_head_on_rank0 = false;
-    d_ecfg.max_slots = 1;
-    d_ecfg.lora_stack = nullptr;
-    draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, d_ecfg);
+    draft_eng = create_companion_drafter_engine(*draft_rw, hw, target_eng.split_plan(), ecfg, max_ctx, kv_fmt);
     draft_rw.reset();
     draft_mf.reset();
   }
@@ -1958,7 +1973,7 @@ int cmd_run(int argc, char** argv) {
           target_eng.reset_all_kv();
           const bool batch_spec_enabled = (drafter_arg != "none") && (spec_m > 1) && srv_topo.use_batched_spec;
           const int df_max_slots = (dflash_eng && batch_spec_enabled) ? dflash_eng->max_slots() : 0;
-          const int df_top_k = (dflash_eng && dflash_eng->has_candidate_selector()) ? dflash_eng->selector_top_k() : 0;
+          const int df_top_k = (dflash_eng && dflash_eng->has_sparse_proposal()) ? dflash_eng->proposal_top_k() : 0;
           if (dflash_eng && df_max_slots > 0) {
             dflash_eng->reset_all_kv();
             target_eng.configure_target_taps_multi_slot(
@@ -2152,12 +2167,13 @@ int cmd_run(int argc, char** argv) {
               std::vector<axd::spec::BatchTapIngestItem> tap_ingests;
               tap_ingests.reserve(static_cast<size_t>(M_total));
 
-              for (int bi = 0; bi < B; ++bi) {
+              std::vector<axd::spec::BatchSpecChainVerifyResult> vr_list(static_cast<size_t>(B));
+              auto run_verify_slot = [&](int bi, std::vector<float>& scratch) {
                 const auto& pl = plans[static_cast<size_t>(bi)];
                 const int s = pl.slot_id;
                 const int rem_gen = std::max(1, lim_toks - static_cast<int>(gen_toks[static_cast<size_t>(s)].size()));
                 const bool has_df_probs = pl.use_dflash && (df_top_k > 0) && (temp > 0.0f);
-                const auto vr = axd::spec::verify_batch_spec_chain(
+                vr_list[static_cast<size_t>(bi)] = axd::spec::verify_batch_spec_chain(
                     pl.chain,
                     argmax_out.data() + pl.row_off,
                     need_logits ? (logits_buf.data() + static_cast<size_t>(pl.row_off) * static_cast<size_t>(V)) : nullptr,
@@ -2166,7 +2182,40 @@ int cmd_run(int argc, char** argv) {
                     has_df_probs ? (df_cand_ids.data() + static_cast<size_t>(pl.draft_off) * static_cast<size_t>(df_top_k)) : nullptr,
                     has_df_probs ? (df_cand_probs.data() + static_cast<size_t>(pl.draft_off) * static_cast<size_t>(df_top_k)) : nullptr,
                     has_df_probs ? df_top_k : 0,
-                    rem_gen, is_stop_id, rngs[static_cast<size_t>(s)], probs_scratch);
+                    rem_gen, is_stop_id, rngs[static_cast<size_t>(s)], scratch);
+              };
+              // Race-free parallel batch verification (`OPT-9`): eliminates single-thread softmax bottleneck at C=16 T>0!
+              if (need_logits && !grammar && B >= 4 && V >= 32768) {
+                const int n_thr = std::min(B, 8);
+                std::vector<std::thread> workers;
+                std::vector<std::exception_ptr> worker_excs(static_cast<size_t>(n_thr));
+                workers.reserve(static_cast<size_t>(n_thr));
+                for (int t = 0; t < n_thr; ++t) {
+                  workers.emplace_back([&, t, n_thr]() {
+                    try {
+                      std::vector<float> local_scratch;
+                      for (int bi = t; bi < B; bi += n_thr) {
+                        run_verify_slot(bi, local_scratch);
+                      }
+                    } catch (...) {
+                      worker_excs[static_cast<size_t>(t)] = std::current_exception();
+                    }
+                  });
+                }
+                for (auto& w : workers) w.join();
+                for (const auto& ep : worker_excs) {
+                  if (ep) std::rethrow_exception(ep);
+                }
+              } else {
+                for (int bi = 0; bi < B; ++bi) {
+                  run_verify_slot(bi, probs_scratch);
+                }
+              }
+
+              for (int bi = 0; bi < B; ++bi) {
+                const auto& pl = plans[static_cast<size_t>(bi)];
+                const int s = pl.slot_id;
+                const auto& vr = vr_list[static_cast<size_t>(bi)];
 
                 commits.push_back(axd::engine::BatchSpecCommit{s, pl.chain.data(), vr.accepted_count});
                 if (!df_reqs.empty() && df_synced[static_cast<size_t>(s)] && s < df_max_slots && vr.accepted_count > 0) {
@@ -2607,19 +2656,7 @@ int cmd_serve(int argc, char** argv) {
                 drafter_vram_reserve / 1048576.0,
                 std::chrono::duration<double>(td1 - td0).count());
   } else if (use_companion && draft_rw) {
-    axd::plan::PlanOptions dpopts;
-    dpopts.max_context = max_ctx;
-    dpopts.spec_window_m = 1;
-    dpopts.kv_fp8_or_q8 = (kv_fmt == 1);
-    dpopts.kv_q4_fwht = (kv_fmt == 2);
-    dpopts.drafter_vram_bytes = 0;
-    const auto dplan = axd::plan::build_split_plan(draft_rw->spec, hw, dpopts);
-    axd::engine::EngineConfig d_ecfg = ecfg;
-    d_ecfg.tp_devices.clear();
-    d_ecfg.keep_full_head_on_rank0 = false;
-    d_ecfg.max_slots = 1;
-    d_ecfg.lora_stack = nullptr;
-    draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, d_ecfg);
+    draft_eng = create_companion_drafter_engine(*draft_rw, hw, target_eng.split_plan(), ecfg, max_ctx, kv_fmt);
     draft_rw.reset();
     draft_mf.reset();
   }
@@ -2813,18 +2850,7 @@ int cmd_chat(int argc, char** argv) {
     dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*comp.draft_mf, target_eng, device, max_ctx);
     comp.draft_mf.reset();
   } else if (comp.draft_rw) {
-    axd::plan::PlanOptions dpopts;
-    dpopts.max_context = max_ctx;
-    dpopts.spec_window_m = 1;
-    dpopts.kv_fp8_or_q8 = (kv_fmt == 1);
-    dpopts.kv_q4_fwht = (kv_fmt == 2);
-    dpopts.drafter_vram_bytes = 0;
-    const auto dplan = axd::plan::build_split_plan(comp.draft_rw->spec, hw, dpopts);
-    axd::engine::EngineConfig d_ecfg = ecfg;
-    d_ecfg.tp_devices.clear();
-    d_ecfg.keep_full_head_on_rank0 = false;
-    d_ecfg.lora_stack = nullptr;
-    draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*comp.draft_rw, dplan, d_ecfg);
+    draft_eng = create_companion_drafter_engine(*comp.draft_rw, hw, target_eng.split_plan(), ecfg, max_ctx, kv_fmt);
     comp.draft_rw.reset();
     comp.draft_mf.reset();
   }

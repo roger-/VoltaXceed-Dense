@@ -703,6 +703,15 @@ __device__ __forceinline__ void vtq_qp_decode_raw_lut(
   }
 }
 
+// Fast 3-bit -> 4-bit nibble packers for Volta `PRMT` (`2x` fewer shift/mask ops on `VTQ_T3` / `VTQ_T3P5`, bit-exact!):
+__device__ __forceinline__ uint32_t vtq_pack4_b3(uint32_t w12) {
+  return (w12 & 0x007u) | ((w12 & 0x038u) << 1) | ((w12 & 0x1C0u) << 2) | ((w12 & 0xE00u) << 3);
+}
+
+__device__ __forceinline__ uint32_t vtq_pack3_b3_u7(uint32_t w9, uint32_t u7) {
+  return (w9 & 0x007u) | ((w9 & 0x038u) << 1) | ((w9 & 0x1C0u) << 2) | ((u7 & 7u) << 12);
+}
+
 // Fast `PRMT` 4-bit & 5-bit codebook selectors (ZERO `SHFL`, ZERO `LDS.U32`, pure Volta ALU `PRMT + LOP3`!):
 __device__ __forceinline__ uint32_t vtq_lut4_b4_nibs(
     uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t nibs4) {
@@ -771,37 +780,48 @@ __device__ __forceinline__ void vtq_qp_decode_raw_cb(
     }
   } else if constexpr (VTYPE == kVTQ_T3) {
     const uint32_t hi32 = raw.hi32;
+#if defined(__CUDA_ARCH__)
+    const uint32_t rw[4] = {
+        __byte_perm(raw.u.x, hi32, 0x4410u), __byte_perm(raw.u.x, hi32, 0x5532u),
+        __byte_perm(raw.u.y, hi32, 0x6610u), __byte_perm(raw.u.y, hi32, 0x7732u)};
+#else
     const uint32_t rw[4] = {
         (raw.u.x & 0xFFFFu) | ((hi32 & 0xFFu) << 16), (raw.u.x >> 16) | (((hi32 >> 8) & 0xFFu) << 16),
         (raw.u.y & 0xFFFFu) | (((hi32 >> 16) & 0xFFu) << 16), (raw.u.y >> 16) | (((hi32 >> 24) & 0xFFu) << 16)};
+#endif
+    // All 4 trellis states depend only on `rw[0..2]` -> issue all 3 `LDS.64` codebook fetches in parallel!
+    const uint2 v3_s[4] = {
+        make_uint2(0x75665335u, 0xB9A39284u),
+        cb.b3[((rw[0] >> 1) & 1u) | ((rw[0] >> 3) & 2u)],
+        cb.b3[((rw[1] >> 1) & 1u) | ((rw[1] >> 3) & 2u)],
+        cb.b3[((rw[2] >> 1) & 1u) | ((rw[2] >> 3) & 2u)],
+    };
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
       const uint32_t r = rw[s], inv = 0u - (r & 1u);
       const uint32_t w = r ^ inv;
       const uint32_t u7 = ((w >> 21) & 6u) | (__popc(w & 0x092492u) & 1u);
-      uint32_t t3_lo, t3_hi;
-      if (s == 0) { t3_lo = 0x75665335u; t3_hi = 0xB9A39284u; }
-      else { const uint2 v3 = cb.b3[state]; t3_lo = v3.x; t3_hi = v3.y; }
-      const uint32_t lo = lut4_b3_words(t3_lo, t3_hi, (w >> 1) & 7u, (w >> 4) & 7u, (w >> 7) & 7u, (w >> 10) & 7u);
-      const uint32_t hi = lut4_b3_words(t3_lo, t3_hi, (w >> 13) & 7u, (w >> 16) & 7u, (w >> 19) & 7u, u7);
+      const uint32_t lo = prmt_u32(v3_s[s].x, v3_s[s].y, vtq_pack4_b3(w >> 1));
+      const uint32_t hi = prmt_u32(v3_s[s].x, v3_s[s].y, vtq_pack3_b3_u7(w >> 13, u7));
       mw[2 * s]     = (lo ^ inv) + (0x01010101u & inv);
       mw[2 * s + 1] = (hi ^ inv) + (0x01010101u & inv);
-      state = ((r >> 1) & 1u) | ((r >> 3) & 2u);
     }
   } else if constexpr (VTYPE == kVTQ_T3P5) {
     const uint32_t mid32 = raw.mid32, hi16 = raw.hi16;
+#if defined(__CUDA_ARCH__)
+    const uint32_t rw[4] = {
+        __byte_perm(raw.u.x, mid32, 0x4410u), __byte_perm(raw.u.x, mid32, 0x5532u),
+        __byte_perm(raw.u.y, mid32, 0x6610u), __byte_perm(raw.u.y, mid32, 0x7732u)};
+#else
     const uint32_t rw[4] = {
         (raw.u.x & 0xFFFFu) | ((mid32 & 0xFFu) << 16), (raw.u.x >> 16) | (((mid32 >> 8) & 0xFFu) << 16),
         (raw.u.y & 0xFFFFu) | (((mid32 >> 16) & 0xFFu) << 16), (raw.u.y >> 16) | (((mid32 >> 24) & 0xFFu) << 16)};
+#endif
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
       const uint32_t r = rw[s], h4 = (hi16 >> (4 * s)) & 0xFu;
       const uint32_t inv = 0u - (r & 1u);
       const uint32_t bw = r ^ inv, h = h4 ^ inv;
-      const uint32_t u0 = ((bw >> 1) & 7u)  | ((h & 1u) << 3);
-      const uint32_t u1 = ((bw >> 4) & 7u)  | ((h & 2u) << 2);
-      const uint32_t u2 = ((bw >> 7) & 7u)  | ((h & 4u) << 1);
-      const uint32_t u3 = ((bw >> 10) & 7u) | (h & 8u);
       const uint32_t u7 = ((bw >> 21) & 6u) | (__popc(bw & 0x092492u) & 1u);
       uint32_t w0, w1, w2, w3, t3_lo, t3_hi;
       if (s == 0) {
@@ -811,9 +831,12 @@ __device__ __forceinline__ void vtq_qp_decode_raw_cb(
         const uint4 v4 = cb.b4[state]; w0 = v4.x; w1 = v4.y; w2 = v4.z; w3 = v4.w;
         const uint2 v3 = cb.b3[state]; t3_lo = v3.x; t3_hi = v3.y;
       }
-      const uint32_t nibs = u0 | (u1 << 4) | (u2 << 8) | (u3 << 12);
-      const uint32_t lo = vtq_lut4_b4_nibs(w0, w1, w2, w3, nibs);
-      const uint32_t hi = lut4_b3_words(t3_lo, t3_hi, (bw >> 13) & 7u, (bw >> 16) & 7u, (bw >> 19) & 7u, u7);
+      // Direct 3-bit selector + 4-bit `h` byte-mask (eliminates packing `h` into nibbles only to mask it back out!):
+      const uint32_t sel_lo = vtq_pack4_b3(bw >> 1);
+      const uint32_t mh = (h & 1u) | ((h & 2u) << 3) | ((h & 4u) << 6) | ((h & 8u) << 9);
+      const uint32_t m = __byte_perm(0x0000FF00u, 0u, mh);
+      const uint32_t lo = (__byte_perm(w0, w1, sel_lo) & ~m) | (__byte_perm(w2, w3, sel_lo) & m);
+      const uint32_t hi = prmt_u32(t3_lo, t3_hi, vtq_pack3_b3_u7(bw >> 13, u7));
       mw[2 * s]     = (lo ^ inv) + (0x01010101u & inv);
       mw[2 * s + 1] = (hi ^ inv) + (0x01010101u & inv);
       state = ((r >> 1) & 1u) | ((r >> 3) & 2u);

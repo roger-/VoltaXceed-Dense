@@ -11,6 +11,7 @@
 #include "core/json.h"
 #include "engine/paged_kv.h"
 #include "kern/cpu_fitq_avx2.h"
+#include "kern/vtq_splitk_policy.h"
 #include "lora/lora_adapter.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
@@ -64,10 +65,18 @@ void test_gemma4_31b_anatomy_and_planner() {
   const auto plan_12g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
   const auto plan_24g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3090-24g"), opts);
 
-  AXD_EXPECT(plan_8g.attn_layers_in_vram == 60, "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM!");
+  AXD_EXPECT(plan_8g.attn_layers_in_vram >= 50 && plan_8g.total_vram_used_bytes <= plan_8g.usable_vram_budget,
+             "8GB RTX 3070 fits >=50 Attention layers under exact 2x K/V INT8 accounting within WDDM budget");
+  {
+    axd::plan::PlanOptions opts_q4 = opts;
+    opts_q4.kv_q4_fwht = true;
+    const auto plan_8g_q4 = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3070-8g"), opts_q4);
+    AXD_EXPECT(plan_8g_q4.attn_layers_in_vram == 60,
+               "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM with Q4-FWHT KV!");
+  }
   AXD_EXPECT(plan_12g.attn_layers_in_vram == 60, "All 60 Attention layers fit inside 12GB RTX 3060 VRAM!");
-  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 13,
-             "INT8 1536-slot SWA Ring + Unified K==V shrinks 16K KV cache by >13x (saves >13 GiB) vs naive FP16");
+  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 10,
+             "INT8 1536-slot SWA Ring + exact 2x K/V Global shrinks 16K KV cache by >10x (saves >12 GiB) vs naive FP16");
   AXD_EXPECT(plan_12g.ffn_vram_ratio > 0.35 && plan_12g.ffn_dma_ratio > 0.03 && plan_12g.ffn_cpu_ratio > 0.10,
              "12GB RTX 3060 engages balanced 3-Way (VRAM + PCIe DMA + Dual-NUMA INT8-AVX2) FFN split");
   AXD_EXPECT(plan_24g.host_pinned_dma_bytes == 0 && plan_24g.host_avx2_ram_bytes == 0,
@@ -88,6 +97,57 @@ void test_gemma4_31b_anatomy_and_planner() {
   const auto qwen_plan = axd::plan::build_split_plan(qwen_spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
   AXD_EXPECT(qwen_spec.act == axd::model::ActKind::SwiGLU, "Qwen3-32B binds as SwiGLU");
   AXD_EXPECT(qwen_plan.total_vram_used_bytes <= qwen_plan.usable_vram_budget, "WDDM budget strictly respected");
+
+  // Regression: exact 2x K/V Global cache sizing on `k_eq_v` layers (Gemma-4 31B) and model-dimension
+  // workspace + un-capped exact-sized 2-layer ping-pong budgeting for large 32B/70B 3-Way Hybrid plans (prevents OOM).
+  {
+    axd::plan::PlanOptions o32;
+    o32.max_context = 33280;
+    o32.spec_window_m = 16;
+    o32.kv_fp8_or_q8 = true;
+    o32.kv_q4_fwht = false;
+    o32.drafter_vram_bytes = 0;
+    const auto g31_v16 = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("v100-16g"), o32);
+    // 50 SWA * 1576 * 2 * 4096 * 1.03125 + 10 Global * 33280 * 2 * 2048 * 1.03125 = 2,071,592,960 B (~1.93 GiB)
+    const uint64_t expected_g31_kv =
+        static_cast<uint64_t>(std::ceil(50.0 * 1576.0 * 2.0 * 4096.0 * 1.03125)) +
+        static_cast<uint64_t>(std::ceil(10.0 * 33280.0 * 2.0 * 2048.0 * 1.03125));
+    AXD_EXPECT(g31_v16.kv_cache_vram_bytes >= expected_g31_kv - 64 &&
+                   g31_v16.kv_cache_vram_bytes <= expected_g31_kv + 64,
+               "Gemma-4 31B 32K INT8 KV matches exact GPU 2x K/V allocation on k_eq_v global layers");
+    AXD_EXPECT(g31_v16.workspace_vram_bytes >= 290ull * 1024 * 1024,
+               "Gemma-4 31B reserves model-dimension exact base workspace (>264 MiB)");
+
+    axd::plan::PlanOptions o32_df = o32;
+    o32_df.drafter_vram_bytes = 760ull * 1024 * 1024;
+    const auto g31_v16_df = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("v100-16g"), o32_df);
+    AXD_EXPECT(g31_v16_df.workspace_vram_bytes >= 370ull * 1024 * 1024 &&
+                   g31_v16_df.total_vram_used_bytes <= g31_v16_df.usable_vram_budget,
+               "Gemma-4 31B + DFlash 16GB 32K INT8 3-Way Hybrid preserves hybrid_extra_ws after ping-pong exact-sizing");
+
+    const auto qwen_t3 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    const auto qwen_v16 = axd::plan::build_split_plan(qwen_t3, axd::plan::make_preset_card("v100-16g"), o32);
+    AXD_EXPECT(qwen_v16.workspace_vram_bytes >= 400ull * 1024 * 1024 &&
+                   qwen_v16.total_vram_used_bytes <= qwen_v16.usable_vram_budget,
+               "Qwen3-32B 16GB 32K INT8 3-Way Hybrid reserves >=400 MiB workspace (incl. d_xq & exact ping-pong)");
+
+    const auto llama_t3 = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    const auto llama_v32 = axd::plan::build_split_plan(llama_t3, axd::plan::make_preset_card("v100-32g"), o32);
+    AXD_EXPECT(llama_v32.workspace_vram_bytes >= 420ull * 1024 * 1024 &&
+                   llama_v32.total_vram_used_bytes <= llama_v32.usable_vram_budget,
+               "Llama-3.3-70B 32GB 32K INT8 3-Way Hybrid reserves full 70B activations + hybrid workspace");
+    const auto llama_v16 = axd::plan::build_split_plan(llama_t3, axd::plan::make_preset_card("v100-16g"), o32);
+    AXD_EXPECT(llama_v16.dma_pingpong_vram_bytes >= 380ull * 1024 * 1024,
+               "Llama-3.3-70B heavy spill un-caps 2-layer ping-pong above legacy 360 MiB ceiling");
+  }
 
   // Test Muse-Glimmer-1.5-30B (27.85B Dense Text + DFlash-2) on a SINGLE 16GB Tesla V100 (sm_70): 100% Full-VRAM!
   const auto muse_spec = axd::model::make_preset_spec(
@@ -2789,6 +2849,88 @@ void test_pr3_review_regressions() {
   std::printf(" [PASS] PR #3 Review Regressions (MM-Tag Isolation, KV Eviction, SWA Parity, PLE/LoRA, RNG, UTF-8 Logprobs)\n");
 }
 
+void test_vtq_splitk_wave_policy() {
+  using axd::kern::gpu::kVoltaSplitKMaxRows;
+  using axd::kern::gpu::select_vtq_split_k;
+
+  static_assert(kVoltaSplitKMaxRows == 28672, "VoltaSplitKScratch::kMaxRows raised to 28672 (Llama-70B TP=2 Gate+Up)");
+
+  // 80-SM Volta V100 wave geometry:
+  //   M=1    : tile_rows=32, ctas_per_sm=6 (wave=480)
+  //   M=2..16: tile_rows=64, ctas_per_sm=3 (wave=240)
+  //   M=17..32: tile_rows=64, ctas_per_sm=2 (wave=160)
+  constexpr int kSms = 80;
+  auto s_m1  = [&](int N, int K, int mode = 2) { return select_vtq_split_k(N, K, kSms, 32, 6, mode); };
+  auto s_m16 = [&](int N, int K, int mode = 2) { return select_vtq_split_k(N, K, kSms, 64, 3, mode); };
+  auto s_m32 = [&](int N, int K, int mode = 2) { return select_vtq_split_k(N, K, kSms, 64, 2, mode); };
+
+  // 0) Real-silicon default (`sk_mode=0`): exact 2 CTAs/SM (`160` CTAs on 80-SM V100) avoids 2nd-wave spill & atomic overhead
+  AXD_EXPECT(select_vtq_split_k(5120, 8192, kSms, 64, 3) == 2 &&
+                 select_vtq_split_k(10240, 5120, kSms, 64, 3) == 1 &&
+                 select_vtq_split_k(2560, 5120, kSms, 64, 3) == 4 &&
+                 select_vtq_split_k(8192, 8192, kSms, 64, 3) == 1 &&
+                 select_vtq_split_k(28672, 8192, kSms, 64, 3) == 1,
+             "Default sk_mode=0 matches V100 2-CTA/SM silicon optimum (N=5120->2, N=10240->1, TP2 N=2560->4)");
+
+  // 1) Muse-Glimmer-1.5-30B (opt-in sk_mode=2 wave alignment)
+  AXD_EXPECT(s_m16(4352, 4096) == 3 && s_m1(4352, 4096) == 3, "Muse TP=2 QKV+Gate (N=4352): S=3 (85% wave)");
+  AXD_EXPECT(s_m16(4096, 2048) == 2 && s_m1(4096, 2048) == 2, "Muse TP=2 Wo (N=4096, K=2048): S=2 (capped by nb_split=2)");
+  AXD_EXPECT(s_m16(19968, 4096) == 3 && s_m1(19968, 4096) == 3, "Muse TP=2 Gate+Up (N=19968): S=3 (97.5% wave)");
+  AXD_EXPECT(s_m16(4096, 9984) == 3 && s_m1(4096, 9984) == 3, "Muse TP=2 Down (N=4096, K=9984): S=3 (80% 1-wave)");
+  AXD_EXPECT(s_m16(8704, 4096) == 3 && s_m1(8704, 4096) == 3, "Muse 1-GPU QKV+Gate (N=8704): S=3 (85% vs 56.7% legacy)");
+
+  // 2) Gemma-4 31B & 12B (unlocks N=18432 Global QKV & N=21504 TP=2 Gate+Up!)
+  AXD_EXPECT(s_m16(10240, 5376) == 3 && s_m1(10240, 5376) == 3, "Gemma-4 31B 1-GPU Local QKV (N=10240): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(18432, 5376) == 3 && s_m1(18432, 5376) == 3, "Gemma-4 31B 1-GPU Global QKV (N=18432): S=3 (90% wave)");
+  AXD_EXPECT(s_m16(5376, 4096) == 2 && s_m1(5376, 4096) == 2, "Gemma-4 31B Wo/Down (N=5376): S=2 (1-wave)");
+  AXD_EXPECT(s_m16(5120, 5376) == 3 && s_m1(5120, 5376) == 3, "Gemma-4 31B TP=2 Local QKV (N=5120): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(9216, 5376) == 3 && s_m1(9216, 5376) == 3, "Gemma-4 31B TP=2 Global QKV (N=9216): S=3 (90% wave)");
+  AXD_EXPECT(s_m16(21504, 5376) == 2 && s_m1(21504, 5376) == 2, "Gemma-4 31B TP=2 Gate+Up (N=21504): S=2 (93.3% wave)");
+  AXD_EXPECT(s_m16(3840, 3840) == 4 && s_m16(15360, 3840) == 1, "Gemma-4 12B Wo=3840 (S=4, 100%) & TP=2 GateUp=15360 (S=1, 100%)");
+
+  // 3) Qwen3-32B (unlocks N=10240 QKV & N=25600 TP=2 Gate+Up exact wave alignment!)
+  AXD_EXPECT(s_m16(10240, 5120) == 3 && s_m1(10240, 5120) == 3, "Qwen3-32B 1-GPU QKV (N=10240): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(25600, 5120) == 3 && s_m1(25600, 5120) == 3, "Qwen3-32B TP=2 Gate+Up (N=25600): S=3 (5.00 exact waves)");
+  AXD_EXPECT(s_m32(25600, 5120) == 2, "Qwen3-32B TP=2 Gate+Up M=17..32 (N=25600): S32=2 (5.00 exact waves)");
+
+  // 4) Llama-3.3-70B (fixes 53.3% SM starvation on Wo N=8192, boosts Down K=28672 to 93.3% wave, avoids splitting N=28672!)
+  AXD_EXPECT(s_m16(8192, 8192) == 3 && s_m1(8192, 8192) == 3, "Llama-70B Wo (N=8192, K=8192): S=3 (80% vs 53.3% legacy)");
+  AXD_EXPECT(s_m1(8192, 28672) == 5 && s_m16(8192, 28672) == 5, "Llama-70B Down (N=8192, K=28672): S=5 (88.9% wave)");
+  AXD_EXPECT(s_m16(10240, 8192) == 3 && s_m1(10240, 8192) == 3, "Llama-70B 1-GPU QKV (N=10240): S=3 (100% exact)");
+  AXD_EXPECT(s_m16(28672, 8192) == 1 && s_m1(28672, 8192) == 1 && s_m32(28672, 8192) == 1,
+             "Llama-70B TP=2 Gate+Up (N=28672): S=1 (already 93.3% full -> zero reduction overhead)");
+
+  // 5) Legacy A/B mode (`sk_mode=1`) & safety bounds
+  AXD_EXPECT(s_m16(8192, 8192, /*mode=*/1) == 1 && s_m16(21504, 5376, /*mode=*/1) == 1,
+             "Legacy sk_mode=1 disables multi-wave tail alignment for A/B benchmarking");
+  AXD_EXPECT(s_m16(kVoltaSplitKMaxRows + 64, 8192) == 1, "N > kVoltaSplitKMaxRows safely falls back to S=1");
+  AXD_EXPECT(s_m16(4096, 128) == 1 && s_m16(4096, 512) == 1, "Small K (nb_split < 2) safely returns S=1");
+
+  // 6) Companion drafter remaining Rank-0 VRAM envelope regression (prevents stale full-card max_batch=4096 OOM on TP=2)
+  {
+    const auto hw16 = axd::plan::make_preset_card("v100-16g");
+    const auto l70 = axd::model::make_preset_spec("llama3-70b",
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    axd::plan::PlanOptions topts;
+    topts.tp_world = 2;
+    topts.tp_nvlink = false;
+    topts.max_context = 4096;
+    topts.kv_fp8_or_q8 = false;
+    topts.kv_q4_fwht = true;
+    topts.drafter_vram_bytes = 864ull * 1024 * 1024;
+    const auto tplan = axd::plan::build_split_plan(l70, hw16, topts);
+    const auto rem_hw = axd::plan::remaining_vram_envelope_for_companion(hw16, tplan);
+    AXD_EXPECT(rem_hw.vram_free_bytes >= topts.drafter_vram_bytes,
+               "Remaining Rank-0 VRAM envelope preserves target's drafter_vram_bytes reservation");
+    AXD_EXPECT(rem_hw.vram_free_bytes < 3ull * 1024 * 1024 * 1024,
+               "Remaining Rank-0 VRAM envelope deducts target model VRAM instead of exposing stale 16 GiB");
+  }
+
+  std::printf(" [PASS] Volta VTQ Split-K Wave Policy (Muse/Gemma-4/Qwen3-32B/Llama-70B + Bounds)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2806,6 +2948,7 @@ int main() {
     test_tp2_nvlink_planner_sharding();
     test_gpu_topology_and_batched_spec_planner();
     test_pr3_review_regressions();
+    test_vtq_splitk_wave_policy();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

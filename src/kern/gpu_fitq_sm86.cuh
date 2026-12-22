@@ -29,6 +29,7 @@
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "kern/vtq_splitk_policy.h"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
 
@@ -1216,10 +1217,10 @@ __global__ void __launch_bounds__(256, (NP == 1) ? 3 : 2) k_fitq_sp_tc_sm70(
 }
 
 struct VoltaSplitKScratch {
-  static constexpr int kMaxSplits = 8;
-  static constexpr int kMaxToks = 32;
-  static constexpr int kMaxRows = 20480;
-  static constexpr int kMaxTiles = kMaxRows / 32;  // 640 (covers 64-row FITQ-SP and 32-row VTQ-QP CTAs incl. TP=2 GateUp 19968!)
+  static constexpr int kMaxSplits = kVoltaSplitKMaxSplits;
+  static constexpr int kMaxToks = kVoltaSplitKMaxToks;
+  static constexpr int kMaxRows = kVoltaSplitKMaxRows;
+  static constexpr int kMaxTiles = kVoltaSplitKMaxTiles;  // 896 (covers 64-row FITQ-SP and 32-row VTQ-QP CTAs up to N=28672!)
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
 };
@@ -2655,47 +2656,26 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     attrs_mask.fetch_or(dev_bit, std::memory_order_release);
   }
 
-  // Batch-invariant Split-K `S` for `M >= 2` depends ONLY on `(N, K, sms)` -> guarantees `M=2..8` vs `M=16` diff == `0.0f`!
-  // On Volta `sm_70` (`3 CTAs/SM = 240 CTAs/wave` for `m16`, `6 CTAs/SM = 480 CTAs/wave` for `m1`):
-  // fill 1 full SM wave cleanly without spilling into a tiny tail wave!
+  // Batch-invariant Split-K `S` for `M = 2..16` depends ONLY on `(N, K, sms)` -> guarantees `M=2..8` vs `M=9..16` diff == `0.0f`!
+  // On Volta `sm_70` (`3 CTAs/SM = 240 CTAs/wave` for `m16`, `6 CTAs/SM = 480 CTAs/wave` for `m1`/`m8`, `2 CTAs/SM = 160` for `m32`):
+  // wave-aligned Split-K eliminates tail-wave starvation across Muse-Glimmer, Gemma-4 (N=18432/21504), Qwen3 (N=10240/25600),
+  // and Llama-70B (N=8192/10240/28672) while preserving optimal single-wave splits.
   static const int sk_mode = []() {
     const char* e = std::getenv("VXD_VTQ_SK_MODE");
-    return (e && *e) ? std::atoi(e) : 2;
+    return (e && *e) ? std::atoi(e) : 0;
   }();
   const int sms = current_device_sms();
   const int n_tiles_64 = (N + 63) / 64;
   const int n_tiles_32 = (N + 31) / 32;
-  const int nb = K >> 7;
-  const int nb_split = (nb >= 8) ? ((nb + 7) >> 3) : ((nb + 3) >> 2);
   int S = 1;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
-  if (sk_mode == 0) {
-    if (N <= 16384 && nb_split >= 2 && n_tiles_64 < 2 * sms) {
+  {
+    const int want_s = select_vtq_split_k(N, K, sms, /*tile_rows=*/64, /*ctas_per_sm=*/3, sk_mode);
+    if (want_s > 1) {
       const auto sc = get_volta_splitk_scratch();
       if (sc.d_ws && sc.d_cnt) {
-        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
-                      std::max(1, (2 * sms + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
-        d_ws = sc.d_ws;
-        d_cnt = sc.d_cnt;
-      }
-    }
-  } else {
-    const int wave_m16 = 3 * sms;  // 240 CTAs = 1 full wave at 3 CTAs/SM on 80-SM V100
-    if (N <= 16384 && nb_split >= 2 && n_tiles_64 < wave_m16) {
-      const auto sc = get_volta_splitk_scratch();
-      if (sc.d_ws && sc.d_cnt) {
-        // Floor-biased fill of 1 full wave (`QKV+Gate 68->S=3 (204)`, `Down/Wo 104->S=2 (208)`, `DFlash Q 32->S=7 (224)`!)
-        const int s_fit = std::max(1, wave_m16 / std::max(1, n_tiles_64));
-        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, s_fit});
-        d_ws = sc.d_ws;
-        d_cnt = sc.d_cnt;
-      }
-    } else if (sk_mode >= 2 && N <= VoltaSplitKScratch::kMaxRows && nb_split >= 3 && n_tiles_64 > wave_m16 && n_tiles_64 < 2 * wave_m16) {
-      // Optional `sk_mode=2`: eliminate 1.3-wave tail on TP=2 `GateUp (N=19968, n_tiles_64=312 -> S=3, 936 CTAs = 3.90 waves!)`
-      const auto sc = get_volta_splitk_scratch();
-      if (sc.d_ws && sc.d_cnt) {
-        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, 3});
+        S = want_s;
         d_ws = sc.d_ws;
         d_cnt = sc.d_cnt;
       }
@@ -2712,18 +2692,30 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     }
     if (mn == 1) {
       // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
-      int S1 = S;
-      const int wave_m1 = (sk_mode == 0) ? ((K >= 16384) ? (6 * sms) : (4 * sms)) : (6 * sms);
-      if (N <= 16384 && nb_split >= 2 && n_tiles_32 < wave_m1) {
-        const auto sc = get_volta_splitk_scratch();
-        if (sc.d_ws && sc.d_cnt) {
-          const int s_fit = (sk_mode == 0)
-                                ? std::max(S1, (wave_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))
-                                : std::max(S1, wave_m1 / std::max(1, n_tiles_32));
-          S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, s_fit});
-          d_ws = sc.d_ws;
-          d_cnt = sc.d_cnt;
+      int S1 = 1;
+      float* d_ws1 = d_ws;
+      unsigned int* d_cnt1 = d_cnt;
+      int want_s1 = 1;
+      if (sk_mode == 0) {
+        const int nb = K >> 7;
+        const int nb_split = (nb >= 8) ? ((nb + 7) >> 3) : ((nb + 3) >> 2);
+        const int wave_m1 = (K >= 16384) ? (6 * sms) : (4 * sms);
+        if (N <= 16384 && nb_split >= 2 && n_tiles_32 < wave_m1) {
+          want_s1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+                              std::max(S, (wave_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+        } else {
+          want_s1 = S;
         }
+      } else {
+        want_s1 = select_vtq_split_k(N, K, sms, /*tile_rows=*/32, /*ctas_per_sm=*/6, sk_mode);
+      }
+      if (want_s1 > 1) {
+        if (!d_ws1 || !d_cnt1) {
+          const auto sc = get_volta_splitk_scratch();
+          d_ws1 = sc.d_ws;
+          d_cnt1 = sc.d_cnt;
+        }
+        if (d_ws1 && d_cnt1) S1 = want_s1;
       }
       if (S1 <= 1) {
         if (aligned8) {
@@ -2737,10 +2729,10 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
         const dim3 grid(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S1));
         if (aligned8) {
           vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, true><<<grid, 128, 0, stream>>>(
-              d_w_qp, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+              d_w_qp, N, K, x_sub, sub_segs, accumulate, S1, d_ws1, d_cnt1);
         } else {
           vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, false><<<grid, 128, 0, stream>>>(
-              d_w_qp, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+              d_w_qp, N, K, x_sub, sub_segs, accumulate, S1, d_ws1, d_cnt1);
         }
       }
     } else if (mn <= 8) {
@@ -2784,29 +2776,16 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     } else {
       // Single-Pass `M = 17..32` (`2 CTAs/SM = 160 CTAs/wave` on 80-SM V100; wave-aligned batch-invariant Split-K `S32`):
       int S32 = 1;
-      float* d_ws32 = nullptr;
-      unsigned int* d_cnt32 = nullptr;
-      const int wave_m32 = 2 * sms;
-      if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < wave_m32) {
-        const auto sc = get_volta_splitk_scratch();
-        if (sc.d_ws && sc.d_cnt) {
-          const int max_s = std::min(VoltaSplitKScratch::kMaxSplits, nb_split);
-          int best_s = 1;
-          double best_eff = static_cast<double>(n_tiles_64) / static_cast<double>(wave_m32);
-          for (int cand = 2; cand <= max_s; ++cand) {
-            const int tot = n_tiles_64 * cand;
-            const int waves = (tot + wave_m32 - 1) / wave_m32;
-            const double eff = static_cast<double>(tot) / static_cast<double>(waves * wave_m32);
-            if (eff > best_eff + 0.08 && (cand <= 4 || n_tiles_64 * 2 <= wave_m32)) {
-              best_eff = eff;
-              best_s = cand;
-              if (eff >= 0.90) break;
-            }
-          }
-          S32 = best_s;
+      float* d_ws32 = d_ws;
+      unsigned int* d_cnt32 = d_cnt;
+      const int want_s32 = select_vtq_split_k(N, K, sms, /*tile_rows=*/64, /*ctas_per_sm=*/2, sk_mode);
+      if (want_s32 > 1) {
+        if (!d_ws32 || !d_cnt32) {
+          const auto sc = get_volta_splitk_scratch();
           d_ws32 = sc.d_ws;
           d_cnt32 = sc.d_cnt;
         }
+        if (d_ws32 && d_cnt32) S32 = want_s32;
       }
       if (S32 <= 1) {
         if (aligned8) {
