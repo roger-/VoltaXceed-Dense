@@ -1017,6 +1017,80 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
   }
 }
 
+void append_unpruned_dflash_chain(std::span<const int32_t> cand_toks,
+                                  std::span<const int32_t> cand_stoch,
+                                  bool greedy,
+                                  int grammar_blocked_step,
+                                  engine::TreeWindow& tree,
+                                  std::vector<int32_t>& node_stoch_step,
+                                  int& out_primary_chain_len,
+                                  int& out_early_reject_leaf,
+                                  int& out_early_reject_step,
+                                  const JsonGrammarState* g_chain,
+                                  std::vector<JsonGrammarState>* node_states) {
+  const int K_valid = static_cast<int>(cand_toks.size());
+  for (int step = 0; step < K_valid; ++step) {
+    const int nid = static_cast<int>(tree.tokens.size());
+    tree.parent.push_back(nid - 1);
+    tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
+    if (static_cast<size_t>(nid) < node_stoch_step.size()) {
+      node_stoch_step[static_cast<size_t>(nid)] =
+          (static_cast<size_t>(step) < cand_stoch.size()) ? cand_stoch[static_cast<size_t>(step)] : -1;
+    }
+    if (g_chain && node_states) {
+      node_states->push_back(g_chain[static_cast<size_t>(step + 1)]);
+    }
+  }
+  out_primary_chain_len = K_valid;
+  if (!greedy && grammar_blocked_step == K_valid) {
+    out_early_reject_leaf = K_valid;
+    out_early_reject_step = K_valid;
+  }
+}
+
+CompanionKvSyncPlan plan_companion_kv_sync(const engine::TreeWindow& tree,
+                                           std::span<const int32_t> accepted_nodes,
+                                           std::span<const int32_t> companion_kv_written_tokens,
+                                           int primary_chain_len,
+                                           bool companion_ran) {
+  CompanionKvSyncPlan out;
+  if (companion_ran) {
+    // 1) Count contiguous accepted primary-chain nodes (`[0, 1, ..., primary_chain_len]`) for unbiased EMA updates.
+    int primary_nodes = 0;
+    if (!accepted_nodes.empty() && accepted_nodes[0] == 0) {
+      primary_nodes = 1;
+      while (static_cast<size_t>(primary_nodes) < accepted_nodes.size() &&
+             accepted_nodes[static_cast<size_t>(primary_nodes)] == primary_nodes &&
+             primary_nodes <= primary_chain_len) {
+        ++primary_nodes;
+      }
+    }
+    out.accepted_primary_drafts = std::max(0, primary_nodes - 1);
+
+    // 2) Match accepted tokens against the EXACT sequence actually written into Companion KV by `decode_one()`.
+    //    On full acceptance (`accepted_nodes.size() == K + 1`), `companion_kv_written_tokens` has length `K`, so
+    //    `kv_match_prefix == K` and `d[K]` is cleanly placed in `tail_tokens` for single-token append!
+    size_t kv_match = 0;
+    while (kv_match < accepted_nodes.size() && kv_match < companion_kv_written_tokens.size()) {
+      const int32_t nid = accepted_nodes[kv_match];
+      if (nid < 0 || static_cast<size_t>(nid) >= tree.tokens.size()) break;
+      if (tree.tokens[static_cast<size_t>(nid)] != companion_kv_written_tokens[kv_match]) break;
+      ++kv_match;
+    }
+    out.kv_match_prefix = static_cast<int>(kv_match);
+  }
+  if (static_cast<size_t>(out.kv_match_prefix) < accepted_nodes.size()) {
+    out.tail_tokens.reserve(accepted_nodes.size() - static_cast<size_t>(out.kv_match_prefix));
+    for (size_t i = static_cast<size_t>(out.kv_match_prefix); i < accepted_nodes.size(); ++i) {
+      const int32_t nid = accepted_nodes[i];
+      if (nid >= 0 && static_cast<size_t>(nid) < tree.tokens.size()) {
+        out.tail_tokens.push_back(tree.tokens[static_cast<size_t>(nid)]);
+      }
+    }
+  }
+  return out;
+}
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,
@@ -1308,6 +1382,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const int drafter_base_seq = companion_drafter ? companion_drafter->seq_len() : 0;
     bool companion_ran = false;
     bool dflash_ran_this_round = false;
+    std::vector<int32_t> comp_kv_toks;
     int primary_chain_len = 0;
     int dflash2_early_reject_leaf = -1;
     int dflash2_early_reject_step = -1;
@@ -1332,7 +1407,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           const int df_run_sz = dflash_drafter->block_size();
           const bool prose_fast_head =
               prose_now && !has_grammar && !force_full_chain && (prose_rounds_seen >= 2) && (recent_tau_ema < 5.5);
-          const int df_head_cap = prose_fast_head ? std::min(8, df_run_sz - 1) : 0;
+          // On T > 0 (`!greedy`), unpruned full chain builds `1 + df_head_cap` nodes; cap at 7 so M = 8 stays 1-pass `m8`!
+          const int df_head_cap = prose_fast_head ? std::min(greedy ? 8 : 7, df_run_sz - 1) : 0;
           dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
                                         /*logits_out=*/nullptr,
                                         cfg.temperature,
@@ -1464,19 +1540,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             if (!greedy && grammar_blocked_step == 0) {
               dflash2_early_reject_step = 0;
             }
-          } else if (force_full_chain) {
-            for (int step = 0; step < K_valid; ++step) {
-              const int nid = static_cast<int>(tree.tokens.size());
-              tree.parent.push_back(nid - 1);
-              tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
-              node_stoch_step[static_cast<size_t>(nid)] = cand_stoch[static_cast<size_t>(step)];
-              if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
-            }
-            primary_chain_len = K_valid;
-            if (!greedy && grammar_blocked_step == K_valid) {
-              dflash2_early_reject_leaf = K_valid;
-              dflash2_early_reject_step = K_valid;
-            }
+          } else if (dflash_requires_unpruned_chain(greedy, force_full_chain)) {
+            append_unpruned_dflash_chain(
+                cand_toks, cand_stoch, greedy, grammar_blocked_step,
+                tree, node_stoch_step, primary_chain_len,
+                dflash2_early_reject_leaf, dflash2_early_reject_step,
+                has_grammar ? g_chain.data() : nullptr,
+                has_grammar ? &node_states : nullptr);
           } else {
             // VoltaXceed `cutoff_mode = 2` Bucket-Cost + Multi-Branch EV Optimizer (relax-aware `gamma` + online calibration!):
             const double gamma = (eff_relax_r > 0.0f)
@@ -1965,10 +2035,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
           const auto tc0 = std::chrono::steady_clock::now();
           int comp_steps_done = 0;
+          comp_kv_toks.clear();
+          comp_kv_toks.reserve(static_cast<size_t>(K));
           JsonGrammarState d_gstate = g_state;
           int32_t d_in = cur_tok;
           for (int step = 0; step < K; ++step) {
             int32_t d_out = companion_drafter->decode_one(d_in, need_host_logits ? dl_buf.data() : nullptr);
+            comp_kv_toks.push_back(d_in);
             ++comp_steps_done;
             if (has_grammar) {
               const int32_t dg_top = cfg.grammar->mask_logits(d_gstate, dl_buf.data(), V);
@@ -2248,17 +2321,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
 
     if (companion_drafter) {
-      size_t match_prefix = 0;
+      const CompanionKvSyncPlan sync = plan_companion_kv_sync(
+          tree, accepted_nodes, comp_kv_toks, primary_chain_len, companion_ran);
       if (companion_ran) {
-        match_prefix = 1;
-        while (match_prefix < accepted_nodes.size() &&
-               accepted_nodes[match_prefix] == static_cast<int32_t>(match_prefix)) {
-          ++match_prefix;
-        }
-        companion_drafter->truncate_kv(drafter_base_seq + static_cast<int>(match_prefix));
+        companion_drafter->truncate_kv(drafter_base_seq + sync.kv_match_prefix);
         // Update exact unbiased ratio-of-EMAs per-token acceptance probability `p = E[acc] / E[trials]` (`OPT-6`):
         if (primary_chain_len > 0) {
-          const int acc_draft = static_cast<int>(match_prefix) - 1;
+          const int acc_draft = sync.accepted_primary_drafts;
           const int trials = std::min(primary_chain_len, acc_draft + 1);
           const double alpha = (companion_obs < 4) ? 0.35 : 0.20;
           companion_acc_ema = (1.0 - alpha) * companion_acc_ema + alpha * static_cast<double>(acc_draft);
@@ -2267,13 +2336,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           ++companion_obs;
         }
       }
-      if (match_prefix < accepted_nodes.size()) {
-        std::vector<int32_t> tail;
-        tail.reserve(accepted_nodes.size() - match_prefix);
-        for (size_t i = match_prefix; i < accepted_nodes.size(); ++i) {
-          tail.push_back(tree.tokens[static_cast<size_t>(accepted_nodes[i])]);
-        }
-        (void)companion_drafter->prefill(tail, nullptr);
+      if (sync.tail_tokens.size() == 1) {
+        (void)companion_drafter->decode_one(sync.tail_tokens[0], nullptr);
+      } else if (sync.tail_tokens.size() > 1) {
+        (void)companion_drafter->prefill(sync.tail_tokens, nullptr);
       }
     }
 

@@ -2127,12 +2127,12 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
     std::printf(" [%s] Fast FlashAttn d=128/256/512 + Bit-Exact Fused VTQ 2x64 FWHT (Tree+Batch, FP16/INT8/Q4): err=%.2e, fuse_mm=%d, sent=%d\n",
                 ok_attn_fuse ? "PASS" : "FAIL", worst_attn_err, fused_bit_mismatches, sentinel_corrupts);
 
-    // 13c) High-Watermark `VoltaSplitKScratch` (`N = 25600` Qwen3 TP=2 Gate+Up S=3/S32=2 & `N = 28672` Llama-70B TP=2 Gate+Up)
+    // 13c) Multi-Wave & High-Watermark `VoltaSplitKScratch` (`N = 5120/8192` active S=4/S=2 Split-K + `N = 25600/28672` bounds)
     {
       bool ok_hi_sk = true;
       double min_cos_hi = 1.0;
       double max_invar_hi = 0.0;
-      const int K_hi = 3072;  // nb=24, nb_split=3 -> actually exercises S=2 (N=21504), S=3 (N=25600), and S=1 (N=28672)!
+      const int K_hi = 3072;  // nb=24, nb_split=3 -> exercises S=4/S32=2 (N=5120), S=2 (N=8192), and S=1 bounds (N=25600/28672)!
       const int M_hi = 24;
       const uint32_t tp_hi = vx::quant::vtq::kVTQ_T4;
       const size_t rb_hi = vx::quant::row_bytes(tp_hi, K_hi);
@@ -2146,7 +2146,7 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
       (void)cudaMemcpy(dx_hi, x_hi.data(), x_hi.size() * sizeof(float), cudaMemcpyHostToDevice);
       kern::gpu::launch_quantize_fitq_act(nullptr, dx_hi, K_hi, M_hi, K_hi, nullptr, nullptr, nullptr, dxr_hi, /*vtq_r64=*/true);
 
-      for (int N_hi : {21504, 25600, 28672}) {
+      for (int N_hi : {5120, 8192, 25600, 28672}) {
         // Synthesize compact repeating 256-row VTQ_T4 tiles across N_hi rows so host setup runs in < 5 ms!
         const int base_rows = 256;
         std::vector<float> w_base_f(static_cast<size_t>(base_rows) * K_hi);
@@ -2221,7 +2221,7 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
       (void)cudaFree(dx_hi); (void)cudaFree(dxr_hi);
       ok_hi_sk = ok_hi_sk && (min_cos_hi > 0.99999) && (max_invar_hi == 0.0);
       if (!ok_hi_sk) ++failures;
-      std::printf(" [%s] High-Watermark Volta Split-K (N=21504/25600/28672 VTQ_T4, K=%d, M=1/8/16/24): min_cos=%.7f, m8_vs_m16=%.1e\n",
+      std::printf(" [%s] Multi-Wave & High-Watermark Volta Split-K (N=5120/8192/25600/28672 VTQ_T4, K=%d, M=1/8/16/24): min_cos=%.7f, m8_vs_m16=%.1e\n",
                   ok_hi_sk ? "PASS" : "FAIL", K_hi, min_cos_hi, max_invar_hi);
     }
 
@@ -2279,26 +2279,27 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
       for (size_t i = 0; i < ar_seq.size(); ++i) {
         if (i >= sres.tokens.size() || ar_seq[i] != sres.tokens[i]) ++g4_mm;
       }
-      const bool ok_g4_vtq = (max_ar_kl < 1.5e-3) && (pf_kl < 1.5e-3) && (pf_top == ref_top) && (g4_mm == 0);
+      const bool kv_sync_ok = (eng_g4.seq_len() == draft_g4.seq_len());
+      const bool ok_g4_vtq = (max_ar_kl < 1.5e-3) && (pf_kl < 1.5e-3) && (pf_top == ref_top) && (g4_mm == 0) && kv_sync_ok;
       if (!ok_g4_vtq) ++failures;
-      std::printf(" [%s] End-to-End Gemma-4 VTQ_T4 (d=256/512 Fused Attn->VTQ + Packed Prefill M=36 + SpecTree): ar_KL=%.2e, pf_KL=%.2e, spec_mm=%d/12\n",
-                  ok_g4_vtq ? "PASS" : "FAIL", max_ar_kl, pf_kl, g4_mm);
+      std::printf(" [%s] End-to-End Gemma-4 VTQ_T4 (d=256/512 Fused Attn->VTQ + Packed Prefill M=36 + SpecTree): ar_KL=%.2e, pf_KL=%.2e, spec_mm=%d/12, kv_sync=%d/%d\n",
+                  ok_g4_vtq ? "PASS" : "FAIL", max_ar_kl, pf_kl, g4_mm, draft_g4.seq_len(), eng_g4.seq_len());
     }
 
-    // 13e) Native Volta `m8n8k4` Large FlashPrefill (`HEAD_DIM = 256` SWA & `HEAD_DIM = 512` Global, `M = 80`, prefix = 48)
+    // 13e) Native Volta `m8n8k4` Large FlashPrefill (`HEAD_DIM = 256` SWA ring-wrap & `HEAD_DIM = 512` Global, `M = 64`, prefix = 88)
     //      verified against reference `k_flash_tree_attention` across FP16 / INT8 / Q4-FWHT!
     {
       double worst_pf_large_err = 0.0;
       auto run_pf_large = [&]<int KVF>(int D, bool is_swa) {
-        const int M_pf = 80;
-        const int pref = 48;
-        const int tot_t = pref + M_pf;
+        const int M_pf = 64;
+        const int pref = 88;
+        const int tot_t = pref + M_pf;  // 152 > ring_cap(128): genuinely wraps SWA ring while keeping all keys [48..151] intact!
         const int n_h = 8;
         const int n_hkv = 2;
         const int q_dim = n_h * D;
         const int kv_dim = n_hkv * D;
         const int swa_win = is_swa ? 40 : 0;
-        const int ring_cap = is_swa ? 96 : (tot_t + 8);
+        const int ring_cap = is_swa ? 128 : (tot_t + 8);
         const float ascale = 1.0f / std::sqrt(static_cast<float>(D));
 
         std::vector<float> h_q(static_cast<size_t>(M_pf) * q_dim);
@@ -2340,12 +2341,21 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
         (void)cudaMemcpy(d_all_pos, h_all_pos.data(), h_all_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         (void)cudaMemcpy(d_q_pos, h_q_pos.data(), h_q_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
 
-        // Write prefix + chunk KV tokens cleanly (including SWA ring wrap when `is_swa`!)
-        const int pgrid = (tot_t * (n_h + n_hkv) + 7) / 8;
+        // Two-pass collision-free KV population (prefix [0..87] then chunk [88..151] wrapping slots [0..23] safely!)
+        const int pgrid1 = (pref * (n_h + n_hkv) + 7) / 8;
         kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
-            nullptr, pgrid, dq_init, dk_in, dv_in, nullptr, nullptr, nullptr, nullptr, nullptr,
-            tot_t, n_h, n_hkv, D, /*rope_dim=*/0, 10000.0f, true, false, 1e-6f, false,
+            nullptr, pgrid1, dq_init, dk_in, dv_in, nullptr, nullptr, nullptr, nullptr, nullptr,
+            pref, n_h, n_hkv, D, /*rope_dim=*/0, 10000.0f, true, false, 1e-6f, false,
             false, false, is_swa, ring_cap, d_all_pos, nullptr, dkc, dvc, dks, dvs);
+        const int pgrid2 = (M_pf * (n_h + n_hkv) + 7) / 8;
+        kern::gpu::launch_qkv_prep_and_cache_write<KVF>(
+            nullptr, pgrid2,
+            dq_init + static_cast<size_t>(pref) * q_dim,
+            dk_in + static_cast<size_t>(pref) * kv_dim,
+            dv_in + static_cast<size_t>(pref) * kv_dim,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            M_pf, n_h, n_hkv, D, /*rope_dim=*/0, 10000.0f, true, false, 1e-6f, false,
+            false, false, is_swa, ring_cap, d_all_pos + pref, nullptr, dkc, dvc, dks, dvs);
 
         const bool pf_ret = kern::gpu::launch_flash_attention<KVF>(
             nullptr, dq, dkc, dvc, M_pf, pref, n_h, n_hkv, D, ascale, /*softcap=*/0.0f,
@@ -2380,7 +2390,7 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
 
       const bool ok_pf_large = (worst_pf_large_err < 3e-3);
       if (!ok_pf_large) ++failures;
-      std::printf(" [%s] Native Volta m8n8k4 Large FlashPrefill (d=256 SWA & d=512 Global, M=80, FP16/INT8/Q4): max_err=%.2e\n",
+      std::printf(" [%s] Native Volta m8n8k4 Large FlashPrefill (d=256 SWA ring-wrap & d=512 Global, M=64, pref=88, FP16/INT8/Q4): max_err=%.2e\n",
                   ok_pf_large ? "PASS" : "FAIL", worst_pf_large_err);
     }
   }

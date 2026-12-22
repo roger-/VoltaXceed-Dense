@@ -1489,8 +1489,8 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
           }
         }
         if (chosen_k < 0) chosen_k = last_nz;
-        // At T > 0, acceptance probability across Top-16 is bounded by `mass` (not penalized to a single point mass!)
-        chosen_cal_prob = fmaxf(p_best_cal * __expf(s_scores[chosen_k] - best_g_s), fminf(mass, 0.85f * mass));
+        // At T > 0, keep diagnostic `chosen_cal_prob` strictly independent of the sampled `chosen_k`!
+        chosen_cal_prob = fminf(mass, 0.85f * mass);
       }
 
       const int32_t next_pred = cand_ids[static_cast<size_t>(pos) * top_k + chosen_k];
@@ -1860,8 +1860,8 @@ static __global__ void __launch_bounds__(32) k_dflash_v1_proposal(
           }
         }
         if (chosen_k < 0) chosen_k = last_nz;
-        const float p_chosen = (s_u[chosen_k] > -1e30f && u0 > -1e30f) ? (p0_full * __expf(s_u[chosen_k] - u0)) : 0.0f;
-        chosen_prob = fmaxf(p_chosen, fminf(mass, 0.85f * mass));
+        // Keep diagnostic `chosen_prob` strictly independent of the sampled `chosen_k` at T > 0!
+        chosen_prob = fminf(mass, 0.85f * mass);
       }
 
       const int32_t chosen_id = s_id[chosen_k];

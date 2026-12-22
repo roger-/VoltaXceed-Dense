@@ -195,6 +195,19 @@ struct ServingTopologyPlan {
   std::string summary;
 };
 
+enum class DrafterTopologyKind {
+  AutoLegacy = 0,  // Infers shardable DFlash when 0 < drafter_vram_tp2 < drafter_vram_tp1
+  None = 1,
+  Companion = 2,   // Rank-0 AR Companion drafter (never shards, never needs full Rank-0 target head)
+  DFlashTp1 = 3,   // Unshardable or VXD_DFLASH_TP1=1 DFlash (needs Rank-0 full head in TP=2)
+  DFlashTp2 = 4,   // Shardable DFlash (shards iff effective P2P is active; else Rank-0 full DFlash + full head)
+};
+
+// Unified VRAM reservation for a co-resident Companion AR drafter (weights + baseline KV/M=512 workspace).
+// Used identically by `--devices auto` topology selection and final SplitPlan / engine creation.
+inline constexpr uint64_t kCompanionDrafterWorkspaceReserveBytes = 256ull * 1024 * 1024;
+uint64_t estimate_companion_drafter_vram_bytes(const model::DenseModelSpec& drafter_spec);
+
 // Automatically picks the optimal 1-GPU or 2-GPU subset from visible/candidate GPUs
 // based on model VRAM fit, symmetric VRAM capacity, and P2P/NVLink interconnect topology.
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
@@ -204,7 +217,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               uint64_t drafter_vram_tp1 = 0,
                                               uint64_t drafter_vram_tp2 = 0,
                                               bool allow_tp2 = true,
-                                              uint64_t lora_vram_tp2 = 0);
+                                              uint64_t lora_vram_tp2 = 0,
+                                              DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
+                                              bool tp_link_force_p2p = false);
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.

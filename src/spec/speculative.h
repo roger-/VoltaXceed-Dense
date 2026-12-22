@@ -205,6 +205,42 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   int32_t& bonus_tok,
                                   const SamplingParams* sampling = nullptr);
 
+// Returns true when DFlash sparse proposals MUST preserve the entire valid stochastic primary chain
+// without probability-dependent EV truncation/pruning (`T > 0` lossless guarantee or explicit `VXD_DFLASH_FULL_CHAIN=1`).
+inline bool dflash_requires_unpruned_chain(bool greedy, bool force_full_chain) {
+  return force_full_chain || !greedy;
+}
+
+// Appends the full unpruned DFlash primary chain into `tree` (used for ALL `T > 0` DFlash v1 & DFlash-2 rounds
+// and whenever `VXD_DFLASH_FULL_CHAIN=1`), keeping every stochastic candidate up to `cand_toks.size()` independent of
+// sampled token probabilities so SpecInfer rejection sampling preserves the exact target distribution (`KL == 0.0`).
+void append_unpruned_dflash_chain(std::span<const int32_t> cand_toks,
+                                  std::span<const int32_t> cand_stoch,
+                                  bool greedy,
+                                  int grammar_blocked_step,
+                                  engine::TreeWindow& tree,
+                                  std::vector<int32_t>& node_stoch_step,
+                                  int& out_primary_chain_len,
+                                  int& out_early_reject_leaf,
+                                  int& out_early_reject_step,
+                                  const JsonGrammarState* g_chain = nullptr,
+                                  std::vector<JsonGrammarState>* node_states = nullptr);
+
+struct CompanionKvSyncPlan {
+  int kv_match_prefix = 0;           // Accepted prefix already written into Companion KV from `drafter_base_seq`
+  int accepted_primary_drafts = 0;   // Contiguous primary-chain drafts accepted (for unbiased EMA updates)
+  std::vector<int32_t> tail_tokens;  // Remaining accepted tokens to append so Companion KV == Target KV exactly
+};
+
+// Reconciles Companion drafter KV cache against Target's committed `accepted_nodes`.
+// Because `K` Companion `decode_one()` calls write `[root, d[1], ..., d[K-1]]` (never `d[K]`), full acceptance
+// (`accepted_nodes.size() == K + 1`) requires truncating to `kv_match_prefix == K` and appending `tail_tokens = {d[K]}`.
+CompanionKvSyncPlan plan_companion_kv_sync(const engine::TreeWindow& tree,
+                                           std::span<const int32_t> accepted_nodes,
+                                           std::span<const int32_t> companion_kv_written_tokens,
+                                           int primary_chain_len,
+                                           bool companion_ran);
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,

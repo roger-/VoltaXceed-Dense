@@ -1762,6 +1762,112 @@ void test_specinfer_multibranch_unbiasedness() {
                "SpecInfer T>0 grammar early-reject + deterministic backup children preserves exact target distribution");
   }
 
+  // PR #5 P1-1 regression: DFlash v1/v2 T>0 MUST build an unpruned stochastic chain independent of sampled probs!
+  // Reproduces the exact 2-step counterexample (step-0 (0.6, 0.4); step-1 mass=0.28, tok A=2 q=0.26/0.28, p_target(A)=0.50).
+  {
+    AXD_EXPECT(axd::spec::dflash_requires_unpruned_chain(/*greedy=*/false, /*force_full_chain=*/false),
+               "T>0 DFlash requires unpruned stochastic chain regardless of VXD_DFLASH_FULL_CHAIN");
+    AXD_EXPECT(!axd::spec::dflash_requires_unpruned_chain(/*greedy=*/true, /*force_full_chain=*/false),
+               "Greedy T=0 retains EV multi-branch tree optimization by default");
+    AXD_EXPECT(axd::spec::dflash_requires_unpruned_chain(/*greedy=*/true, /*force_full_chain=*/true),
+               "VXD_DFLASH_FULL_CHAIN=1 forces unpruned chain even at greedy T=0");
+
+    constexpr int V16 = 16;
+    const int32_t s_ids[2 * V16] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1,
+    };
+    float s_probs[2 * V16] = {};
+    s_probs[0] = 0.6f;
+    s_probs[1] = 0.4f;
+    s_probs[V16 + 0] = 0.26f / 0.28f;  // token A = 2
+    for (int k = 1; k < V16; ++k) s_probs[V16 + k] = (0.02f / 15.0f) / 0.28f;
+
+    // Target logits at T=1.0:
+    //   node 0: P0 = (0.6, 0.4, 0, ...)
+    //   node 1 (if tok 1 accepted): P1(tok 2) = 0.50, remaining 0.50 split across other 15 tokens
+    //   node 2 (leaf): arbitrary uniform
+    float t_logits[3 * V16];
+    for (int i = 0; i < 3 * V16; ++i) t_logits[i] = -40.0f;
+    t_logits[0] = std::log(0.6f);
+    t_logits[1] = std::log(0.4f);
+    for (int v = 0; v < V16; ++v) {
+      t_logits[V16 + v] = (v == 2) ? std::log(0.5f) : std::log(0.5f / 15.0f);
+      t_logits[2 * V16 + v] = 0.0f;
+    }
+
+    const int n_trials = 100000;
+    int hit_tok1_at_step0 = 0;
+    int hit_tokA_after_tok1 = 0;
+    std::vector<int32_t> acc_mc;
+    for (int tr = 0; tr < n_trials; ++tr) {
+      const int32_t x0 = (u01(rng) < 0.6) ? 0 : 1;
+      const int32_t x1 = (u01(rng) < (0.26 / 0.28)) ? 2 : (3 + static_cast<int32_t>(rng() % 13));
+
+      axd::engine::TreeWindow tw;
+      tw.tokens = {0};
+      tw.parent = {-1};
+      std::vector<int32_t> n_stoch(4, -1);
+      const int32_t c_toks[2] = {x0, x1};
+      const int32_t c_stoch[2] = {0, 1};
+      int prim_len = 0, er_leaf = -1, er_step = -1;
+      axd::spec::append_unpruned_dflash_chain(
+          c_toks, c_stoch, /*greedy=*/false, /*grammar_blocked_step=*/-1,
+          tw, n_stoch, prim_len, er_leaf, er_step);
+      AXD_EXPECT(tw.tokens.size() == 3 && prim_len == 2,
+                 "Unpruned T>0 chain keeps all stochastic steps unconditionally");
+
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tw, t_logits, V16, 1.0f, n_stoch.data(), s_ids, s_probs, V16, nullptr,
+          er_leaf, er_step, 10, [](int32_t) { return false; }, rng, acc_mc, bonus);
+      const int32_t y0 = (acc_mc.size() >= 2) ? tw.tokens[static_cast<size_t>(acc_mc[1])] : bonus;
+      if (y0 == 1 && acc_mc.size() >= 2) {
+        ++hit_tok1_at_step0;
+        const int32_t y1 = (acc_mc.size() >= 3) ? tw.tokens[static_cast<size_t>(acc_mc[2])] : bonus;
+        if (y1 == 2) ++hit_tokA_after_tok1;
+      }
+    }
+    const double emp_pA = static_cast<double>(hit_tokA_after_tok1) / std::max(1, hit_tok1_at_step0);
+    AXD_EXPECT(hit_tok1_at_step0 > 35000 && std::fabs(emp_pA - 0.50) < 0.010,
+               "Unpruned DFlash T>0 chain preserves exact P(A)=0.500 (zero distribution skew)");
+  }
+
+  // PR #5 P1-2 regression: Companion KV sync on full-acceptance (`K=7` -> 8 accepted nodes vs 7 KV writes!) + sibling cases
+  {
+    axd::engine::TreeWindow tw;
+    tw.tokens = {10, 11, 12, 13, 14, 15, 16, 17, 91, 92};
+    tw.parent = {-1, 0, 1, 2, 3, 4, 5, 6, 0, 8};
+    // Companion executed K=7 `decode_one()` calls: KV contains [10, 11, 12, 13, 14, 15, 16], NEVER 17!
+    const std::vector<int32_t> comp_kv = {10, 11, 12, 13, 14, 15, 16};
+
+    // Case 1: All K=7 drafts accepted (`accepted_nodes` size 8) -> kv_match=7, EMA=7, tail={17}!
+    const std::vector<int32_t> acc_full = {0, 1, 2, 3, 4, 5, 6, 7};
+    const auto s_full = axd::spec::plan_companion_kv_sync(tw, acc_full, comp_kv, 7, true);
+    AXD_EXPECT(s_full.kv_match_prefix == 7 && s_full.accepted_primary_drafts == 7 &&
+                   s_full.tail_tokens.size() == 1 && s_full.tail_tokens[0] == 17,
+               "Companion full-accept (K=7) preserves 7 KV tokens and appends missing final token d[7]");
+
+    // Case 2: Partial accept (3 of 7 drafts) -> kv_match=4, EMA=3, tail empty
+    const std::vector<int32_t> acc_part = {0, 1, 2, 3};
+    const auto s_part = axd::spec::plan_companion_kv_sync(tw, acc_part, comp_kv, 7, true);
+    AXD_EXPECT(s_part.kv_match_prefix == 4 && s_part.accepted_primary_drafts == 3 && s_part.tail_tokens.empty(),
+               "Companion partial accept truncates to 4 KV tokens with empty tail");
+
+    // Case 3: Suffix backup branch accepted (`[0, 8, 9]`) -> kv_match=1, EMA=0, tail={91, 92}
+    const std::vector<int32_t> acc_br = {0, 8, 9};
+    const auto s_br = axd::spec::plan_companion_kv_sync(tw, acc_br, comp_kv, 7, true);
+    AXD_EXPECT(s_br.kv_match_prefix == 1 && s_br.accepted_primary_drafts == 0 &&
+                   s_br.tail_tokens.size() == 2 && s_br.tail_tokens[0] == 91 && s_br.tail_tokens[1] == 92,
+               "Companion suffix-branch accept keeps root KV and prefills backup branch tokens");
+
+    // Case 4: Pre-Companion suffix bypass (`companion_ran=false`) -> kv_match=0, tail={10, 91, 92}
+    const auto s_byp = axd::spec::plan_companion_kv_sync(tw, acc_br, {}, 2, false);
+    AXD_EXPECT(s_byp.kv_match_prefix == 0 && s_byp.accepted_primary_drafts == 0 &&
+                   s_byp.tail_tokens.size() == 3 && s_byp.tail_tokens[0] == 10 && s_byp.tail_tokens[2] == 92,
+               "Pre-Companion bypass prefills full accepted path into Companion KV");
+  }
+
   // Test TargetBucketEwma save/get persistence (unified shared registry)
   {
     int dummy_engine_tag = 0;
@@ -2450,6 +2556,116 @@ void test_gpu_topology_and_batched_spec_planner() {
     pool.truncate_slot(0, 15);
     AXD_EXPECT(pool.stats().allocated_blocks == 1 && pool.available_blocks() == 31,
                "truncate_slot frees rejected speculative tail page back to pool with 0 leaks");
+  }
+
+  // 7) PR #5 P1-3 regression: unified Companion VRAM reservation (+256 MiB) prevents infeasible TP=2 auto-selection
+  {
+    const auto l70 = axd::model::make_preset_spec("llama3-70b",
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+                                                  static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    axd::model::DenseModelSpec c1b{};
+    c1b.bytes_attn_total = 160ull * kMiB;
+    c1b.bytes_ffn_total = 455ull * kMiB;  // 615 MiB Llama-3.2-1B VTQ_T4 Companion
+    const uint64_t comp_reserve = axd::plan::estimate_companion_drafter_vram_bytes(c1b);
+    AXD_EXPECT(comp_reserve == c1b.total_model_bytes() + axd::plan::kCompanionDrafterWorkspaceReserveBytes,
+               "Unified companion reserve equals model bytes + 256 MiB");
+
+    axd::plan::PlanOptions lpo;
+    lpo.max_context = 4096;
+    lpo.kv_fp8_or_q8 = false;
+    lpo.kv_q4_fwht = true;
+    lpo.spec_window_m = 16;
+
+    // Measure exact TP=2 target-only VRAM without companion, then pick card free VRAM strictly between
+    // old `+128 MiB` reserve and unified `+256 MiB` reserve (plus 256 MiB safety margin).
+    axd::plan::PlanOptions probe_tp2 = lpo;
+    probe_tp2.tp_world = 2;
+    probe_tp2.drafter_vram_bytes = 0;
+    const auto sp_base = axd::plan::build_split_plan(l70, axd::plan::make_preset_card("v100-32g"), probe_tp2);
+    const uint64_t margin = 256ull * 1024 * 1024;
+    const uint64_t tight_free = sp_base.total_vram_used_bytes + c1b.total_model_bytes() + 192ull * kMiB + margin;
+    const uint64_t roomy_free = sp_base.total_vram_used_bytes + comp_reserve + 128ull * kMiB + margin;
+
+    std::vector<axd::plan::GpuCandidate> tight_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_free, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> host_links = {
+        {0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+    };
+    const auto sel_tight = axd::plan::select_optimal_gpu_topology(
+        l70, tight_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
+        axd::plan::DrafterTopologyKind::Companion, false);
+    AXD_EXPECT(sel_tight.tp_world == 1 && sel_tight.devices.size() == 1,
+               "Auto topology rejects infeasible TP=2 when unified +256 MiB companion reserve exceeds VRAM");
+
+    std::vector<axd::plan::GpuCandidate> roomy_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, roomy_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, roomy_free, 830.0, false},
+    };
+    const auto sel_roomy = axd::plan::select_optimal_gpu_topology(
+        l70, roomy_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
+        axd::plan::DrafterTopologyKind::Companion, false);
+    AXD_EXPECT(sel_roomy.tp_world == 2 && sel_roomy.devices.size() == 2,
+               "Auto topology selects TP=2 once unified +256 MiB companion reserve fits cleanly");
+  }
+
+  // 8) PR #5 P1-4 regression: Auto P2P requires `p2p_atomic` (NativeAtomicSupported) AND accounts for unsharded DFlash
+  //    + full Rank-0 LM head whenever P2P is unavailable or downgraded by live LL16 probe!
+  {
+    const uint64_t df_tp1 = 1800 * kMiB;
+    const uint64_t df_tp2 = 1050 * kMiB;
+    axd::plan::PlanOptions po_sh = po;
+    po_sh.tp_world = 2;
+    po_sh.drafter_vram_bytes = df_tp2;
+    po_sh.tp_keep_full_head_on_rank0 = false;
+    const auto sp_sharded = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), po_sh);
+
+    axd::plan::PlanOptions po_unsh = po;
+    po_unsh.tp_world = 2;
+    po_unsh.drafter_vram_bytes = df_tp1;
+    po_unsh.tp_keep_full_head_on_rank0 = true;
+    const auto sp_unsharded = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), po_unsh);
+    AXD_EXPECT(sp_unsharded.total_vram_used_bytes > sp_sharded.total_vram_used_bytes + 512 * kMiB,
+               "Unsharded DFlash + full Rank-0 head requires significantly more Rank-0 VRAM than sharded DFlash TP=2");
+
+    // Pick GPU free VRAM strictly between sharded TP=2 requirement and unsharded TP=2 requirement (and < 1-GPU full fit):
+    const uint64_t margin = 256ull * 1024 * 1024;
+    const uint64_t mid_free = (sp_sharded.total_vram_used_bytes + sp_unsharded.total_vram_used_bytes) / 2 + margin;
+    std::vector<axd::plan::GpuCandidate> mid_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, mid_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, mid_free, 830.0, false},
+    };
+    // Case A: PCIe NODE (`p2p_supported=true`, `p2p_atomic=false`) under Auto mode -> downgraded to Host-LL8 -> unsharded
+    // DFlash + full head does NOT fit -> falls back cleanly to 1-GPU hybrid!
+    std::vector<axd::plan::GpuPairLink> no_atomic_links = {
+        {0, 1, true, false, false, 0, 16.0, vx::probe::PairTopo::Node},
+    };
+    const auto sel_no_atom = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, mid_gpus, no_atomic_links, po, df_tp1, df_tp2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_no_atom.tp_world == 1 && !sel_no_atom.tp_p2p,
+               "Auto topology downgrades NativeAtomicSupported=0 pair and rejects TP=2 when unsharded DFlash overflows");
+
+    // Case B: True coherent P2P (`p2p_atomic=true`) -> shards DFlash -> fits cleanly in TP=2!
+    std::vector<axd::plan::GpuPairLink> atomic_links = {
+        {0, 1, true, true, false, 0, 20.0, vx::probe::PairTopo::Pix},
+    };
+    const auto sel_atom = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, mid_gpus, atomic_links, po, df_tp1, df_tp2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_atom.tp_world == 2 && sel_atom.tp_p2p,
+               "Auto topology selects TP=2 when coherent P2P allows sharded DFlash to fit");
+
+    // Case C: Live LL16 probe downgrade (`p2p_supported=false, p2p_atomic=false`) -> re-evaluation falls back to 1-GPU!
+    atomic_links[0].p2p_supported = false;
+    atomic_links[0].p2p_atomic = false;
+    const auto sel_downgraded = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, mid_gpus, atomic_links, po, df_tp1, df_tp2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_downgraded.tp_world == 1 && !sel_downgraded.tp_p2p,
+               "Live P2P downgrade re-evaluation rejects infeasible unsharded DFlash TP=2 and falls back to 1-GPU");
   }
 
   std::printf(" [PASS] GPU Topology Auto-Selector, ServingTopologyPlan & PagedKvPool Spec-Truncate\n");

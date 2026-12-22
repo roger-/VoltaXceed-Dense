@@ -1474,11 +1474,13 @@ struct HybridDenseEngine::Impl {
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
           const size_t cap_b = (max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20);
           constexpr uint64_t kHeadroom = 64ull << 20;
-          constexpr size_t kMinScratch = 32ull << 20;
-          if (avail_after_reserve > kHeadroom + kMinScratch) {
-            const uint64_t max_safe = (avail_after_reserve - kHeadroom) & ~((16ull << 20) - 1ull);
+          const size_t min_scratch = std::min<size_t>(cap_b, 32ull << 20);
+          if (min_scratch > 0 && avail_after_reserve > kHeadroom + min_scratch) {
+            const uint64_t avail_net = avail_after_reserve - kHeadroom;
+            const uint64_t max_safe =
+                (avail_net >= (16ull << 20)) ? (avail_net & ~((16ull << 20) - 1ull)) : avail_net;
             size_t try_b = std::min<size_t>(cap_b, static_cast<size_t>(max_safe));
-            while (try_b >= kMinScratch) {
+            while (try_b >= min_scratch) {
               if (cudaMalloc(&d_w_full_f16, try_b) == cudaSuccess) {
                 w_full_f16_bytes = try_b;
                 break;
@@ -1486,7 +1488,9 @@ struct HybridDenseEngine::Impl {
               (void)cudaGetLastError();
               d_w_full_f16 = nullptr;
               w_full_f16_bytes = 0;
-              try_b = (try_b / 2) & ~((16ull << 20) - 1ull);
+              const size_t next_b = (try_b >= (32ull << 20)) ? ((try_b / 2) & ~((16ull << 20) - 1ull)) : 0;
+              if (next_b >= try_b) break;
+              try_b = next_b;
             }
           }
         }

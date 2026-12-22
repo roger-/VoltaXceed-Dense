@@ -907,6 +907,10 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   return out;
 }
 
+uint64_t estimate_companion_drafter_vram_bytes(const model::DenseModelSpec& drafter_spec) {
+  return drafter_spec.total_model_bytes() + kCompanionDrafterWorkspaceReserveBytes;
+}
+
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
                                               const std::vector<GpuCandidate>& gpus,
                                               const std::vector<GpuPairLink>& links,
@@ -914,7 +918,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               uint64_t drafter_vram_tp1,
                                               uint64_t drafter_vram_tp2,
                                               bool allow_tp2,
-                                              uint64_t lora_vram_tp2) {
+                                              uint64_t lora_vram_tp2,
+                                              DrafterTopologyKind drafter_kind,
+                                              bool tp_link_force_p2p) {
   TopologySelection sel;
   if (gpus.empty()) {
     sel.devices = {0};
@@ -936,7 +942,31 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     return e;
   };
 
+  bool is_dflash = false;
+  bool can_shard_dflash = false;
+  switch (drafter_kind) {
+    case DrafterTopologyKind::None:
+    case DrafterTopologyKind::Companion:
+      is_dflash = false;
+      can_shard_dflash = false;
+      break;
+    case DrafterTopologyKind::DFlashTp1:
+      is_dflash = true;
+      can_shard_dflash = false;
+      break;
+    case DrafterTopologyKind::DFlashTp2:
+      is_dflash = true;
+      can_shard_dflash = (drafter_vram_tp2 > 0);
+      break;
+    case DrafterTopologyKind::AutoLegacy:
+    default:
+      is_dflash = (drafter_vram_tp1 > 0 && drafter_vram_tp2 > 0 && drafter_vram_tp2 < drafter_vram_tp1);
+      can_shard_dflash = is_dflash;
+      break;
+  }
+
   auto try_eval = [&](const HardwareEnvelope& env, int tp, bool nvlink, uint64_t df_vram,
+                      bool keep_full_head_rank0,
                       bool& out_full_vram, double& out_ffn_ratio, uint64_t& out_spare) -> bool {
     PlanOptions o = base_opts;
     o.tp_world = tp;
@@ -944,7 +974,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     o.max_slots = std::max(1, base_opts.max_slots);
     o.drafter_vram_bytes = df_vram;
     if (tp > 1 && lora_vram_tp2 > 0) o.lora_vram_bytes = lora_vram_tp2;
-    o.tp_keep_full_head_on_rank0 = (tp > 1) && (df_vram > 0) && !nvlink && (drafter_vram_tp2 == 0);
+    o.tp_keep_full_head_on_rank0 = (tp > 1) && keep_full_head_rank0;
     try {
       const auto sp = build_split_plan(model, env, o);
       out_full_vram = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer);
@@ -972,7 +1002,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     bool full = false;
     double ffn_r = 0.0;
     uint64_t spare = 0;
-    const bool ok = try_eval(env, 1, false, drafter_vram_tp1, full, ffn_r, spare);
+    const bool ok = try_eval(env, 1, false, drafter_vram_tp1, false, full, ffn_r, spare);
     const double free_gib = static_cast<double>(env.vram_free_bytes) / 1073741824.0;
     const double score = (ok ? 1e6 : 0.0) + (full ? 5e5 : 0.0) + ffn_r * 1e5 +
                          free_gib * 100.0 + env.gddr_bw_gbs * 0.25 + env.cc_major * 20.0;
@@ -1010,6 +1040,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   bool have_valid_pair = false;
   size_t best_a = 0, best_b = 1;
   GpuPairLink best_link{};
+  bool best_eff_p2p = false;
+  bool best_eff_nvlink = false;
   uint64_t best_pair_spare = 0;
   double best_pair_score = -1e18;
   for (size_t i = 0; i < gpus.size(); ++i) {
@@ -1017,23 +1049,29 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       const auto& ga = gpus[i];
       const auto& gb = gpus[j];
       const auto lk = find_link(ga.device_id, gb.device_id);
+      // Mirror `prepare_tp2_p2p()` Auto policy: require bidirectional native P2P atomics unless `--tp-link p2p` forced.
+      const bool eff_p2p = lk.p2p_supported && (tp_link_force_p2p || lk.p2p_atomic);
+      const bool eff_nvlink = lk.nvlink_active && eff_p2p;
+
       HardwareEnvelope env = make_env_single(ga);
       const auto env_b = make_env_single(gb);
       env.vram_total_bytes = std::min(env.vram_total_bytes, env_b.vram_total_bytes);
       env.vram_free_bytes = std::min(env.vram_free_bytes, env_b.vram_free_bytes);
       env.gddr_bw_gbs = std::min(env.gddr_bw_gbs, env_b.gddr_bw_gbs);
 
-      const uint64_t df_vram = (lk.p2p_supported && drafter_vram_tp2 > 0) ? drafter_vram_tp2 : drafter_vram_tp1;
+      const bool dflash_sharded = is_dflash && can_shard_dflash && eff_p2p;
+      const uint64_t df_vram = dflash_sharded ? drafter_vram_tp2 : drafter_vram_tp1;
+      const bool need_full_head_rank0 = is_dflash && !dflash_sharded;
       bool full = false;
       double ffn_r = 0.0;
       uint64_t spare = 0;
-      if (!try_eval(env, 2, lk.nvlink_active, df_vram, full, ffn_r, spare) || !full) {
+      if (!try_eval(env, 2, eff_nvlink, df_vram, need_full_head_rank0, full, ffn_r, spare) || !full) {
         continue;
       }
 
       const double sym_free_gib = static_cast<double>(env.vram_free_bytes) / 1073741824.0;
-      const double link_bonus = lk.nvlink_active ? 1e6
-                              : (lk.p2p_supported ? (4e5 + lk.p2p_bi_gbs * 1000.0) : 0.0);
+      const double link_bonus = eff_nvlink ? 1e6
+                              : (eff_p2p ? (4e5 + lk.p2p_bi_gbs * 1000.0) : 0.0);
       const double arch_bonus = (ga.cc_major == gb.cc_major) ? 5e4 : 0.0;
       const double sym_ratio = static_cast<double>(std::min(ga.vram_total_bytes, gb.vram_total_bytes)) /
                                static_cast<double>(std::max<uint64_t>(1ull, std::max(ga.vram_total_bytes, gb.vram_total_bytes)));
@@ -1044,6 +1082,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
         best_a = i;
         best_b = j;
         best_link = lk;
+        best_eff_p2p = eff_p2p;
+        best_eff_nvlink = eff_nvlink;
         best_pair_spare = spare;
       }
     }
@@ -1055,21 +1095,21 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   //    - Fast PCIe P2P pair (>= 18 GB/s bi or PIX switch) when 1-GPU has < 2.5 GiB spare VRAM (tight for batching/DFlash) -> pick TP=2!
   //    - Non-P2P (Host-LL8) when 1-GPU ALREADY fits 100% Full-VRAM -> stay on 1-GPU (avoids cross-PCIe Host-LL8 penalty)!
   const bool fast_pcie_p2p =
-      best_link.p2p_supported && (best_link.p2p_bi_gbs >= 18.0 || best_link.topo == vx::probe::PairTopo::Pix);
+      best_eff_p2p && (best_link.p2p_bi_gbs >= 18.0 || best_link.topo == vx::probe::PairTopo::Pix);
   const bool single_tight = (best_single_spare < (2560ull * 1024 * 1024));
   const bool prefer_tp2 = have_valid_pair &&
-                          (!best_single_full || best_link.nvlink_active || (fast_pcie_p2p && single_tight));
+                          (!best_single_full || best_eff_nvlink || (fast_pcie_p2p && single_tight));
 
   if (prefer_tp2) {
     const auto& ga = gpus[best_a];
     const auto& gb = gpus[best_b];
     sel.devices = {ga.device_id, gb.device_id};
     sel.tp_world = 2;
-    sel.tp_p2p = best_link.p2p_supported;
-    sel.tp_nvlink = best_link.nvlink_active;
-    sel.link_label = best_link.nvlink_active
+    sel.tp_p2p = best_eff_p2p;
+    sel.tp_nvlink = best_eff_nvlink;
+    sel.link_label = best_eff_nvlink
                          ? "NVLink-P2P"
-                         : (best_link.p2p_supported ? "PCIe-P2P" : "PCIe-Host-LL8");
+                         : (best_eff_p2p ? "PCIe-P2P" : "PCIe-Host-LL8");
     const uint64_t sym_free = std::min(ga.vram_free_bytes, gb.vram_free_bytes);
     sel.reason = std::format("2x TP=2 ({},{}) via {} ({:.1f} GiB/GPU sym free, {:.1f} GiB/GPU spare)",
                              ga.device_id, gb.device_id, sel.link_label,
