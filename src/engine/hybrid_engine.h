@@ -152,6 +152,7 @@ class HybridDenseEngine {
   bool uses_int8_kv() const;
   int kv_format() const;        // 0 = FP16, 1 = INT8, 2 = Q4-FWHT
   KvPoolStats kv_pool_stats() const;
+  int kv_pool_available_blocks() const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;
@@ -162,7 +163,8 @@ class HybridDenseEngine {
   // Optional `mm_spans` inject pre-encoded multimodal embeddings directly into `inputs_embeds` after text embedding.
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out = nullptr,
-                  std::span<const MultimodalEmbedSpan> mm_spans = {});
+                  std::span<const MultimodalEmbedSpan> mm_spans = {},
+                  std::span<const uint64_t> block_mm_tags = {});
 
   int32_t prefill_slot(int slot_id,
                        std::span<const int32_t> prompt_tokens,

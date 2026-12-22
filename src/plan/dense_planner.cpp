@@ -370,10 +370,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     // Naive baseline is always FP16 full-context (2 B * K + V on all layers x slots).
     kv_naive_total += static_cast<uint64_t>(ctx) * static_cast<uint64_t>(slots) * 2ull * kv_dim_local * 2ull;
 
+    const int swa_alloc_toks =
+        ls.is_sliding
+            ? compute_swa_kv_alloc_tokens(ls.sliding_window, ctx, std::max(1, opts.prefill_chunk_tokens),
+                                          std::max(32, opts.spec_window_m))
+            : 0;
     const uint64_t eff_tokens_total =
         ls.is_sliding
-            ? (static_cast<uint64_t>(std::min(ctx, ls.sliding_window + 512 + std::max(16, opts.spec_window_m) + 8)) *
-               static_cast<uint64_t>(slots))
+            ? (static_cast<uint64_t>(swa_alloc_toks) * static_cast<uint64_t>(slots))
             : static_cast<uint64_t>(global_pool_tokens);
     if (ls.k_eq_v && opts.unified_global_kv) {
       const int stored_dim_per_head = ls.head_dim + ls.rope_dim;
@@ -406,13 +410,21 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
           ? ((m.bytes_head + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp))
           : m.bytes_head;
 
-  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-token prefill buffers + 2-slot prefill/DMA ping-pong!).
+  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for prefill buffers, PLE scratch & LoRA FP32 weights!).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : eff_layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
   const uint64_t tp_p2p_ws = (tp > 1) ? (64ull * 1024 * 1024) : 0ull;
-  const uint64_t base_ws = 264ull * 1024 * 1024 + tp_p2p_ws;
+  const uint64_t ple_ws_bytes =
+      (m.ple_dim > 0 && m.bytes_ple_vram > 0)
+          ? (static_cast<uint64_t>(std::max(1, opts.prefill_chunk_tokens)) *
+             (2ull * static_cast<uint64_t>(m.n_layer) * static_cast<uint64_t>(m.ple_dim) +
+              static_cast<uint64_t>(m.ple_dim)) * sizeof(float))
+          : 0ull;
+  const uint64_t base_ws = 264ull * 1024 * 1024 + tp_p2p_ws + ple_ws_bytes;
+  p.ple_lora_vram_bytes = m.bytes_ple_vram + opts.lora_vram_bytes;
   p.mmproj_vram_bytes = opts.mmproj_vram_bytes;
-  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes + p.mmproj_vram_bytes +
+  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.ple_lora_vram_bytes +
+                                   p.drafter_vram_bytes + p.mmproj_vram_bytes +
                                    eff_bytes_head + m.bytes_norms + eff_bytes_attn_total + eff_bytes_ffn_total;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
   if (tp > 1 && !fits_all_vram) {
@@ -450,9 +462,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     return false;
   };
 
-  if (!consume_vram(p.kv_cache_vram_bytes + p.workspace_vram_bytes)) {
-    vx::fail("dense_planner: KV cache + workspace ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
-             (p.kv_cache_vram_bytes + p.workspace_vram_bytes) / 1073741824.0,
+  if (!consume_vram(p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.ple_lora_vram_bytes)) {
+    vx::fail("dense_planner: KV cache + workspace + PLE/LoRA ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
+             (p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.ple_lora_vram_bytes) / 1073741824.0,
              p.usable_vram_budget / 1073741824.0);
   }
   if (p.drafter_vram_bytes > 0 && !consume_vram(p.drafter_vram_bytes)) {
@@ -685,9 +697,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     rem_vram -= extra_mm;
   }
 
-  p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.drafter_vram_bytes +
-                            p.mmproj_vram_bytes + p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
-                            p.static_ffn_vram_bytes + p.vram_cpu_gate_router_bytes;
+  p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.ple_lora_vram_bytes +
+                            p.drafter_vram_bytes + p.mmproj_vram_bytes + p.pinned_head_vram_bytes +
+                            p.pinned_attn_vram_bytes + p.static_ffn_vram_bytes + p.vram_cpu_gate_router_bytes;
 
   if (total_blocks_all > 0) {
     p.ffn_vram_ratio = static_cast<double>(vram_blks_sum) / total_blocks_all;
@@ -857,7 +869,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               const PlanOptions& base_opts,
                                               uint64_t drafter_vram_tp1,
                                               uint64_t drafter_vram_tp2,
-                                              bool allow_tp2) {
+                                              bool allow_tp2,
+                                              uint64_t lora_vram_tp2) {
   TopologySelection sel;
   if (gpus.empty()) {
     sel.devices = {0};
@@ -886,6 +899,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
     o.tp_nvlink = (tp > 1) && nvlink;
     o.max_slots = std::max(1, base_opts.max_slots);
     o.drafter_vram_bytes = df_vram;
+    if (tp > 1 && lora_vram_tp2 > 0) o.lora_vram_bytes = lora_vram_tp2;
     o.tp_keep_full_head_on_rank0 = (tp > 1) && (df_vram > 0) && !nvlink && (drafter_vram_tp2 == 0);
     try {
       const auto sp = build_split_plan(model, env, o);

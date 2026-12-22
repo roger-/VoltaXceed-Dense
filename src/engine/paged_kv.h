@@ -226,8 +226,9 @@ class PagedKvPool {
 
     auto& smm = slot_mm_tags_[static_cast<size_t>(slot_id)];
     const size_t total_full = new_len / kKvPageSize;
-    if (smm.size() < total_full) smm.resize(total_full, 0ull);
-    for (size_t i = 0; i < block_mm_tags.size() && i < total_full; ++i) {
+    const size_t total_touched = (new_len + kKvPageSize - 1) / kKvPageSize;
+    if (smm.size() < total_touched) smm.resize(total_touched, 0ull);
+    for (size_t i = 0; i < block_mm_tags.size() && i < total_touched; ++i) {
       if (block_mm_tags[i] != 0ull) smm[i] = block_mm_tags[i];
     }
 
@@ -368,6 +369,12 @@ class PagedKvPool {
       if (b.ref_count == 0) ++avail;
     }
     return avail;
+  }
+
+  // Returns how many physical blocks are currently attached to `slot_id`.
+  int slot_block_count(int slot_id) const {
+    check_slot(slot_id);
+    return static_cast<int>(slot_blocks_[static_cast<size_t>(slot_id)].size());
   }
 
  private:

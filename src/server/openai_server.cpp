@@ -1748,6 +1748,7 @@ MuseStreamParser::StepOutput MuseStreamParser::push(int32_t tok_id) {
     }
     case State::BodyUser:
     case State::BodyCommentary: {
+      if (!tok_.is_special(tok_id)) out.is_content_token = true;
       out.content_delta = content_dec_.push(tok_id, /*skip_special=*/true);
       return out;
     }
@@ -2977,7 +2978,7 @@ void write_chat_token_logprob_obj(vx::JsonWriter& jw, const TokenLogprobEntry& e
   jw.end_object();
 }
 
-void write_chat_logprobs_field(vx::JsonWriter& jw, const std::vector<TokenLogprobEntry>& entries) {
+void write_chat_logprobs_field(vx::JsonWriter& jw, std::span<const TokenLogprobEntry> entries) {
   jw.key("logprobs").begin_object();
   jw.key("content").begin_array();
   for (const auto& e : entries) write_chat_token_logprob_obj(jw, e);
@@ -2985,7 +2986,7 @@ void write_chat_logprobs_field(vx::JsonWriter& jw, const std::vector<TokenLogpro
   jw.end_object();
 }
 
-void write_cmpl_logprobs_field(vx::JsonWriter& jw, const std::vector<TokenLogprobEntry>& entries) {
+void write_cmpl_logprobs_field(vx::JsonWriter& jw, std::span<const TokenLogprobEntry> entries) {
   jw.key("logprobs").begin_object();
   jw.key("tokens").begin_array();
   for (const auto& e : entries) jw.value(e.token);
@@ -3257,14 +3258,18 @@ struct OpenAIServer::StreamSink {
   int sum_prefilled = 0;
   double max_prefill_ms = 0.0;
   double max_gen_ms = 0.0;
-  int sum_rounds = 0;
-  int sum_accepted = 0;
+  uint64_t sum_rounds = 0;
+  uint64_t sum_accepted = 0;
 };
 
 struct OpenAIServer::EmbeddingRequest {
   std::vector<std::vector<int32_t>> inputs;
   bool mean_pool = true;
   bool l2_normalize = true;
+
+  // Owned exclusively by `scheduler_thread_` for incremental 1-input-per-tick interleaving:
+  size_t next_input_idx = 0;
+  uint64_t processed_tokens = 0;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -3299,6 +3304,7 @@ struct OpenAIServer::BatchRequest {
   std::vector<int32_t> raw_prompt_ids;
   std::vector<std::vector<uint8_t>> raw_img_buffers;
   std::vector<uint64_t> req_img_hashes;
+  std::vector<vision::VisionEncodeResult> cached_img_results;
 
   // Chat-specific metadata:
   std::vector<ToolDef> tools;
@@ -3333,8 +3339,7 @@ struct RequestStreamState {
   struct BufferedSseDelta {
     std::string field;
     std::string text;
-    bool has_lp = false;
-    TokenLogprobEntry lp;
+    std::vector<TokenLogprobEntry> lps;
   };
 
   std::shared_ptr<OpenAIServer::BatchRequest> req;
@@ -3354,6 +3359,7 @@ struct RequestStreamState {
   std::string acc_reasoning;
   std::vector<ToolCall> all_tool_calls;
   std::vector<TokenLogprobEntry> token_logprobs;
+  std::vector<TokenLogprobEntry> pending_sse_lps;
   int text_offset_cursor = 0;
 
   tok::StreamDecoder content_dec;
@@ -3460,6 +3466,27 @@ struct RequestStreamState {
     req->cv.notify_one();
   }
 
+  void finalize_shared_sink_locked(OpenAIServer::StreamSink& sink) {
+    if (sink.finished_children != sink.total_children || is_cancelled()) return;
+    if (sink.first_error_status != 0) {
+      if (sink.headers_sent) {
+        sink.out_frames.push_back(build_sse_error_and_done(sink.first_error_status, sink.first_error_msg));
+      }
+      return;
+    }
+    spec::SpecResult agg;
+    agg.reused_prefix_tokens = sink.sum_reused_prefix;
+    agg.prefilled_tokens = sink.sum_prefilled;
+    agg.prefill_ms = sink.max_prefill_ms;
+    agg.gen_ms = sink.max_gen_ms;
+    agg.rounds = sink.sum_rounds;
+    agg.total_accepted = sink.sum_accepted;
+    const std::string_view obj = req->is_chat ? "chat.completion.chunk" : "text_completion";
+    sink.out_frames.push_back(build_sse_usage_and_done(
+        req->cmpl_id, obj, req->created_ts, cfg.model_id, req->include_usage_chunk,
+        sink.sum_prompt_tokens, sink.sum_completion_tokens, agg));
+  }
+
   void fail(int status, std::string_view status_text, std::string_view message) {
     if (req->multi_choice && req->shared_sink) {
       {
@@ -3479,10 +3506,7 @@ struct RequestStreamState {
           req->shared_sink->first_error_msg = std::string(message);
         }
         req->shared_sink->finished_children += 1;
-        if (req->shared_sink->headers_sent && !is_cancelled() &&
-            req->shared_sink->finished_children == req->shared_sink->total_children) {
-          req->shared_sink->out_frames.push_back(build_sse_error_and_done(status, message));
-        }
+        finalize_shared_sink_locked(*req->shared_sink);
       }
       req->shared_sink->cv.notify_one();
       return;
@@ -3514,6 +3538,7 @@ struct RequestStreamState {
       {
         std::lock_guard<std::mutex> slk(req->shared_sink->mu);
         req->shared_sink->finished_children += 1;
+        finalize_shared_sink_locked(*req->shared_sink);
       }
       req->shared_sink->cv.notify_one();
     }
@@ -3540,19 +3565,7 @@ struct RequestStreamState {
         req->shared_sink->sum_rounds += res.rounds;
         req->shared_sink->sum_accepted += res.total_accepted;
         req->shared_sink->finished_children += 1;
-        if (req->shared_sink->finished_children == req->shared_sink->total_children && !is_cancelled()) {
-          spec::SpecResult agg;
-          agg.reused_prefix_tokens = req->shared_sink->sum_reused_prefix;
-          agg.prefilled_tokens = req->shared_sink->sum_prefilled;
-          agg.prefill_ms = req->shared_sink->max_prefill_ms;
-          agg.gen_ms = req->shared_sink->max_gen_ms;
-          agg.rounds = req->shared_sink->sum_rounds;
-          agg.total_accepted = req->shared_sink->sum_accepted;
-          const std::string_view obj = req->is_chat ? "chat.completion.chunk" : "text_completion";
-          req->shared_sink->out_frames.push_back(build_sse_usage_and_done(
-              req->cmpl_id, obj, req->created_ts, cfg.model_id, req->include_usage_chunk,
-              req->shared_sink->sum_prompt_tokens, req->shared_sink->sum_completion_tokens, agg));
-        }
+        finalize_shared_sink_locked(*req->shared_sink);
       }
       req->shared_sink->cv.notify_one();
     }
@@ -3625,7 +3638,9 @@ struct RequestStreamState {
     return true;
   }
 
-  bool send_cmpl_sse(std::string_view text, const char* finish_reason_opt, const TokenLogprobEntry* lp_opt = nullptr) {
+  bool send_cmpl_sse(std::string_view text,
+                     const char* finish_reason_opt,
+                     std::span<const TokenLogprobEntry> lps = {}) {
     if (!ensure_sse_headers()) return false;
     vx::JsonWriter jw;
     jw.begin_object();
@@ -3637,9 +3652,8 @@ struct RequestStreamState {
     jw.begin_object();
     jw.key("text").value(text);
     jw.key("index").value(req->choice_index);
-    if (req->want_logprobs && lp_opt != nullptr) {
-      std::vector<TokenLogprobEntry> one(1, *lp_opt);
-      write_cmpl_logprobs_field(jw, one);
+    if (req->want_logprobs && !lps.empty()) {
+      write_cmpl_logprobs_field(jw, lps);
     } else if (req->want_logprobs) {
       jw.key("logprobs").null();
     }
@@ -3654,7 +3668,7 @@ struct RequestStreamState {
 
   bool send_chat_sse_delta_now(std::string_view field_name,
                                std::string_view text,
-                               const TokenLogprobEntry* lp_opt = nullptr) {
+                               std::span<const TokenLogprobEntry> lps = {}) {
     if (text.empty()) return true;
     if (!ensure_sse_headers()) return false;
     vx::JsonWriter jw;
@@ -3669,9 +3683,8 @@ struct RequestStreamState {
     jw.key("delta").begin_object();
     jw.key(field_name).value(text);
     jw.end_object();
-    if (req->want_logprobs && field_name == "content" && lp_opt != nullptr) {
-      std::vector<TokenLogprobEntry> one(1, *lp_opt);
-      write_chat_logprobs_field(jw, one);
+    if (req->want_logprobs && field_name == "content" && !lps.empty()) {
+      write_chat_logprobs_field(jw, lps);
     }
     jw.key("finish_reason").null();
     jw.end_object();
@@ -3685,7 +3698,7 @@ struct RequestStreamState {
     if (sse_released) return !is_cancelled();
     sse_released = true;
     for (const auto& item : buffered_sse) {
-      if (!send_chat_sse_delta_now(item.field, item.text, item.has_lp ? &item.lp : nullptr)) return false;
+      if (!send_chat_sse_delta_now(item.field, item.text, item.lps)) return false;
     }
     buffered_sse.clear();
     return true;
@@ -3693,20 +3706,19 @@ struct RequestStreamState {
 
   bool send_chat_sse_delta(std::string_view field_name,
                            std::string_view text,
-                           const TokenLogprobEntry* lp_opt = nullptr) {
+                           std::span<const TokenLogprobEntry> lps = {}) {
     if (text.empty()) return true;
     if (!sse_released) {
       BufferedSseDelta d;
       d.field = std::string(field_name);
       d.text = std::string(text);
-      if (lp_opt) {
-        d.has_lp = true;
-        d.lp = *lp_opt;
+      if (!lps.empty()) {
+        d.lps.assign(lps.begin(), lps.end());
       }
       buffered_sse.push_back(std::move(d));
       return true;
     }
-    return send_chat_sse_delta_now(field_name, text, lp_opt);
+    return send_chat_sse_delta_now(field_name, text, lps);
   }
 
   bool send_chat_sse_tool_call(size_t tc_index, const ToolCall& tc) {
@@ -3747,15 +3759,25 @@ struct RequestStreamState {
       acc_reasoning += step.reasoning_delta;
       if (req->stream && !send_chat_sse_delta("reasoning_content", step.reasoning_delta)) return false;
     }
+    if (req->want_logprobs && lp_opt && (step.is_content_token || !step.content_delta.empty())) {
+      token_logprobs.push_back(*lp_opt);
+      if (req->stream) pending_sse_lps.push_back(*lp_opt);
+    }
     if (!step.content_delta.empty()) {
-      if (req->want_logprobs && lp_opt) token_logprobs.push_back(*lp_opt);
       std::string emit_chunk;
       const bool matched_stop = stop_filter.push(step.content_delta, emit_chunk);
       if (!emit_chunk.empty()) {
         acc_content += emit_chunk;
-        if (req->stream && !send_chat_sse_delta("content", emit_chunk, lp_opt)) return false;
+        if (req->stream) {
+          const bool ok = send_chat_sse_delta("content", emit_chunk, pending_sse_lps);
+          pending_sse_lps.clear();
+          if (!ok) return false;
+        }
       }
-      if (matched_stop) return false;
+      if (matched_stop) {
+        pending_sse_lps.clear();
+        return false;
+      }
     }
     for (const auto& tc : step.completed_tool_calls) {
       if (!req->tool_policy.is_tool_allowed(tc.name)) continue;
@@ -3780,14 +3802,13 @@ struct RequestStreamState {
   bool on_token(int32_t tok_id, const TokenLogprobEntry* lp_opt = nullptr) {
     if (is_cancelled()) return false;
     if (!req->is_chat) {
+      const bool is_spec = tok.is_special(tok_id);
       const std::string piece = content_dec.push(tok_id, /*skip_special=*/true);
-      TokenLogprobEntry lp_copy;
-      const TokenLogprobEntry* lp_use = nullptr;
-      if (req->want_logprobs && lp_opt) {
-        lp_copy = *lp_opt;
+      if (req->want_logprobs && lp_opt && !is_spec) {
+        TokenLogprobEntry lp_copy = *lp_opt;
         lp_copy.text_offset = text_offset_cursor;
         token_logprobs.push_back(lp_copy);
-        lp_use = &lp_copy;
+        if (req->stream) pending_sse_lps.push_back(std::move(lp_copy));
       }
       text_offset_cursor += static_cast<int>(piece.size());
       if (piece.empty()) return true;
@@ -3795,9 +3816,17 @@ struct RequestStreamState {
       const bool matched_stop = stop_filter.push(piece, emit_chunk);
       if (!emit_chunk.empty()) {
         acc_content += emit_chunk;
-        if (req->stream && !send_cmpl_sse(emit_chunk, nullptr, lp_use)) return false;
+        if (req->stream) {
+          const bool ok = send_cmpl_sse(emit_chunk, nullptr, pending_sse_lps);
+          pending_sse_lps.clear();
+          if (!ok) return false;
+        }
       }
-      return !matched_stop;
+      if (matched_stop) {
+        pending_sse_lps.clear();
+        return false;
+      }
+      return true;
     }
 
     if (muse_parser) {
@@ -3822,8 +3851,9 @@ struct RequestStreamState {
       return true;
     }
 
-    if (req->want_logprobs && lp_opt) {
+    if (req->want_logprobs && lp_opt && !tok.is_special(tok_id)) {
       token_logprobs.push_back(*lp_opt);
+      if (req->stream) pending_sse_lps.push_back(*lp_opt);
     }
     const std::string piece = content_dec.push(tok_id, /*skip_special=*/true);
     if (piece.empty()) return true;
@@ -3831,9 +3861,17 @@ struct RequestStreamState {
     const bool matched_stop = stop_filter.push(piece, emit_chunk);
     if (!emit_chunk.empty()) {
       acc_content += emit_chunk;
-      if (req->stream && !send_chat_sse_delta("content", emit_chunk, lp_opt)) return false;
+      if (req->stream) {
+        const bool ok = send_chat_sse_delta("content", emit_chunk, pending_sse_lps);
+        pending_sse_lps.clear();
+        if (!ok) return false;
+      }
     }
-    return !matched_stop;
+    if (matched_stop) {
+      pending_sse_lps.clear();
+      return false;
+    }
+    return true;
   }
 
   void finalize(const spec::SpecResult& res, int prompt_len, bool batched_mode, int slot_id) {
@@ -3844,18 +3882,22 @@ struct RequestStreamState {
 
     if (!req->is_chat) {
       const std::string ctail = content_dec.flush();
+      std::string final_tail;
       if (!ctail.empty()) {
         std::string emit_tail;
         (void)stop_filter.push(ctail, emit_tail);
-        if (!emit_tail.empty()) {
-          acc_content += emit_tail;
-          if (req->stream) (void)send_cmpl_sse(emit_tail, nullptr);
-        }
+        final_tail += emit_tail;
       }
       const std::string held_tail = stop_filter.flush();
-      if (!held_tail.empty()) {
-        acc_content += held_tail;
-        if (req->stream) (void)send_cmpl_sse(held_tail, nullptr);
+      if (!held_tail.empty()) final_tail += held_tail;
+      if (!final_tail.empty()) {
+        acc_content += final_tail;
+        if (req->stream) {
+          (void)send_cmpl_sse(final_tail, nullptr, pending_sse_lps);
+          pending_sse_lps.clear();
+        }
+      } else {
+        pending_sse_lps.clear();
       }
 
       const int reported_completion_tokens =
@@ -3946,7 +3988,12 @@ struct RequestStreamState {
       const std::string held_tail = stop_filter.flush();
       if (!held_tail.empty()) {
         acc_content += held_tail;
-        if (req->stream) (void)send_chat_sse_delta("content", held_tail);
+        if (req->stream) {
+          (void)send_chat_sse_delta("content", held_tail, pending_sse_lps);
+          pending_sse_lps.clear();
+        }
+      } else {
+        pending_sse_lps.clear();
       }
     } else if (in_thinking) {
       const std::string rtail = reasoning_dec.flush();
@@ -3954,20 +4001,25 @@ struct RequestStreamState {
         acc_reasoning += rtail;
         if (req->stream) (void)send_chat_sse_delta("reasoning_content", rtail);
       }
+      pending_sse_lps.clear();
     } else {
       const std::string ctail = content_dec.flush();
+      std::string final_tail;
       if (!ctail.empty()) {
         std::string emit_tail;
         (void)stop_filter.push(ctail, emit_tail);
-        if (!emit_tail.empty()) {
-          acc_content += emit_tail;
-          if (req->stream) (void)send_chat_sse_delta("content", emit_tail);
-        }
+        final_tail += emit_tail;
       }
       const std::string held_tail = stop_filter.flush();
-      if (!held_tail.empty()) {
-        acc_content += held_tail;
-        if (req->stream) (void)send_chat_sse_delta("content", held_tail);
+      if (!held_tail.empty()) final_tail += held_tail;
+      if (!final_tail.empty()) {
+        acc_content += final_tail;
+        if (req->stream) {
+          (void)send_chat_sse_delta("content", final_tail, pending_sse_lps);
+          pending_sse_lps.clear();
+        }
+      } else {
+        pending_sse_lps.clear();
       }
     }
 
@@ -4252,12 +4304,35 @@ void OpenAIServer::join_all_workers() {
   }
 }
 
+void OpenAIServer::arm_multislot_taps() {
+  if (!dflash_drafter_ || dflash_drafter_->max_slots() <= 0) return;
+  if (multislot_taps_armed_) return;
+  target_.configure_target_taps_multi_slot(
+      dflash_drafter_->spec().target_layer_ids,
+      [this](int sid, const uint16_t* d_taps, int start_pos, int n_tok) {
+        if (dflash_drafter_ && sid >= 0 && sid < dflash_drafter_->max_slots()) {
+          dflash_drafter_->ingest_contiguous_taps_slot(sid, d_taps, start_pos, n_tok);
+        }
+      });
+  multislot_taps_armed_ = true;
+}
+
 void OpenAIServer::serve_forever() {
   ensure_sockets_init();
   stop_requested_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(sched_mu_);
     scheduler_stopped_ = false;
+  }
+
+  // Validate & arm multi-slot DFlash taps synchronously BEFORE binding socket / spawning scheduler thread.
+  if (dflash_drafter_ && dflash_drafter_->max_slots() > 1) {
+    if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
+      (void)cudaGetLastError();
+      vx::fail("OpenAIServer: CUDA device selection failed (device={}): {}",
+               target_.device_id(), cudaGetErrorString(dev_err));
+    }
+    arm_multislot_taps();
   }
 
   const std::string port_str = std::to_string(cfg_.port);
@@ -4389,7 +4464,13 @@ void OpenAIServer::serve_forever() {
           WorkerSlot* s;
           ~DoneGuard() { s->done.store(true, std::memory_order_release); }
         } guard{raw_slot};
-        this->handle_client(static_cast<uintptr_t>(csock));
+        try {
+          this->handle_client(static_cast<uintptr_t>(csock));
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "[SERVER] client worker unhandled exception: %s\n", e.what());
+        } catch (...) {
+          std::fprintf(stderr, "[SERVER] client worker unhandled non-std exception\n");
+        }
       });
       workers_.push_back(std::move(slot));
     }
@@ -4450,6 +4531,7 @@ void OpenAIServer::scheduler_loop() {
   const int df_top_k = (dflash_drafter_ && dflash_drafter_->has_candidate_selector())
                            ? dflash_drafter_->selector_top_k()
                            : 0;
+  const int total_pool_blocks = std::max(1, target_.kv_pool_stats().total_blocks);
   plan::ServingTopologyPlan topo_plan;
   topo_plan.tp_world = target_.tp_world();
   topo_plan.tp_p2p = target_.tp_p2p_active();
@@ -4457,99 +4539,119 @@ void OpenAIServer::scheduler_loop() {
   topo_plan.max_slots = num_slots;
   topo_plan.dflash_slots = df_max_slots;
   topo_plan.batch_spec_m_cap = std::clamp(cfg_.batch_spec_m_cap, 1, engine::kMaxSpecWindow);
-  topo_plan.use_batched_spec = cfg_.enable_batched_spec && (num_slots >= 2) && (topo_plan.batch_spec_m_cap >= 4);
+  topo_plan.use_batched_spec =
+      cfg_.enable_batched_spec && (cfg_.default_spec_window > 1) && (num_slots >= 2) && (topo_plan.batch_spec_m_cap >= 4);
 
   std::vector<uint8_t> slot_in_use(static_cast<size_t>(num_slots), 0);
   std::vector<int> slot_df_valid_len(static_cast<size_t>(num_slots), 0);
   std::vector<ActiveBatchSlot> active;
   active.reserve(static_cast<size_t>(num_slots));
+  std::shared_ptr<EmbeddingRequest> active_embed;
+  std::string fatal_err;
 
-  std::vector<engine::BatchDecodeItem> batch_items;
-  batch_items.reserve(static_cast<size_t>(num_slots));
-  std::vector<size_t> decode_indices;
-  decode_indices.reserve(static_cast<size_t>(num_slots));
-  std::vector<int32_t> batch_argmax(static_cast<size_t>(engine::kMaxSpecWindow), 0);
-  std::vector<float> batch_logits_buf;
-  std::vector<float> pf_logits_buf;
-  std::vector<float> probs_scratch;
-  std::vector<int32_t> df_batch_draft_out(static_cast<size_t>(engine::kMaxSpecWindow), 0);
-  std::vector<int32_t> df_batch_cand_ids(static_cast<size_t>(engine::kMaxSpecWindow) * static_cast<size_t>(std::max(1, df_top_k)), 0);
-  std::vector<float> df_batch_cand_probs(static_cast<size_t>(engine::kMaxSpecWindow) * static_cast<size_t>(std::max(1, df_top_k)), 0.0f);
+  try {
+    std::vector<engine::BatchDecodeItem> batch_items;
+    batch_items.reserve(static_cast<size_t>(num_slots));
+    std::vector<size_t> decode_indices;
+    decode_indices.reserve(static_cast<size_t>(num_slots));
+    std::vector<int32_t> batch_argmax(static_cast<size_t>(engine::kMaxSpecWindow), 0);
+    std::vector<float> batch_logits_buf;
+    std::vector<float> pf_logits_buf;
+    std::vector<float> probs_scratch;
+    std::vector<int32_t> df_batch_draft_out(static_cast<size_t>(engine::kMaxSpecWindow), 0);
+    std::vector<int32_t> df_batch_cand_ids(static_cast<size_t>(engine::kMaxSpecWindow) * static_cast<size_t>(std::max(1, df_top_k)), 0);
+    std::vector<float> df_batch_cand_probs(static_cast<size_t>(engine::kMaxSpecWindow) * static_cast<size_t>(std::max(1, df_top_k)), 0.0f);
 
-  bool multislot_taps_armed = false;
-  auto arm_multislot_taps = [&]() {
-    if (!dflash_drafter_ || df_max_slots <= 0) return;
-    if (multislot_taps_armed) return;
-    target_.configure_target_taps_multi_slot(
-        dflash_drafter_->spec().target_layer_ids,
-        [this](int sid, const uint16_t* d_taps, int start_pos, int n_tok) {
-          if (dflash_drafter_ && sid >= 0 && sid < dflash_drafter_->max_slots()) {
-            dflash_drafter_->ingest_contiguous_taps_slot(sid, d_taps, start_pos, n_tok);
+    if (dflash_drafter_ && df_max_slots > 1) {
+      arm_multislot_taps();
+    }
+
+    auto evict_idle_slots_for_blocks = [&](int needed_blocks, int protected_slot, int protected_slot2) -> bool {
+      if (needed_blocks <= 0 || target_.kv_pool_available_blocks() >= needed_blocks) return true;
+      while (target_.kv_pool_available_blocks() < needed_blocks) {
+        int victim = -1;
+        uint64_t victim_lru = std::numeric_limits<uint64_t>::max();
+        for (int s = 0; s < num_slots; ++s) {
+          if (s == protected_slot || s == protected_slot2 || slot_in_use[static_cast<size_t>(s)]) continue;
+          if (target_.seq_len_slot(s) <= 0 && slot_caches_[static_cast<size_t>(s)].tokens.empty()) continue;
+          const uint64_t lru = slot_caches_[static_cast<size_t>(s)].last_used_seq;
+          if (victim < 0 || lru < victim_lru) {
+            victim = s;
+            victim_lru = lru;
           }
-        });
-    multislot_taps_armed = true;
-  };
-  if (dflash_drafter_ && df_max_slots > 1) {
-    arm_multislot_taps();
-  }
-
-  auto refresh_telemetry_snapshot = [&](bool solo_running, uint64_t solo_req_id) {
-    std::vector<SlotSnapshot> snap(static_cast<size_t>(num_slots));
-    for (int s = 0; s < num_slots; ++s) {
-      snap[static_cast<size_t>(s)].id = s;
-      snap[static_cast<size_t>(s)].state = "idle";
-      snap[static_cast<size_t>(s)].seq_len = target_.seq_len_slot(s);
-    }
-    if (solo_running && num_slots > 0) {
-      snap[0].state = "solo";
-      snap[0].req_id = solo_req_id;
-    }
-    for (const auto& as : active) {
-      if (as.slot_id < 0 || as.slot_id >= num_slots) continue;
-      auto& ss = snap[static_cast<size_t>(as.slot_id)];
-      ss.state = as.prefilling ? "prefilling" : "decoding";
-      ss.req_id = as.st->req->req_num;
-      ss.seq_len = target_.seq_len_slot(as.slot_id);
-      ss.n_decoded = static_cast<int>(as.res.tokens.size());
-      ss.cached_tokens = as.res.reused_prefix_tokens;
-    }
-    const auto pool_st = target_.kv_pool_stats();
-    std::lock_guard<std::mutex> lk(slots_snap_mu_);
-    slots_snap_ = std::move(snap);
-    kv_pool_snap_ = pool_st;
-  };
-
-  auto record_completed_stats = [&](int prompt_len, const spec::SpecResult& res, bool failed) {
-    if (failed) {
-      failed_requests_.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    completed_requests_.fetch_add(1, std::memory_order_relaxed);
-    total_prompt_tokens_.fetch_add(static_cast<uint64_t>(std::max(0, prompt_len)), std::memory_order_relaxed);
-    total_cached_prompt_tokens_.fetch_add(static_cast<uint64_t>(std::max(0, res.reused_prefix_tokens)),
-                                          std::memory_order_relaxed);
-    const int gen_n = std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
-    total_generated_tokens_.fetch_add(static_cast<uint64_t>(gen_n), std::memory_order_relaxed);
-  };
-
-  auto update_active_grammar = [](ActiveBatchSlot& as, int32_t last_tok_id, bool had_last_tok) {
-    bool is_tool_g = false;
-    bool started_json = false;
-    const spec::JsonSchemaGrammar* desired = as.st->resolve_active_grammar(is_tool_g, started_json);
-    if (desired == as.active_grammar) {
-      if (desired != nullptr && had_last_tok) {
-        as.g_state = desired->advance(as.g_state, last_tok_id);
+        }
+        if (victim < 0) break;
+        target_.reset_kv_slot(victim);
+        if (dflash_drafter_ && victim < df_max_slots) {
+          dflash_drafter_->reset_kv_slot(victim);
+        }
+        slot_caches_[static_cast<size_t>(victim)] = SlotKvCache{};
+        slot_df_valid_len[static_cast<size_t>(victim)] = 0;
+        if (victim == 0) slot0_drafters_synced_ = false;
       }
-      return;
-    }
-    as.active_grammar = desired;
-    if (desired != nullptr) {
-      as.g_state = desired->start_state();
-      if (is_tool_g && started_json && had_last_tok) {
-        as.g_state = desired->advance(as.g_state, last_tok_id);
+      return target_.kv_pool_available_blocks() >= needed_blocks;
+    };
+
+    auto refresh_telemetry_snapshot = [&](bool solo_running, uint64_t solo_req_id) {
+      std::vector<SlotSnapshot> snap(static_cast<size_t>(num_slots));
+      for (int s = 0; s < num_slots; ++s) {
+        snap[static_cast<size_t>(s)].id = s;
+        snap[static_cast<size_t>(s)].state = "idle";
+        snap[static_cast<size_t>(s)].seq_len = target_.seq_len_slot(s);
       }
-    }
-  };
+      if (solo_running && num_slots > 0) {
+        snap[0].state = "solo";
+        snap[0].req_id = solo_req_id;
+      }
+      for (const auto& as : active) {
+        if (as.slot_id < 0 || as.slot_id >= num_slots) continue;
+        auto& ss = snap[static_cast<size_t>(as.slot_id)];
+        ss.state = as.prefilling ? "prefilling" : "decoding";
+        ss.req_id = as.st->req->req_num;
+        ss.seq_len = target_.seq_len_slot(as.slot_id);
+        ss.n_decoded = static_cast<int>(as.res.tokens.size());
+        ss.cached_tokens = as.res.reused_prefix_tokens;
+      }
+      const auto pool_st = target_.kv_pool_stats();
+      std::lock_guard<std::mutex> lk(slots_snap_mu_);
+      slots_snap_ = std::move(snap);
+      kv_pool_snap_ = pool_st;
+    };
+
+    auto record_completed_stats = [&](int prompt_len, const spec::SpecResult& res, bool failed) {
+      if (failed) {
+        failed_requests_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      completed_requests_.fetch_add(1, std::memory_order_relaxed);
+      total_prompt_tokens_.fetch_add(static_cast<uint64_t>(std::max(0, prompt_len)), std::memory_order_relaxed);
+      total_cached_prompt_tokens_.fetch_add(static_cast<uint64_t>(std::max(0, res.reused_prefix_tokens)),
+                                            std::memory_order_relaxed);
+      const int gen_n = std::max(0, static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0));
+      total_generated_tokens_.fetch_add(static_cast<uint64_t>(gen_n), std::memory_order_relaxed);
+    };
+
+    auto update_active_grammar = [](ActiveBatchSlot& as,
+                                    int32_t last_tok_id,
+                                    bool had_last_tok,
+                                    bool already_advanced_active = false) {
+      bool is_tool_g = false;
+      bool started_json = false;
+      const spec::JsonSchemaGrammar* desired = as.st->resolve_active_grammar(is_tool_g, started_json);
+      if (desired == as.active_grammar) {
+        if (desired != nullptr && had_last_tok && !already_advanced_active) {
+          as.g_state = desired->advance(as.g_state, last_tok_id);
+        }
+        return;
+      }
+      as.active_grammar = desired;
+      if (desired != nullptr) {
+        as.g_state = desired->start_state();
+        if (is_tool_g && started_json && had_last_tok) {
+          as.g_state = desired->advance(as.g_state, last_tok_id);
+        }
+      }
+    };
 
   auto build_mm_spans_for_range = [&](const std::vector<engine::MultimodalEmbedSpan>& full_spans,
                                       int lo_pos,
@@ -4630,12 +4732,16 @@ void OpenAIServer::scheduler_loop() {
       }
       img_results_out.reserve(req->raw_img_buffers.size());
       try {
-        for (size_t i = 0; i < req->raw_img_buffers.size(); ++i) {
-          if (const auto* cached = find_cached_image_result(req->req_img_hashes[i])) {
-            img_results_out.push_back(*cached);
-          } else {
-            const auto rgb = vision::decode_image_bytes(req->raw_img_buffers[i]);
-            img_results_out.push_back(vision_encoder_->encode_rgb(rgb));
+        if (req->cached_img_results.size() == req->raw_img_buffers.size()) {
+          img_results_out = std::move(req->cached_img_results);
+        } else {
+          for (size_t i = 0; i < req->raw_img_buffers.size(); ++i) {
+            if (const auto* cached = find_cached_image_result(req->req_img_hashes[i])) {
+              img_results_out.push_back(*cached);
+            } else {
+              const auto rgb = vision::decode_image_bytes(req->raw_img_buffers[i]);
+              img_results_out.push_back(vision_encoder_->encode_rgb(rgb));
+            }
           }
         }
         expand_vision_placeholders(
@@ -4656,6 +4762,14 @@ void OpenAIServer::scheduler_loop() {
       st.fail(400, "Bad Request",
               "Prompt length (" + std::to_string(prompt_len) + " tokens) exceeds server --ctx " +
                   std::to_string(cfg_.max_context));
+      return false;
+    }
+    const int prompt_blocks = (prompt_len + engine::kKvPageSize - 1) / engine::kKvPageSize;
+    if (prompt_blocks + 1 > total_pool_blocks) {
+      failed_requests_.fetch_add(1, std::memory_order_relaxed);
+      st.fail(400, "Bad Request",
+              "Prompt requires " + std::to_string(prompt_blocks + 1) +
+                  " KV pages, exceeding server KV pool capacity (" + std::to_string(total_pool_blocks) + " pages)");
       return false;
     }
     max_tokens_out = std::min(req->max_tokens, avail_gen);
@@ -4700,75 +4814,131 @@ void OpenAIServer::scheduler_loop() {
     return sp;
   };
 
-  auto service_pending_embeddings = [&]() {
-    while (true) {
-      int free_slot = -1;
-      for (int s = num_slots - 1; s >= 0; --s) {
-        if (!slot_in_use[static_cast<size_t>(s)]) {
-          free_slot = s;
-          break;
-        }
-      }
-      if (free_slot < 0) return;
-      std::shared_ptr<EmbeddingRequest> er;
+  // Processes at most ONE embedding input per scheduler tick so multi-input `/v1/embeddings`
+  // requests interleave smoothly with active SSE decode streams instead of stalling them.
+  auto step_pending_embeddings = [&]() {
+    while (!active_embed) {
+      std::shared_ptr<EmbeddingRequest> next_er;
       {
         std::lock_guard<std::mutex> lk(sched_mu_);
         if (pending_embed_queue_.empty()) return;
-        er = std::move(pending_embed_queue_.front());
+        next_er = std::move(pending_embed_queue_.front());
         pending_embed_queue_.pop_front();
         pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
                                  std::memory_order_release);
       }
-      if (!er || er->cancelled.load(std::memory_order_acquire)) {
-        if (er) {
-          std::lock_guard<std::mutex> elk(er->mu);
-          er->finished = true;
-          er->cv.notify_one();
+      if (!next_er || next_er->cancelled.load(std::memory_order_acquire)) {
+        if (next_er) {
+          std::lock_guard<std::mutex> elk(next_er->mu);
+          next_er->finished = true;
+          next_er->cv.notify_one();
         }
         continue;
       }
+      next_er->embeddings_out.reserve(next_er->inputs.size());
+      active_embed = std::move(next_er);
+    }
 
-      slot_in_use[static_cast<size_t>(free_slot)] = 1;
-      slot_caches_[static_cast<size_t>(free_slot)] = SlotKvCache{};
-      slot_df_valid_len[static_cast<size_t>(free_slot)] = 0;
-      if (free_slot == 0) slot0_drafters_synced_ = false;
-
-      try {
-        if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
-          (void)cudaGetLastError();
-          vx::fail("CUDA device selection failed (device={}): {}", target_.device_id(), cudaGetErrorString(dev_err));
-        }
-        std::vector<std::vector<float>> vecs;
-        vecs.reserve(er->inputs.size());
-        uint64_t tok_sum = 0;
-        for (const auto& toks : er->inputs) {
-          if (er->cancelled.load(std::memory_order_acquire)) break;
-          vecs.push_back(target_.extract_embeddings(toks, er->mean_pool, er->l2_normalize, free_slot));
-          tok_sum += static_cast<uint64_t>(toks.size());
-        }
-        target_.reset_kv_slot(free_slot);
-        slot_in_use[static_cast<size_t>(free_slot)] = 0;
+    if (active_embed->cancelled.load(std::memory_order_acquire) ||
+        active_embed->next_input_idx >= active_embed->inputs.size()) {
+      auto er = std::move(active_embed);
+      const bool cancelled = er->cancelled.load(std::memory_order_acquire);
+      if (!cancelled) {
         completed_requests_.fetch_add(1, std::memory_order_relaxed);
-        total_prompt_tokens_.fetch_add(tok_sum, std::memory_order_relaxed);
-        {
-          std::lock_guard<std::mutex> elk(er->mu);
-          er->embeddings_out = std::move(vecs);
-          er->finished = true;
-        }
-        er->cv.notify_one();
-      } catch (const std::exception& e) {
+        total_prompt_tokens_.fetch_add(er->processed_tokens, std::memory_order_relaxed);
+      }
+      {
+        std::lock_guard<std::mutex> elk(er->mu);
+        er->finished = true;
+      }
+      er->cv.notify_one();
+      return;
+    }
+
+    int free_slot = -1;
+    for (int s = num_slots - 1; s >= 0; --s) {
+      if (!slot_in_use[static_cast<size_t>(s)]) {
+        free_slot = s;
+        break;
+      }
+    }
+    if (free_slot < 0) return;
+
+    const auto& toks = active_embed->inputs[active_embed->next_input_idx];
+    const int emb_blocks = (static_cast<int>(toks.size()) + engine::kKvPageSize - 1) / engine::kKvPageSize;
+    if (emb_blocks > total_pool_blocks) {
+      auto er = std::move(active_embed);
+      failed_requests_.fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> elk(er->mu);
+        er->error_status = 400;
+        er->error_status_text = "Bad Request";
+        er->error_msg = "Embedding input requires " + std::to_string(emb_blocks) +
+                        " KV pages, exceeding server KV pool capacity (" + std::to_string(total_pool_blocks) + ")";
+        er->finished = true;
+      }
+      er->cv.notify_one();
+      return;
+    }
+
+    if (!evict_idle_slots_for_blocks(emb_blocks, free_slot, -1)) {
+      if (target_.seq_len_slot(free_slot) > 0 || !slot_caches_[static_cast<size_t>(free_slot)].tokens.empty()) {
         target_.reset_kv_slot(free_slot);
-        slot_in_use[static_cast<size_t>(free_slot)] = 0;
-        failed_requests_.fetch_add(1, std::memory_order_relaxed);
+        if (dflash_drafter_ && free_slot < df_max_slots) dflash_drafter_->reset_kv_slot(free_slot);
+        slot_caches_[static_cast<size_t>(free_slot)] = SlotKvCache{};
+        slot_df_valid_len[static_cast<size_t>(free_slot)] = 0;
+        if (free_slot == 0) slot0_drafters_synced_ = false;
+      }
+      if (target_.kv_pool_available_blocks() < emb_blocks) {
+        if (!active.empty()) return;  // Wait for active decode slots to free KV pages.
+        (void)evict_idle_slots_for_blocks(emb_blocks, -1, -1);
+      }
+    }
+
+    slot_in_use[static_cast<size_t>(free_slot)] = 1;
+    slot_caches_[static_cast<size_t>(free_slot)] = SlotKvCache{};
+    slot_df_valid_len[static_cast<size_t>(free_slot)] = 0;
+    if (free_slot == 0) slot0_drafters_synced_ = false;
+
+    try {
+      if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        vx::fail("CUDA device selection failed (device={}): {}", target_.device_id(), cudaGetErrorString(dev_err));
+      }
+      active_embed->embeddings_out.push_back(
+          target_.extract_embeddings(toks, active_embed->mean_pool, active_embed->l2_normalize, free_slot));
+      active_embed->processed_tokens += static_cast<uint64_t>(toks.size());
+      active_embed->next_input_idx += 1;
+      target_.reset_kv_slot(free_slot);
+      slot_in_use[static_cast<size_t>(free_slot)] = 0;
+
+      if (active_embed->next_input_idx >= active_embed->inputs.size() ||
+          active_embed->cancelled.load(std::memory_order_acquire)) {
+        auto er = std::move(active_embed);
+        const bool cancelled = er->cancelled.load(std::memory_order_acquire);
+        if (!cancelled) {
+          completed_requests_.fetch_add(1, std::memory_order_relaxed);
+          total_prompt_tokens_.fetch_add(er->processed_tokens, std::memory_order_relaxed);
+        }
         {
           std::lock_guard<std::mutex> elk(er->mu);
-          er->error_status = 500;
-          er->error_status_text = "Internal Server Error";
-          er->error_msg = std::string("Embedding extraction failed: ") + e.what();
           er->finished = true;
         }
         er->cv.notify_one();
       }
+    } catch (const std::exception& e) {
+      target_.reset_kv_slot(free_slot);
+      slot_in_use[static_cast<size_t>(free_slot)] = 0;
+      auto er = std::move(active_embed);
+      failed_requests_.fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> elk(er->mu);
+        er->error_status = 500;
+        er->error_status_text = "Internal Server Error";
+        er->error_msg = std::string("Embedding extraction failed: ") + e.what();
+        er->finished = true;
+      }
+      er->cv.notify_one();
     }
   };
 
@@ -4796,6 +4966,10 @@ void OpenAIServer::scheduler_loop() {
       const auto pf_span = std::span<const int32_t>(as.prompt_ids)
                                .subspan(static_cast<size_t>(as.prefill_cursor), static_cast<size_t>(take));
       const auto chunk_mm = build_mm_spans_for_range(as.full_mm_spans, as.prefill_cursor, as.prefill_cursor + take);
+      const int cur_seq = target_.seq_len_slot(as.slot_id);
+      const int cur_blks = (cur_seq + engine::kKvPageSize - 1) / engine::kKvPageSize;
+      const int end_blks = (cur_seq + take + engine::kKvPageSize - 1) / engine::kKvPageSize;
+      (void)evict_idle_slots_for_blocks(std::max(1, end_blks - cur_blks + 1), -1, -1);
       if (as.dflash_synced && dflash_drafter_ && as.slot_id < df_max_slots) {
         arm_multislot_taps();
       }
@@ -4893,14 +5067,14 @@ void OpenAIServer::scheduler_loop() {
     as.next_token = first_tok;
   };
 
-  auto admit_to_free_slot = [&](std::shared_ptr<BatchRequest> req) {
-    if (!req) return;
+  auto admit_to_free_slot = [&](std::shared_ptr<BatchRequest> req) -> bool {
+    if (!req) return true;
     auto st = std::make_unique<RequestStreamState>(
         req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_, thought_end_tok_id_, muse_eot_tok_id_);
 
     if (st->is_cancelled()) {
       st->finish_cancelled();
-      return;
+      return true;
     }
 
     if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
@@ -4909,7 +5083,7 @@ void OpenAIServer::scheduler_loop() {
       st->fail(500, "Internal Server Error",
                std::string("CUDA device selection failed (device=") + std::to_string(target_.device_id()) +
                    "): " + cudaGetErrorString(dev_err));
-      return;
+      return true;
     }
 
     std::vector<int32_t> prompt_ids;
@@ -4917,7 +5091,7 @@ void OpenAIServer::scheduler_loop() {
     std::vector<engine::MultimodalEmbedSpan> mm_spans;
     int max_tokens = 0;
     if (!prepare_request_prompt(req, *st, prompt_ids, img_results, mm_spans, max_tokens)) {
-      return;
+      return true;
     }
 
     std::vector<std::pair<int, int>> span_ranges;
@@ -4946,7 +5120,7 @@ void OpenAIServer::scheduler_loop() {
     if (best_slot < 0) {
       failed_requests_.fetch_add(1, std::memory_order_relaxed);
       st->fail(500, "Internal Server Error", "Scheduler internal error: no free KV slot available");
-      return;
+      return true;
     }
 
     // 2) Also check ALL active & idle slots as potential SWA donors for Zero-Copy Paged Prefix-Block Sharing,
@@ -4987,19 +5161,10 @@ void OpenAIServer::scheduler_loop() {
                      target_.seq_len_slot(as.slot_id), as.df_valid_len);
     }
 
-    const int prev_best_df_len = slot_df_valid_len[static_cast<size_t>(best_slot)];
-    slot_in_use[static_cast<size_t>(best_slot)] = 1;
-    slot_caches_[static_cast<size_t>(best_slot)] = SlotKvCache{};
-    slot_df_valid_len[static_cast<size_t>(best_slot)] = 0;
-    if (best_slot == 0) {
-      slot0_drafters_synced_ = false;
-    }
-
-    size_t attached_lcp = 0;
-    bool used_cross_slot_share = false;
+    int prev_best_df_len = slot_df_valid_len[static_cast<size_t>(best_slot)];
     int chosen_donor_slot = swa_donor_slot;
     size_t chosen_donor_lcp = swa_donor_lcp;
-    const bool own_df_ok =
+    bool own_df_ok =
         (dflash_drafter_ && best_slot < df_max_slots && best_lcp > 0 &&
          prev_best_df_len >= static_cast<int>(best_lcp) &&
          dflash_drafter_->committed_len_slot(best_slot) >= static_cast<int>(best_lcp));
@@ -5010,12 +5175,57 @@ void OpenAIServer::scheduler_loop() {
         chosen_donor_lcp = df_donor_lcp;
       }
     }
+    bool prefer_cross_slot_share =
+        (best_lcp < static_cast<size_t>(engine::kKvPageSize)) ||
+        (chosen_donor_lcp >= best_lcp + static_cast<size_t>(engine::kKvPageSize)) ||
+        (req_wants_dflash && !own_df_ok && df_donor_slot >= 0 &&
+         df_donor_lcp >= static_cast<size_t>(engine::kKvPageSize));
+
+    // 3) Reclaim LRU idle-slot KV pages before admission, or apply back-pressure if active requests hold the pool!
+    const int prompt_blocks = (static_cast<int>(prompt_ids.size()) + engine::kKvPageSize - 1) / engine::kKvPageSize;
+    const int est_reused_blocks =
+        (prefer_cross_slot_share && chosen_donor_slot >= 0 && chosen_donor_lcp >= static_cast<size_t>(engine::kKvPageSize))
+            ? static_cast<int>(chosen_donor_lcp / engine::kKvPageSize)
+            : static_cast<int>(best_lcp / engine::kKvPageSize);
+    const int needed_new_blocks = std::min(total_pool_blocks, std::max(1, prompt_blocks - est_reused_blocks) + 2);
+    if (!evict_idle_slots_for_blocks(needed_new_blocks, best_slot, chosen_donor_slot)) {
+      if (best_lcp == 0 && (target_.seq_len_slot(best_slot) > 0 || !slot_caches_[static_cast<size_t>(best_slot)].tokens.empty())) {
+        target_.reset_kv_slot(best_slot);
+        if (dflash_drafter_ && best_slot < df_max_slots) dflash_drafter_->reset_kv_slot(best_slot);
+        slot_caches_[static_cast<size_t>(best_slot)] = SlotKvCache{};
+        slot_df_valid_len[static_cast<size_t>(best_slot)] = 0;
+        prev_best_df_len = 0;
+        if (best_slot == 0) slot0_drafters_synced_ = false;
+      }
+      if (target_.kv_pool_available_blocks() < needed_new_blocks) {
+        if (!active.empty()) {
+          // Back-pressure: leave queued until active slots finish and release physical KV pages!
+          req->cached_img_results = std::move(img_results);
+          return false;
+        }
+        // No active slots: evict ALL remaining idle slots so sequential prompts always fit!
+        (void)evict_idle_slots_for_blocks(prompt_blocks + 1, -1, -1);
+        best_lcp = 0;
+        chosen_donor_slot = -1;
+        chosen_donor_lcp = 0;
+        prev_best_df_len = 0;
+        own_df_ok = false;
+        prefer_cross_slot_share = false;
+      }
+    }
+
+    slot_in_use[static_cast<size_t>(best_slot)] = 1;
+    slot_caches_[static_cast<size_t>(best_slot)] = SlotKvCache{};
+    slot_df_valid_len[static_cast<size_t>(best_slot)] = 0;
+    if (best_slot == 0) {
+      slot0_drafters_synced_ = false;
+    }
+
+    size_t attached_lcp = 0;
+    bool used_cross_slot_share = false;
+    bool slot_has_df_sync = false;
+    int init_df_len = 0;
     try {
-      const bool prefer_cross_slot_share =
-          (best_lcp < static_cast<size_t>(engine::kKvPageSize)) ||
-          (chosen_donor_lcp >= best_lcp + static_cast<size_t>(engine::kKvPageSize)) ||
-          (req_wants_dflash && !own_df_ok && df_donor_slot >= 0 &&
-           df_donor_lcp >= static_cast<size_t>(engine::kKvPageSize));
       if (!prefer_cross_slot_share && best_lcp > 0) {
         target_.truncate_kv_slot(best_slot, static_cast<int>(best_lcp));
         attached_lcp = best_lcp;
@@ -5033,57 +5243,58 @@ void OpenAIServer::scheduler_loop() {
           attached_lcp = 0;
         }
       }
-    } catch (const std::exception& e) {
-      target_.reset_kv_slot(best_slot);
-      slot_in_use[static_cast<size_t>(best_slot)] = 0;
-      failed_requests_.fetch_add(1, std::memory_order_relaxed);
-      st->fail(500, "Internal Server Error", std::string("KV prefix attach failed: ") + e.what());
-      return;
-    }
 
-    // Synchronize Multi-Slot DFlash-2 KV cache with attached target KV prefix (O(1) truncate or <0.1 ms D2D copy!).
-    bool slot_has_df_sync = false;
-    int init_df_len = 0;
-    if (dflash_drafter_ && best_slot < df_max_slots) {
-      if (attached_lcp == 0) {
-        dflash_drafter_->reset_kv_slot(best_slot);
-        slot_has_df_sync = true;
-        init_df_len = 0;
-      } else if (!used_cross_slot_share && prev_best_df_len >= static_cast<int>(attached_lcp) &&
-                 dflash_drafter_->committed_len_slot(best_slot) >= static_cast<int>(attached_lcp)) {
-        dflash_drafter_->truncate_kv_slot(best_slot, static_cast<int>(attached_lcp));
-        slot_has_df_sync = true;
-        init_df_len = static_cast<int>(attached_lcp);
-      } else if (used_cross_slot_share && chosen_donor_slot >= 0 && chosen_donor_slot < df_max_slots) {
-        int donor_df_len = slot_df_valid_len[static_cast<size_t>(chosen_donor_slot)];
-        if (donor_df_len == 0) {
-          for (const auto& act : active) {
-            if (act.slot_id == chosen_donor_slot) {
-              donor_df_len = act.df_valid_len;
-              break;
-            }
-          }
-        }
-        if (donor_df_len >= static_cast<int>(attached_lcp) &&
-            dflash_drafter_->committed_len_slot(chosen_donor_slot) >= static_cast<int>(attached_lcp)) {
-          dflash_drafter_->copy_kv_prefix_slot(best_slot, chosen_donor_slot, static_cast<int>(attached_lcp));
+      // Synchronize Multi-Slot DFlash-2 KV cache with attached target KV prefix (O(1) truncate or <0.1 ms D2D copy!).
+      if (dflash_drafter_ && best_slot < df_max_slots) {
+        if (attached_lcp == 0) {
+          dflash_drafter_->reset_kv_slot(best_slot);
+          slot_has_df_sync = true;
+          init_df_len = 0;
+        } else if (!used_cross_slot_share && prev_best_df_len >= static_cast<int>(attached_lcp) &&
+                   dflash_drafter_->committed_len_slot(best_slot) >= static_cast<int>(attached_lcp)) {
+          dflash_drafter_->truncate_kv_slot(best_slot, static_cast<int>(attached_lcp));
           slot_has_df_sync = true;
           init_df_len = static_cast<int>(attached_lcp);
+        } else if (used_cross_slot_share && chosen_donor_slot >= 0 && chosen_donor_slot < df_max_slots) {
+          int donor_df_len = slot_df_valid_len[static_cast<size_t>(chosen_donor_slot)];
+          if (donor_df_len == 0) {
+            for (const auto& act : active) {
+              if (act.slot_id == chosen_donor_slot) {
+                donor_df_len = act.df_valid_len;
+                break;
+              }
+            }
+          }
+          if (donor_df_len >= static_cast<int>(attached_lcp) &&
+              dflash_drafter_->committed_len_slot(chosen_donor_slot) >= static_cast<int>(attached_lcp)) {
+            dflash_drafter_->copy_kv_prefix_slot(best_slot, chosen_donor_slot, static_cast<int>(attached_lcp));
+            slot_has_df_sync = true;
+            init_df_len = static_cast<int>(attached_lcp);
+          } else {
+            dflash_drafter_->reset_kv_slot(best_slot);
+          }
         } else {
           dflash_drafter_->reset_kv_slot(best_slot);
         }
-      } else {
-        dflash_drafter_->reset_kv_slot(best_slot);
-      }
 
-      // Never sacrifice 4-8x DFlash-2 decode acceleration to save a small (<1024 tok) unsynced prefill prefix!
-      if (!slot_has_df_sync && req_wants_dflash && attached_lcp > 0 && attached_lcp <= 1024u && max_tokens >= 16) {
-        target_.reset_kv_slot(best_slot);
-        dflash_drafter_->reset_kv_slot(best_slot);
-        attached_lcp = 0;
-        slot_has_df_sync = true;
-        init_df_len = 0;
+        // Never sacrifice 4-8x DFlash-2 decode acceleration to save a small (<1024 tok) unsynced prefill prefix!
+        if (!slot_has_df_sync && req_wants_dflash && attached_lcp > 0 && attached_lcp <= 1024u && max_tokens >= 16) {
+          target_.reset_kv_slot(best_slot);
+          dflash_drafter_->reset_kv_slot(best_slot);
+          attached_lcp = 0;
+          slot_has_df_sync = true;
+          init_df_len = 0;
+        }
       }
+    } catch (const std::exception& e) {
+      target_.reset_kv_slot(best_slot);
+      if (dflash_drafter_ && best_slot < df_max_slots) {
+        dflash_drafter_->reset_kv_slot(best_slot);
+      }
+      slot_in_use[static_cast<size_t>(best_slot)] = 0;
+      failed_requests_.fetch_add(1, std::memory_order_relaxed);
+      st->fail(500, "Internal Server Error", std::string("KV prefix attach failed: ") + e.what());
+      return true;
     }
 
     ActiveBatchSlot aslot;
@@ -5125,37 +5336,37 @@ void OpenAIServer::scheduler_loop() {
       // Long prompt (> 1 prefill chunk): enqueue in chunked-prefill state so 512-tok chunks interleave with `decode_batch`!
       active.push_back(std::move(aslot));
     }
+    return true;
   };
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
-    service_pending_embeddings();
+    step_pending_embeddings();
 
     // 1) Wait for work when idle.
     if (active.empty()) {
       std::unique_lock<std::mutex> lk(sched_mu_);
       sched_cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
-        return !pending_queue_.empty() || !pending_embed_queue_.empty() ||
+        return !pending_queue_.empty() || !pending_embed_queue_.empty() || active_embed != nullptr ||
                stop_requested_.load(std::memory_order_acquire);
       });
       if (stop_requested_.load(std::memory_order_acquire)) break;
-      if (!pending_embed_queue_.empty()) {
-        lk.unlock();
-        service_pending_embeddings();
-        continue;
-      }
       if (pending_queue_.empty()) {
+        const bool have_emb = (active_embed != nullptr) || !pending_embed_queue_.empty();
         lk.unlock();
+        if (have_emb) {
+          continue;  // Top of loop advances 1 embedding input per tick!
+        }
         refresh_telemetry_snapshot(/*solo_running=*/false, 0);
         continue;
       }
 
       // 2) Solo Request Speculative Fast Path (preserves full 478 tok/s DFlash-2 at C=1!):
-      //    Bypass only for features requiring per-token full logits/multi-choice/dynamic tool grammars.
+      //    Bypass only for features requiring per-token full logits/multi-choice/dynamic tool grammars/embeddings.
       const auto& front_req = pending_queue_.front();
       const bool solo_eligible =
-          pending_queue_.size() == 1 && pending_embed_queue_.empty() && (has_spec_path || num_slots == 1) &&
-          !front_req->multi_choice && !front_req->want_logprobs && front_req->tool_grammars.empty() &&
-          !(front_req->active_tools && front_req->grammar != nullptr);
+          pending_queue_.size() == 1 && pending_embed_queue_.empty() && active_embed == nullptr &&
+          (has_spec_path || num_slots == 1) && !front_req->multi_choice && !front_req->want_logprobs &&
+          front_req->tool_grammars.empty() && !(front_req->active_tools && front_req->grammar != nullptr);
 
       if (solo_eligible) {
         auto req = std::move(pending_queue_.front());
@@ -5204,6 +5415,25 @@ void OpenAIServer::scheduler_loop() {
           if (dflash_drafter_) dflash_drafter_->reset_kv();
           if (companion_drafter_) companion_drafter_->reset_kv();
         }
+        if (lcp == 0 && (target_.seq_len_slot(0) > 0 || !slot_caches_[0].tokens.empty())) {
+          target_.reset_kv_slot(0);
+          slot_caches_[0] = SlotKvCache{};
+          slot_df_valid_len[0] = 0;
+          slot0_drafters_synced_ = false;
+        }
+        // Evict LRU idle peer slots so prior slots' cached KV blocks never starve solo prefill/decode!
+        const int solo_need_blks = std::min(
+            total_pool_blocks,
+            std::max(1, (static_cast<int>(prompt_ids.size()) + engine::kKvPageSize - 1) / engine::kKvPageSize -
+                            static_cast<int>(lcp / engine::kKvPageSize)) +
+                std::min(max_tokens, 64) / engine::kKvPageSize + 2);
+        (void)evict_idle_slots_for_blocks(solo_need_blks, (lcp > 0) ? 0 : -1, -1);
+
+        std::vector<std::pair<int, int>> solo_span_ranges;
+        solo_span_ranges.reserve(mm_spans.size());
+        for (const auto& sp : mm_spans) solo_span_ranges.emplace_back(sp.token_offset, sp.num_tokens);
+        std::vector<uint64_t> solo_block_mm_tags =
+            engine::PagedKvPool::build_block_mm_tags(prompt_ids.size(), req->req_img_hashes, solo_span_ranges);
 
         spec::SpecConfig scfg = req->scfg;
         scfg.extra_eos_ids = extra_eos_ids_;
@@ -5212,6 +5442,7 @@ void OpenAIServer::scheduler_loop() {
         scfg.reuse_prefix_len = static_cast<int>(lcp);
         scfg.preserve_kv_on_exit = true;
         scfg.mm_spans = std::move(mm_spans);
+        scfg.block_mm_tags = std::move(solo_block_mm_tags);
         if (req->is_chat) {
           if (thought_end_tok_id_ >= 0) scfg.prose_reset_token_ids.push_back(thought_end_tok_id_);
           if (content_start_tok_id_ >= 0) scfg.prose_reset_token_ids.push_back(content_start_tok_id_);
@@ -5230,7 +5461,7 @@ void OpenAIServer::scheduler_loop() {
         slot_caches_[0] = SlotKvCache{};
         slot_df_valid_len[0] = 0;
         slot_in_use[0] = 1;
-        multislot_taps_armed = false;  // generate_speculative installs single-slot tap callback
+        multislot_taps_armed_ = false;  // generate_speculative installs single-slot tap callback
         active_slot_count_.store(1, std::memory_order_release);
         refresh_telemetry_snapshot(/*solo_running=*/true, req->req_num);
 
@@ -5321,7 +5552,13 @@ void OpenAIServer::scheduler_loop() {
         tmp_st.fail(503, "Service Unavailable", "Server shutting down");
         break;
       }
-      admit_to_free_slot(std::move(next_req));
+      if (!admit_to_free_slot(next_req)) {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        pending_queue_.push_front(std::move(next_req));
+        pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
+                                 std::memory_order_release);
+        break;
+      }
     }
 
     // 4) Prune any active slots (prefilling or decoding) whose clients disconnected!
@@ -5387,7 +5624,8 @@ void OpenAIServer::scheduler_loop() {
     }
 
     const int B = static_cast<int>(batch_items.size());
-    const int k_budget_per_slot = topo_plan.use_batched_spec ? (topo_plan.batch_spec_m_cap / B) : 1;
+    const bool server_batch_spec_ok = topo_plan.use_batched_spec && (cfg_.default_spec_window > 1);
+    const int k_budget_per_slot = server_batch_spec_ok ? (topo_plan.batch_spec_m_cap / B) : 1;
 
     // Build per-slot speculative chains when `k_budget_per_slot >= 2` (i.e. B = 1..16 at M_cap = 32):
     struct SlotPlan {
@@ -5418,9 +5656,11 @@ void OpenAIServer::scheduler_loop() {
 
         const int rem_gen = as.max_tokens - static_cast<int>(as.res.tokens.size());
         const int rem_ctx = cfg_.max_context - sp_item.base_pos - 2;
-        const bool slot_spec_ok = !as.st->req->want_logprobs && as.st->req->tool_grammars.empty() &&
-                                  !as.sampling.has_penalties_or_bias() && (rem_gen >= 2) && (rem_ctx >= 2);
-        const int max_k_here = std::min({k_budget_per_slot, rem_gen, rem_ctx,
+        const int req_spec_cap = std::min(cfg_.default_spec_window, as.st->req->scfg.window_size);
+        const bool slot_spec_ok = (req_spec_cap >= 2) && !as.st->req->want_logprobs &&
+                                  as.st->req->tool_grammars.empty() && !as.sampling.has_penalties_or_bias() &&
+                                  (rem_gen >= 2) && (rem_ctx >= 2);
+        const int max_k_here = std::min({k_budget_per_slot, req_spec_cap, rem_gen, rem_ctx,
                                          topo_plan.batch_spec_m_cap - m_used - (B - 1 - bi)});
         const bool df_ready =
             slot_spec_ok && as.dflash_synced && dflash_drafter_ != nullptr && as.slot_id < df_max_slots &&
@@ -5437,7 +5677,7 @@ void OpenAIServer::scheduler_loop() {
                 as.next_token,
                 k_df,
                 as.sampling.temperature,
-                as.st->req->scfg.seed ^ (as.res.rounds * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint64_t>(as.slot_id),
+                (as.sampling.temperature > 0.0f) ? as.rng() : 0ull,
             });
             df_draft_cursor += (k_df - 1);
             sp_item.chain.resize(static_cast<size_t>(k_df), 0);
@@ -5464,6 +5704,7 @@ void OpenAIServer::scheduler_loop() {
         if (rq.temperature > 0.0f) any_stoch_df = true;
       }
 
+      std::vector<spec::BatchSpecChainVerifyResult> vr_list(static_cast<size_t>(B));
       try {
         if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
           (void)cudaGetLastError();
@@ -5484,12 +5725,18 @@ void OpenAIServer::scheduler_loop() {
             }
           }
         }
+        int step_needed_blocks = 0;
         for (auto& sp_item : slot_plans) {
           sp_item.row_off = M_total;
+          const int k_len = static_cast<int>(sp_item.chain.size());
+          const int cur_blks = (sp_item.base_pos + engine::kKvPageSize - 1) / engine::kKvPageSize;
+          const int end_blks = (sp_item.base_pos + k_len + engine::kKvPageSize - 1) / engine::kKvPageSize;
+          step_needed_blocks += std::max(1, end_blks - cur_blks + 1);
           spec_items.push_back(engine::BatchSpecItem{
-              sp_item.slot_id, sp_item.chain.data(), static_cast<int32_t>(sp_item.chain.size())});
-          M_total += static_cast<int>(sp_item.chain.size());
+              sp_item.slot_id, sp_item.chain.data(), static_cast<int32_t>(k_len)});
+          M_total += k_len;
         }
+        (void)evict_idle_slots_for_blocks(step_needed_blocks, -1, -1);
         if (any_need_logits && batch_logits_buf.size() < static_cast<size_t>(M_total) * static_cast<size_t>(V)) {
           batch_logits_buf.resize(static_cast<size_t>(M_total) * static_cast<size_t>(V));
         }
@@ -5498,6 +5745,59 @@ void OpenAIServer::scheduler_loop() {
                                     any_need_logits ? batch_logits_buf.data() : nullptr,
                                     /*top20_out=*/nullptr,
                                     /*capture_taps=*/!df_reqs.empty());
+
+        std::vector<engine::BatchSpecCommit> spec_commits;
+        spec_commits.reserve(static_cast<size_t>(B));
+        std::vector<spec::BatchTapIngestItem> tap_ingests;
+        tap_ingests.reserve(static_cast<size_t>(M_total));
+
+        for (int bi = 0; bi < B; ++bi) {
+          const auto& sp_item = slot_plans[static_cast<size_t>(bi)];
+          auto& as = active[decode_indices[static_cast<size_t>(bi)]];
+          const int rem_gen = std::max(1, as.max_tokens - static_cast<int>(as.res.tokens.size()));
+          const std::span<const int32_t> hist_span =
+              !as.history_tokens.empty() ? std::span<const int32_t>(as.history_tokens)
+                                         : std::span<const int32_t>(as.prompt_ids);
+          const bool slot_has_df_probs = sp_item.use_dflash && (df_top_k > 0) && (as.sampling.temperature > 0.0f);
+          vr_list[static_cast<size_t>(bi)] = spec::verify_batch_spec_chain(
+              sp_item.chain,
+              batch_argmax.data() + sp_item.row_off,
+              as.need_logits ? (batch_logits_buf.data() + static_cast<size_t>(sp_item.row_off) * static_cast<size_t>(V))
+                             : nullptr,
+              V,
+              as.sampling,
+              hist_span,
+              as.res.tokens,
+              as.active_grammar,
+              as.active_grammar ? &as.g_state : nullptr,
+              slot_has_df_probs ? (df_batch_cand_ids.data() + static_cast<size_t>(sp_item.draft_off) * static_cast<size_t>(df_top_k))
+                                : nullptr,
+              slot_has_df_probs ? (df_batch_cand_probs.data() + static_cast<size_t>(sp_item.draft_off) * static_cast<size_t>(df_top_k))
+                                : nullptr,
+              slot_has_df_probs ? df_top_k : 0,
+              rem_gen,
+              [&](int32_t tid) { return is_stop_tok(tid); },
+              as.rng,
+              probs_scratch);
+
+          const auto& vr = vr_list[static_cast<size_t>(bi)];
+          spec_commits.push_back(engine::BatchSpecCommit{
+              as.slot_id, sp_item.chain.data(), vr.accepted_count});
+          if (!df_reqs.empty() && as.dflash_synced && as.slot_id < df_max_slots && vr.accepted_count > 0) {
+            for (int j = 0; j < vr.accepted_count; ++j) {
+              tap_ingests.push_back(spec::BatchTapIngestItem{
+                  as.slot_id, sp_item.row_off + j, sp_item.base_pos + j});
+            }
+            as.df_valid_len = sp_item.base_pos + vr.accepted_count;
+          } else if (as.dflash_synced) {
+            as.dflash_synced = false;
+          }
+        }
+
+        target_.commit_batch_spec(spec_commits);
+        if (!tap_ingests.empty() && dflash_drafter_) {
+          dflash_drafter_->ingest_batch_taps(target_.tap_buffer_bf16(), tap_ingests, /*sync_after=*/true);
+        }
       } catch (const std::exception& e) {
         const std::string err_msg = std::string("Batched speculative inference failed: ") + e.what();
         for (auto& as : active) {
@@ -5517,51 +5817,10 @@ void OpenAIServer::scheduler_loop() {
       }
 
       const auto now = std::chrono::steady_clock::now();
-      std::vector<engine::BatchSpecCommit> spec_commits;
-      spec_commits.reserve(static_cast<size_t>(B));
-      std::vector<spec::BatchTapIngestItem> tap_ingests;
-      tap_ingests.reserve(static_cast<size_t>(M_total));
-
       for (int bi = 0; bi < B; ++bi) {
         const auto& sp_item = slot_plans[static_cast<size_t>(bi)];
+        const auto& vr = vr_list[static_cast<size_t>(bi)];
         auto& as = active[decode_indices[static_cast<size_t>(bi)]];
-        const int rem_gen = std::max(1, as.max_tokens - static_cast<int>(as.res.tokens.size()));
-        const std::span<const int32_t> hist_span =
-            !as.history_tokens.empty() ? std::span<const int32_t>(as.history_tokens)
-                                       : std::span<const int32_t>(as.prompt_ids);
-        const bool slot_has_df_probs = sp_item.use_dflash && (df_top_k > 0) && (as.sampling.temperature > 0.0f);
-        const auto vr = spec::verify_batch_spec_chain(
-            sp_item.chain,
-            batch_argmax.data() + sp_item.row_off,
-            as.need_logits ? (batch_logits_buf.data() + static_cast<size_t>(sp_item.row_off) * static_cast<size_t>(V))
-                           : nullptr,
-            V,
-            as.sampling,
-            hist_span,
-            as.res.tokens,
-            as.active_grammar,
-            as.active_grammar ? &as.g_state : nullptr,
-            slot_has_df_probs ? (df_batch_cand_ids.data() + static_cast<size_t>(sp_item.draft_off) * static_cast<size_t>(df_top_k))
-                              : nullptr,
-            slot_has_df_probs ? (df_batch_cand_probs.data() + static_cast<size_t>(sp_item.draft_off) * static_cast<size_t>(df_top_k))
-                              : nullptr,
-            slot_has_df_probs ? df_top_k : 0,
-            rem_gen,
-            [&](int32_t tid) { return is_stop_tok(tid); },
-            as.rng,
-            probs_scratch);
-
-        spec_commits.push_back(engine::BatchSpecCommit{
-            as.slot_id, sp_item.chain.data(), vr.accepted_count});
-        if (!df_reqs.empty() && as.dflash_synced && as.slot_id < df_max_slots && vr.accepted_count > 0) {
-          for (int j = 0; j < vr.accepted_count; ++j) {
-            tap_ingests.push_back(spec::BatchTapIngestItem{
-                as.slot_id, sp_item.row_off + j, sp_item.base_pos + j});
-          }
-          as.df_valid_len = sp_item.base_pos + vr.accepted_count;
-        } else if (as.dflash_synced) {
-          as.dflash_synced = false;
-        }
 
         as.res.rounds += 1;
         bool done_now = false;
@@ -5578,7 +5837,16 @@ void OpenAIServer::scheduler_loop() {
             done_now = true;
             break;
           }
-          if (!as.st->on_token(tok_id, nullptr)) {
+          TokenLogprobEntry tok_lp;
+          bool has_tok_lp = false;
+          if (as.st->req->want_logprobs && as.need_logits && ei < sp_item.chain.size()) {
+            const float* row_logits =
+                batch_logits_buf.data() + static_cast<size_t>(sp_item.row_off + static_cast<int>(ei)) * static_cast<size_t>(V);
+            tok_lp = compute_token_logprob_entry(
+                row_logits, V, tok_id, as.sampling.temperature, as.st->req->top_logprobs, tok_);
+            has_tok_lp = true;
+          }
+          if (!as.st->on_token(tok_id, has_tok_lp ? &tok_lp : nullptr)) {
             as.res.stopped_by_callback = true;
             done_now = true;
             break;
@@ -5590,19 +5858,14 @@ void OpenAIServer::scheduler_loop() {
         }
         if (as.active_grammar) as.g_state = vr.final_g_state;
         if (!done_now) {
-          // Check dynamic tool grammar activation (no-op for standard JSON schema / non-tool requests).
+          // Check dynamic tool grammar activation WITHOUT advancing an already-verified active grammar twice!
           if (!as.st->req->tool_grammars.empty()) {
-            update_active_grammar(as, last_emitted, /*had_last_tok=*/true);
+            update_active_grammar(as, last_emitted, /*had_last_tok=*/true, /*already_advanced_active=*/true);
           }
           as.next_token = last_emitted;
         } else {
           as.finished = true;
         }
-      }
-
-      target_.commit_batch_spec(spec_commits);
-      if (!tap_ingests.empty() && dflash_drafter_) {
-        dflash_drafter_->ingest_batch_taps(target_.tap_buffer_bf16(), tap_ingests, /*sync_after=*/true);
       }
 
       for (int bi = 0; bi < B; ++bi) {
@@ -5642,6 +5905,7 @@ void OpenAIServer::scheduler_loop() {
         (void)cudaGetLastError();
         vx::fail("CUDA device selection failed (device={}): {}", target_.device_id(), cudaGetErrorString(dev_err));
       }
+      (void)evict_idle_slots_for_blocks(B * 2, -1, -1);
       target_.decode_batch(batch_items, batch_argmax.data(), any_need_logits ? batch_logits_buf.data() : nullptr);
     } catch (const std::exception& e) {
       const std::string err_msg = std::string("Batched inference failed: ") + e.what();
@@ -5725,10 +5989,24 @@ void OpenAIServer::scheduler_loop() {
     active_slot_count_.store(static_cast<int>(active.size()), std::memory_order_release);
     refresh_telemetry_snapshot(/*solo_running=*/false, 0);
   }
+  } catch (const std::exception& e) {
+    fatal_err = e.what();
+    std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled exception: %s\n", fatal_err.c_str());
+    stop_requested_.store(true, std::memory_order_release);
+  } catch (...) {
+    fatal_err = "unknown non-std exception";
+    std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled non-std exception\n");
+    stop_requested_.store(true, std::memory_order_release);
+  }
 
-  // Shutdown cleanup: wake all active & queued clients cleanly so worker threads never hang.
+  const int term_status = fatal_err.empty() ? 503 : 500;
+  const std::string_view term_text = fatal_err.empty() ? "Service Unavailable" : "Internal Server Error";
+  const std::string term_msg =
+      fatal_err.empty() ? std::string("Server shutting down") : ("Scheduler fatal error: " + fatal_err);
+
+  // Shutdown/fatal cleanup: wake all active & queued clients cleanly so worker threads never hang.
   for (auto& as : active) {
-    as.st->fail(503, "Service Unavailable", "Server shutting down");
+    as.st->fail(term_status, term_text, term_msg);
     slot_in_use[static_cast<size_t>(as.slot_id)] = 0;
   }
   active.clear();
@@ -5736,24 +6014,30 @@ void OpenAIServer::scheduler_loop() {
 
   std::deque<std::shared_ptr<BatchRequest>> leftover;
   std::deque<std::shared_ptr<EmbeddingRequest>> leftover_emb;
+  if (active_embed) {
+    leftover_emb.push_back(std::move(active_embed));
+  }
   {
     std::lock_guard<std::mutex> lk(sched_mu_);
     scheduler_stopped_ = true;
     leftover.swap(pending_queue_);
-    leftover_emb.swap(pending_embed_queue_);
+    while (!pending_embed_queue_.empty()) {
+      leftover_emb.push_back(std::move(pending_embed_queue_.front()));
+      pending_embed_queue_.pop_front();
+    }
     pending_req_count_.store(0, std::memory_order_release);
   }
   for (auto& req : leftover) {
     RequestStreamState tmp_st(req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
                               thought_end_tok_id_, muse_eot_tok_id_);
-    tmp_st.fail(503, "Service Unavailable", "Server shutting down");
+    tmp_st.fail(term_status, term_text, term_msg);
   }
   for (auto& er : leftover_emb) {
     {
       std::lock_guard<std::mutex> elk(er->mu);
-      er->error_status = 503;
-      er->error_status_text = "Service Unavailable";
-      er->error_msg = "Server shutting down";
+      er->error_status = term_status;
+      er->error_status_text = std::string(term_text);
+      er->error_msg = term_msg;
       er->finished = true;
     }
     er->cv.notify_one();
@@ -6007,7 +6291,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       }
       const bool add_special = body.find("add_special") ? body.find("add_special")->as_bool(false) : false;
       const bool parse_special = body.find("parse_special") ? body.find("parse_special")->as_bool(false) : false;
-      const auto ids = tok_.encode(cv->str, add_special ? 1 : 0, parse_special);
+      const auto ids = tok_.encode(cv->str, add_special, parse_special);
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("tokens").begin_array();
@@ -6065,7 +6349,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       const int V = target_.spec().n_vocab;
       std::vector<std::vector<int32_t>> token_seqs;
       auto push_text = [&](const std::string& s) -> bool {
-        auto ids = tok_.encode(s, /*add_bos_override=*/-1, /*parse_special=*/false);
+        auto ids = tok_.encode(s, /*add_bos_override=*/false, /*parse_special=*/false);
         if (ids.empty()) {
           send_json_error(csock, 400, "Bad Request", "Embedding input encoded to 0 tokens", cors_origin, ka);
           return false;

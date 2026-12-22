@@ -194,6 +194,7 @@ class MuseStreamParser {
     std::string reasoning_delta;
     std::string content_delta;
     std::vector<ToolCall> completed_tool_calls;
+    bool is_content_token = false;
     bool exited_self_segment = false;
     bool hit_foreign_turn_header = false;
     bool discarded_incomplete_tool_call = false;
@@ -369,6 +370,7 @@ class OpenAIServer {
 
   void reap_finished_workers();
   void join_all_workers();
+  void arm_multislot_taps();
   void stop_scheduler();
   void scheduler_loop();
   bool is_stop_tok(int32_t tok_id) const;
@@ -414,6 +416,7 @@ class OpenAIServer {
   // Owned exclusively by `scheduler_thread_` (no concurrent GPU access):
   std::vector<SlotKvCache> slot_caches_;
   bool slot0_drafters_synced_ = false;
+  bool multislot_taps_armed_ = false;
 
   // Scheduler queue & live concurrency / Prometheus telemetry:
   std::mutex sched_mu_;

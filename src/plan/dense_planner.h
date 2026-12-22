@@ -56,7 +56,26 @@ struct PlanOptions {
   bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP=2 target)
   int max_slots = 1;          // Concurrent KV cache slots for multi-request continuous batching (1..32)
   int kv_pool_tokens = 0;     // Optional dynamic Global Paged KV pool token budget (0 = max_slots * max_context)
+  uint64_t lora_vram_bytes = 0;  // Per-GPU FP32 VRAM bytes for loaded LoRA adapters + scratch
+  int prefill_chunk_tokens = 512;  // Baseline prefill chunk size used by both planner and engines
 };
+
+// Shared per-slot SWA ring & total KV allocation token formula used identically by planner and 1-GPU / TP=2 engines.
+inline int compute_swa_ring_cap_tokens(int sliding_window, int max_context, int prefill_chunk_tokens = 512) {
+  const int win = std::max(1, sliding_window);
+  const int chunk = std::max(1, prefill_chunk_tokens);
+  const int eff_win = (max_context > 0) ? std::min(win, max_context) : win;
+  const int eff_chunk = (max_context > 0) ? std::min(chunk, max_context) : chunk;
+  return std::max(1, eff_win + eff_chunk);
+}
+
+inline int compute_swa_kv_alloc_tokens(int sliding_window,
+                                       int max_context,
+                                       int prefill_chunk_tokens = 512,
+                                       int max_spec_window = 32) {
+  return compute_swa_ring_cap_tokens(sliding_window, max_context, prefill_chunk_tokens) +
+         std::max(16, max_spec_window) + 8;
+}
 
 struct LayerSlicePlan {
   int layer_idx = 0;
@@ -86,6 +105,7 @@ struct SplitPlan {
 
   uint64_t pinned_attn_vram_bytes = 0;
   uint64_t pinned_head_vram_bytes = 0;
+  uint64_t ple_lora_vram_bytes = 0;  // FP32 PLE GPU weights + loaded LoRA adapter weights/scratch
   uint64_t static_ffn_vram_bytes = 0;
   uint64_t vram_cpu_gate_router_bytes = 0;  // VRAM used to hold `W_gate` of CPU-spilled channels for GeGLU routing
   uint64_t total_vram_used_bytes = 0;
@@ -183,7 +203,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               const PlanOptions& base_opts,
                                               uint64_t drafter_vram_tp1 = 0,
                                               uint64_t drafter_vram_tp2 = 0,
-                                              bool allow_tp2 = true);
+                                              bool allow_tp2 = true,
+                                              uint64_t lora_vram_tp2 = 0);
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.

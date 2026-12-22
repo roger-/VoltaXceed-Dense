@@ -1431,7 +1431,7 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
           s_qloc[k] = qv;
           if (cand_probs_out) cand_probs_out[static_cast<size_t>(pos) * top_k + k] = qv;
         }
-        double r_u = splitmix64_u01(rng_seed + static_cast<uint64_t>(pos) * 0x9E3779B97F4A7C15ULL);
+        double r_u = splitmix64_u01(rng_seed ^ (static_cast<uint64_t>(pos + 1) * 0xBF58476D1CE4E5B9ULL));
         int last_nz = 0;
         chosen_k = -1;
         for (int k = 0; k < top_k; ++k) {
@@ -1671,7 +1671,7 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel_batch(
           s_qloc[k] = qv;
           if (cand_probs_out) cand_probs_out[static_cast<size_t>(gpos) * top_k + k] = qv;
         }
-        double r_u = splitmix64_u01(rng_seed + static_cast<uint64_t>(pos) * 0x9E3779B97F4A7C15ULL);
+        double r_u = splitmix64_u01(rng_seed ^ (static_cast<uint64_t>(pos + 1) * 0xBF58476D1CE4E5B9ULL));
         int last_nz = 0;
         chosen_k = -1;
         for (int k = 0; k < top_k; ++k) {

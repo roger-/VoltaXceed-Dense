@@ -33,13 +33,15 @@ struct HybridDenseEngine::Tp2Impl {
   bool uses_int8_kv() const;
   int kv_format() const;
   KvPoolStats kv_pool_stats() const;
+  int kv_pool_available_blocks() const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;
 
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out,
-                  std::span<const MultimodalEmbedSpan> mm_spans);
+                  std::span<const MultimodalEmbedSpan> mm_spans,
+                  std::span<const uint64_t> block_mm_tags = {});
 
   int32_t prefill_slot(int slot_id,
                        std::span<const int32_t> prompt_tokens,

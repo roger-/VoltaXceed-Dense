@@ -249,6 +249,11 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   s.bytes_embd = s.tied_lm_head ? 0 : bm.token_embd->nbytes;
   s.bytes_head = bm.output_head->nbytes;
   s.bytes_norms = bm.output_norm->nbytes;
+  s.bytes_ple_vram = 0;
+  if (bm.ple_table && bm.ple_model_proj) {
+    s.bytes_ple_vram += bm.ple_model_proj->n_elems * sizeof(float);
+    if (bm.ple_proj_norm) s.bytes_ple_vram += bm.ple_proj_norm->n_elems * sizeof(float);
+  }
 
   const int default_swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window", is_muse ? 2048 : 0));
   const double default_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base", is_muse ? 500000.0 : 10000.0);
@@ -417,6 +422,11 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     if (lt.post_attn_norm) s.bytes_norms += lt.post_attn_norm->nbytes;
     if (lt.post_ffn_norm) s.bytes_norms += lt.post_ffn_norm->nbytes;
     if (lt.layer_scalar) s.bytes_norms += lt.layer_scalar->nbytes;
+    if (bm.ple_table && bm.ple_model_proj && lt.ple_inp_gate && lt.ple_proj) {
+      s.bytes_ple_vram += lt.ple_inp_gate->n_elems * sizeof(float);
+      s.bytes_ple_vram += lt.ple_proj->n_elems * sizeof(float);
+      if (lt.ple_post_norm) s.bytes_ple_vram += lt.ple_post_norm->n_elems * sizeof(float);
+    }
   }
 
   return bm;

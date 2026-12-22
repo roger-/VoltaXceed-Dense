@@ -131,6 +131,7 @@ struct Tp2GraphKey {
   uint8_t want_top20 = 0;
   uint8_t has_taps = 0;
   uint8_t vtq_gpu_embd = 0;
+  uint8_t skip_lm_head = 0;
   bool operator==(const Tp2GraphKey& o) const = default;
 };
 
@@ -693,7 +694,6 @@ struct HybridDenseEngine::Tp2Impl::State {
 
       int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
       bool pre_any_gate = false;
-      uint64_t swa_bytes_per_tok = 0;
       for (const auto& ls : spec.layers) {
         const int ql = (ls.n_head / 2) * ls.head_dim;
         const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
@@ -704,12 +704,6 @@ struct HybridDenseEngine::Tp2Impl::State {
         pre_max_kv = std::max(pre_max_kv, kvl);
         pre_max_ff = std::max(pre_max_ff, ffl);
         if (ls.has_attn_gate) pre_any_gate = true;
-        if (ls.is_sliding) {
-          const size_t row_b = tp2_kv_row_bytes(kvl, kv_fmt);
-          const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
-                                                                : (static_cast<size_t>(nhkv_l) * sizeof(__half));
-          swa_bytes_per_tok += static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
-        }
       }
       AXD_TP2_CK(cudaSetDevice(rk[0].dev));
       const bool wmma_preview = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
@@ -725,17 +719,39 @@ struct HybridDenseEngine::Tp2Impl::State {
           2ull * sizeof(int32_t);
       if (wmma_preview) act_bytes_per_tok += static_cast<uint64_t>(pre_max_nb128) * 128ull * sizeof(__half);
       if (is_vtq_type(embd_type) && (spec.n_embd % 128 == 0)) act_bytes_per_tok += embd_rb;
+      if (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && !rw.ple_model_proj.empty()) {
+        act_bytes_per_tok += (2ull * static_cast<uint64_t>(spec.n_layer) * static_cast<uint64_t>(spec.ple_dim) +
+                              static_cast<uint64_t>(spec.ple_dim)) * sizeof(float);
+      }
+      if (cfg.lora_stack && !cfg.lora_stack->empty()) {
+        act_bytes_per_tok += static_cast<uint64_t>(std::max(1, cfg.lora_stack->max_rank)) * sizeof(float);
+      }
       const uint64_t tap_bytes_per_tok =
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
       const uint64_t extra_wmma_unpack =
           wmma_preview ? (static_cast<uint64_t>(pre_max_ff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
       for (int cand : {4096, 2048, 1024}) {
-        const int eff_cand = std::min(cand, max_batch_cap);
+        const int eff_cand = std::min({cand, max_batch_cap, std::max(kPrefillChunkSize, cfg.max_context)});
         if (eff_cand <= max_batch) continue;
         const uint64_t extra_toks = static_cast<uint64_t>(eff_cand - kPrefillChunkSize);
+        uint64_t swa_extra_bytes = 0;
+        for (const auto& ls : spec.layers) {
+          if (!ls.is_sliding) continue;
+          const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
+          const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
+          if (new_alloc > cur_alloc) {
+            const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
+            const int nhkv_l = kvs ? (ls.n_head_kv / 2) : ls.n_head_kv;
+            const int kvl = nhkv_l * ls.head_dim;
+            const size_t row_b = tp2_kv_row_bytes(kvl, kv_fmt);
+            const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
+                                                                  : (static_cast<size_t>(nhkv_l) * sizeof(__half));
+            swa_extra_bytes += static_cast<uint64_t>(new_alloc - cur_alloc) * static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
+          }
+        }
         const uint64_t need =
-            extra_toks * (swa_bytes_per_tok + act_bytes_per_tok + tap_bytes_per_tok) +
+            swa_extra_bytes + extra_toks * (act_bytes_per_tok + tap_bytes_per_tok) +
             extra_wmma_unpack + kPromoteSafetyCushion;
         if (spare_vram >= need) {
           max_batch = eff_cand;
@@ -873,10 +889,13 @@ struct HybridDenseEngine::Tp2Impl::State {
           rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, wo_tmp.data(), spec.n_embd, rt.rb_wo_local, rt.q_local, rt.wo_is_sp);
         }
 
-        // Local sharded KV cache: per-slot SWA rings + unified Paged Global KV Pool!
-        rt.swa_ring_cap = ls.is_sliding ? (ls.sliding_window + max_batch) : 0;
-        rt.kv_cap_tokens = ls.is_sliding ? (rt.swa_ring_cap + kMaxSpecWindow + 8)
-                                         : (global_scratch_base + kMaxSpecWindow + 8);
+        // Local sharded KV cache: per-slot SWA rings (shared planner formula) + unified Paged Global KV Pool!
+        rt.swa_ring_cap = ls.is_sliding
+                              ? plan::compute_swa_ring_cap_tokens(ls.sliding_window, cfg.max_context, max_batch)
+                              : 0;
+        rt.kv_cap_tokens = ls.is_sliding
+                               ? plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, max_batch, kMaxSpecWindow)
+                               : (global_scratch_base + kMaxSpecWindow + 8);
         const size_t total_kv_toks = ls.is_sliding
                                          ? (static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(num_slots))
                                          : static_cast<size_t>(rt.kv_cap_tokens);
@@ -1750,6 +1769,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     gkey.want_top20 = want_top20 ? 1 : 0;
     gkey.has_taps = allow_taps ? 1 : 0;
     gkey.vtq_gpu_embd = gpu_vtq_deq_global ? 1 : 0;
+    gkey.skip_lm_head = skip_lm_head ? 1 : 0;
 
     // Decide graph action ONCE before parallel launch so Rank 0 and Rank 1 ALWAYS take the identical path!
     enum class GraphAction { Eager, Replay, CaptureAndLaunch };
@@ -2650,14 +2670,16 @@ int HybridDenseEngine::Tp2Impl::seq_len_slot(int slot_id) const {
 bool HybridDenseEngine::Tp2Impl::uses_int8_kv() const { return st->kv_int8; }
 int HybridDenseEngine::Tp2Impl::kv_format() const { return st->kv_fmt; }
 KvPoolStats HybridDenseEngine::Tp2Impl::kv_pool_stats() const { return st->kv_pool.stats(); }
+int HybridDenseEngine::Tp2Impl::kv_pool_available_blocks() const { return st->kv_pool.available_blocks(); }
 const model::DenseModelSpec& HybridDenseEngine::Tp2Impl::spec() const { return st->spec; }
 const plan::SplitPlan& HybridDenseEngine::Tp2Impl::split_plan() const { return st->plan; }
 const EngineStats& HybridDenseEngine::Tp2Impl::stats() const { return st->stats; }
 
 int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_tokens,
                                             float* last_logits_out,
-                                            std::span<const MultimodalEmbedSpan> mm_spans) {
-  return prefill_slot(0, prompt_tokens, last_logits_out, mm_spans, {});
+                                            std::span<const MultimodalEmbedSpan> mm_spans,
+                                            std::span<const uint64_t> block_mm_tags) {
+  return prefill_slot(0, prompt_tokens, last_logits_out, mm_spans, block_mm_tags);
 }
 
 int32_t HybridDenseEngine::Tp2Impl::prefill_slot(int slot_id,

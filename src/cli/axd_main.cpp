@@ -214,6 +214,24 @@ struct ResolvedGpuTopology {
   bool tp_nvlink = false;
 };
 
+uint64_t hash_vision_result(const axd::vision::VisionEncodeResult& er) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](const void* ptr, size_t nbytes) {
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    for (size_t i = 0; i < nbytes; ++i) {
+      h ^= static_cast<uint64_t>(p[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  mix(&er.grid_h, sizeof(er.grid_h));
+  mix(&er.grid_w, sizeof(er.grid_w));
+  mix(&er.num_merged_tokens, sizeof(er.num_merged_tokens));
+  if (!er.embeds_f32.empty()) {
+    mix(er.embeds_f32.data(), er.embeds_f32.size() * sizeof(float));
+  }
+  return h ? h : 1ull;
+}
+
 // Probes GPUs and resolves `--devices auto` (or multi-GPU candidate lists) using model VRAM fit + P2P/NVLink topology!
 // When user explicitly specifies 1 or 2 GPUs (e.g. `--device 0` or `--devices 4,5`), probes ONLY those GPUs (never touching busy peers).
 ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_devices,
@@ -221,7 +239,8 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
                                                    const axd::plan::PlanOptions& base_opts,
                                                    const std::string& drafter_arg,
                                                    int max_ctx,
-                                                   axd::engine::TpLinkMode tp_link_mode) {
+                                                   axd::engine::TpLinkMode tp_link_mode,
+                                                   uint64_t lora_vram_tp2 = 0) {
   ResolvedGpuTopology out;
   if (req_devices.size() == 1 || req_devices.size() == 2) {
     out.devices = req_devices;
@@ -338,7 +357,7 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   }
 
   out.sel = axd::plan::select_optimal_gpu_topology(
-      mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2, /*allow_tp2=*/true);
+      mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2, /*allow_tp2=*/true, lora_vram_tp2);
   out.devices = out.sel.devices;
 
   // Now run full link probe ONLY on the 1 or 2 selected devices and activate CUDA P2P if TP=2!
@@ -1513,6 +1532,9 @@ int cmd_run(int argc, char** argv) {
 
   const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd run");
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
+  auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
+  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512) : 0ull;
+  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512) : 0ull;
 
   axd::plan::PlanOptions base_popts;
   base_popts.max_context = max_ctx;
@@ -1523,11 +1545,13 @@ int cmd_run(int argc, char** argv) {
   base_popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
   base_popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
   base_popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
+  base_popts.lora_vram_bytes = lora_vram_tp1;
   base_popts.vram_margin_mb_override = vram_margin_mb;
   base_popts.cpu_geglu_skip_ratio = geglu_skip;
   base_popts.max_slots = std::max(1, concurrency);
 
-  const auto gtopo = resolve_gpu_topology_for_model(devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode);
+  const auto gtopo = resolve_gpu_topology_for_model(
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2);
   devices = gtopo.devices;
   const auto& pr = gtopo.pr;
   const auto& hw = gtopo.hw;
@@ -1561,12 +1585,12 @@ int cmd_run(int argc, char** argv) {
   const bool use_dflash = comp.use_dflash;
   const bool dflash_tp2_active = comp.dflash_tp2_active;
   const bool use_companion = (draft_mf != nullptr);
-  auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
 
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
+  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
 
   const int req_slots_run = (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency;
@@ -1703,14 +1727,17 @@ int cmd_run(int argc, char** argv) {
   }
 
   std::vector<axd::vision::VisionEncodeResult> cli_encoded_images;
+  std::vector<uint64_t> cli_img_hashes;
   if (vision_eng && !image_paths.empty()) {
     cli_encoded_images.reserve(image_paths.size());
+    cli_img_hashes.reserve(image_paths.size());
     for (const auto& ip : image_paths) {
       const auto rgb = axd::vision::load_image_from_source(ip, /*allow_local_files=*/true, allow_remote_images);
       auto er = vision_eng->encode_rgb(rgb);
       std::printf("[VISION] Encoded '%s' (%dx%d -> grid %dx%d, %d tokens, pre=%.1f ms, enc=%.1f ms)\n",
                   ip.c_str(), rgb.width, rgb.height, er.grid_h, er.grid_w, er.num_merged_tokens,
                   er.preprocess_ms, er.encode_ms);
+      cli_img_hashes.push_back(hash_vision_result(er));
       cli_encoded_images.push_back(std::move(er));
     }
   }
@@ -1742,75 +1769,99 @@ int cmd_run(int argc, char** argv) {
 
   for (float temp : temps) {
     for (const auto& c : cases) {
-      std::string formatted = c.text;
+      auto prepare_cli_prompt = [&](const std::string& raw_txt,
+                                    std::vector<int32_t>& ids_out,
+                                    std::vector<axd::engine::MultimodalEmbedSpan>& mm_spans_out,
+                                    std::vector<uint64_t>& block_mm_tags_out,
+                                    std::string& route_tag_out,
+                                    bool& muse_chat_out,
+                                    bool& muse_direct_out) {
+        ids_out.clear();
+        mm_spans_out.clear();
+        block_mm_tags_out.clear();
+        route_tag_out = "raw";
+        muse_chat_out = false;
+        muse_direct_out = false;
+
+        if (use_chat) {
+          if (bound.spec.family == axd::model::Family::MuseGlimmer &&
+              raw_txt.find("<|start|>") == std::string::npos) {
+            muse_chat_out = true;
+            std::string user_body = raw_txt;
+            if (!cli_encoded_images.empty()) {
+              std::string prefix;
+              for (size_t k = 0; k < cli_encoded_images.size(); ++k) {
+                prefix += axd::server::kImagePlaceholderSentinel;
+              }
+              user_body = prefix + user_body;
+            }
+            std::vector<axd::server::ChatMessage> msgs = {{"user", user_body, "", image_paths}};
+            const bool has_schema = !c.json_schema.empty();
+            bool think_on = false;
+            if (has_schema || reasoning_effort == "none" || reasoning_effort == "off") {
+              think_on = false;
+              muse_direct_out = true;
+            } else if (reasoning_effort == "auto") {
+              think_on = axd::server::should_use_muse_thinking_auto(msgs, has_schema);
+            } else {
+              think_on = true;
+            }
+            route_tag_out = think_on ? "to=self" : "to=user";
+            ids_out = axd::server::encode_chat_messages(
+                tok, axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/think_on, reasoning_effort,
+                {}, "auto", /*force_direct_user_prefill=*/muse_direct_out);
+          } else if (bound.spec.family == axd::model::Family::Gemma4 &&
+                     raw_txt.find("<|turn>") == std::string::npos) {
+            route_tag_out = "gemma4";
+            std::vector<axd::server::ChatMessage> msgs = {{"user", raw_txt, "", {}}};
+            ids_out = axd::server::encode_chat_messages(tok, axd::model::Family::Gemma4, msgs, false);
+          } else if (bound.spec.family == axd::model::Family::Qwen &&
+                     raw_txt.find("<|im_start|>") == std::string::npos) {
+            route_tag_out = "qwen";
+            std::vector<axd::server::ChatMessage> msgs = {{"user", raw_txt, "", {}}};
+            ids_out = axd::server::encode_chat_messages(
+                tok, axd::model::Family::Qwen, msgs, false, "", {}, "auto", false, bound.spec.arch_str);
+          } else if (bound.spec.family == axd::model::Family::Llama &&
+                     raw_txt.find("<|start_header_id|>") == std::string::npos) {
+            route_tag_out = "llama";
+            std::vector<axd::server::ChatMessage> msgs = {{"user", raw_txt, "", {}}};
+            ids_out = axd::server::encode_chat_messages(tok, axd::model::Family::Llama, msgs, false);
+          } else {
+            ids_out = tok.encode(raw_txt);
+          }
+        } else {
+          ids_out = tok.encode(raw_txt);
+        }
+
+        if (vision_eng && !cli_encoded_images.empty()) {
+          const int32_t img_tok = vision_eng->spec().image_token_id;
+          const size_t existing_ph = static_cast<size_t>(std::count(ids_out.begin(), ids_out.end(), img_tok));
+          if (existing_ph == 0) {
+            // Under `--no-chat` or pre-formatted prompts without explicit `<|patch|>`, insert image placeholders after BOS.
+            const size_t ins_pos = (!ids_out.empty() && tok.bos_id() >= 0 && ids_out[0] == tok.bos_id()) ? 1 : 0;
+            ids_out.insert(ids_out.begin() + static_cast<std::ptrdiff_t>(ins_pos),
+                           cli_encoded_images.size(), img_tok);
+          }
+          std::vector<int32_t> expanded_ids;
+          axd::server::expand_vision_placeholders(ids_out, cli_encoded_images, vision_eng->spec(),
+                                                  expanded_ids, mm_spans_out);
+          ids_out = std::move(expanded_ids);
+          std::vector<std::pair<int, int>> span_ranges;
+          span_ranges.reserve(mm_spans_out.size());
+          for (const auto& sp : mm_spans_out) span_ranges.emplace_back(sp.token_offset, sp.num_tokens);
+          block_mm_tags_out =
+              axd::engine::PagedKvPool::build_block_mm_tags(ids_out.size(), cli_img_hashes, span_ranges);
+        }
+      };
+
       std::string route_tag = "raw";
       bool muse_chat_active = false;
       bool muse_forced_user_prefill = false;
       std::vector<int32_t> prompt_ids;
-      if (use_chat) {
-        if (bound.spec.family == axd::model::Family::MuseGlimmer &&
-            formatted.find("<|start|>") == std::string::npos) {
-          muse_chat_active = true;
-          std::string user_body = formatted;
-          if (!cli_encoded_images.empty()) {
-            std::string prefix;
-            for (size_t k = 0; k < cli_encoded_images.size(); ++k) {
-              prefix += axd::server::kImagePlaceholderSentinel;
-            }
-            user_body = prefix + user_body;
-          }
-          std::vector<axd::server::ChatMessage> msgs = {{"user", user_body, "", image_paths}};
-          const bool has_schema = !c.json_schema.empty();
-          bool think_on = false;
-          if (has_schema || reasoning_effort == "none" || reasoning_effort == "off") {
-            think_on = false;
-            muse_forced_user_prefill = true;
-          } else if (reasoning_effort == "auto") {
-            think_on = axd::server::should_use_muse_thinking_auto(msgs, has_schema);
-          } else {
-            think_on = true;
-          }
-          route_tag = think_on ? "to=self" : "to=user";
-          prompt_ids = axd::server::encode_chat_messages(
-              tok, axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/think_on, reasoning_effort,
-              {}, "auto", /*force_direct_user_prefill=*/muse_forced_user_prefill);
-        } else if (bound.spec.family == axd::model::Family::Gemma4 &&
-                   formatted.find("<|turn>") == std::string::npos) {
-          route_tag = "gemma4";
-          std::vector<axd::server::ChatMessage> msgs = {{"user", formatted, "", {}}};
-          prompt_ids = axd::server::encode_chat_messages(tok, axd::model::Family::Gemma4, msgs, false);
-        } else if (bound.spec.family == axd::model::Family::Qwen &&
-                   formatted.find("<|im_start|>") == std::string::npos) {
-          route_tag = "qwen";
-          std::vector<axd::server::ChatMessage> msgs = {{"user", formatted, "", {}}};
-          prompt_ids = axd::server::encode_chat_messages(
-              tok, axd::model::Family::Qwen, msgs, false, "", {}, "auto", false, bound.spec.arch_str);
-        } else if (bound.spec.family == axd::model::Family::Llama &&
-                   formatted.find("<|start_header_id|>") == std::string::npos) {
-          route_tag = "llama";
-          std::vector<axd::server::ChatMessage> msgs = {{"user", formatted, "", {}}};
-          prompt_ids = axd::server::encode_chat_messages(tok, axd::model::Family::Llama, msgs, false);
-        } else {
-          prompt_ids = tok.encode(formatted);
-        }
-      } else {
-        prompt_ids = tok.encode(formatted);
-      }
       std::vector<axd::engine::MultimodalEmbedSpan> mm_spans;
-      if (vision_eng && !cli_encoded_images.empty()) {
-        const int32_t img_tok = vision_eng->spec().image_token_id;
-        const size_t existing_ph = static_cast<size_t>(std::count(prompt_ids.begin(), prompt_ids.end(), img_tok));
-        if (existing_ph == 0) {
-          // Under `--no-chat` or pre-formatted prompts without explicit `<|patch|>`, insert image placeholders after BOS.
-          const size_t ins_pos = (!prompt_ids.empty() && tok.bos_id() >= 0 && prompt_ids[0] == tok.bos_id()) ? 1 : 0;
-          prompt_ids.insert(prompt_ids.begin() + static_cast<std::ptrdiff_t>(ins_pos),
-                            cli_encoded_images.size(), img_tok);
-        }
-        std::vector<int32_t> expanded_ids;
-        axd::server::expand_vision_placeholders(prompt_ids, cli_encoded_images, vision_eng->spec(),
-                                                expanded_ids, mm_spans);
-        prompt_ids = std::move(expanded_ids);
-      }
+      std::vector<uint64_t> block_mm_tags;
+      prepare_cli_prompt(c.text, prompt_ids, mm_spans, block_mm_tags,
+                         route_tag, muse_chat_active, muse_forced_user_prefill);
 
       const int prompt_len = static_cast<int>(prompt_ids.size());
       if (prompt_len <= 0) {
@@ -1838,37 +1889,19 @@ int cmd_run(int argc, char** argv) {
       // =========================================================================
       if (concurrency > 1) {
         const int C = concurrency;
-        auto encode_item_prompt = [&](const std::string& raw_txt) -> std::vector<int32_t> {
-          if (!use_chat) return tok.encode(raw_txt);
-          if (bound.spec.family == axd::model::Family::MuseGlimmer &&
-              raw_txt.find("<|start|>") == std::string::npos) {
-            std::vector<axd::server::ChatMessage> msgs = {{"user", raw_txt, "", {}}};
-            const bool has_schema = !c.json_schema.empty();
-            const bool think_on = !(has_schema || reasoning_effort == "none" || reasoning_effort == "off") &&
-                                  (reasoning_effort != "auto" ||
-                                   axd::server::should_use_muse_thinking_auto(msgs, has_schema));
-            const bool force_direct = has_schema || (reasoning_effort == "none" || reasoning_effort == "off");
-            return axd::server::encode_chat_messages(
-                tok, axd::model::Family::MuseGlimmer, msgs, think_on, reasoning_effort, {}, "auto", force_direct);
-          }
-          if (bound.spec.family == axd::model::Family::Gemma4 && raw_txt.find("<|turn>") == std::string::npos) {
-            return axd::server::encode_chat_messages(tok, axd::model::Family::Gemma4, {{"user", raw_txt, "", {}}}, false);
-          }
-          if (bound.spec.family == axd::model::Family::Qwen && raw_txt.find("<|im_start|>") == std::string::npos) {
-            return axd::server::encode_chat_messages(
-                tok, axd::model::Family::Qwen, {{"user", raw_txt, "", {}}}, false, "", {}, "auto", false, bound.spec.arch_str);
-          }
-          if (bound.spec.family == axd::model::Family::Llama && raw_txt.find("<|start_header_id|>") == std::string::npos) {
-            return axd::server::encode_chat_messages(tok, axd::model::Family::Llama, {{"user", raw_txt, "", {}}}, false);
-          }
-          return tok.encode(raw_txt);
-        };
-
         std::vector<std::vector<int32_t>> batch_prompts(static_cast<size_t>(C));
+        std::vector<std::vector<axd::engine::MultimodalEmbedSpan>> batch_mm_spans(static_cast<size_t>(C));
+        std::vector<std::vector<uint64_t>> batch_block_mm_tags(static_cast<size_t>(C));
         int max_plen = 0;
         for (int s = 0; s < C; ++s) {
           const std::string& ptxt = c.batch_texts.empty() ? c.text : c.batch_texts[static_cast<size_t>(s) % c.batch_texts.size()];
-          batch_prompts[static_cast<size_t>(s)] = encode_item_prompt(ptxt);
+          std::string tmp_route;
+          bool tmp_mc = false, tmp_md = false;
+          prepare_cli_prompt(ptxt, batch_prompts[static_cast<size_t>(s)], batch_mm_spans[static_cast<size_t>(s)],
+                             batch_block_mm_tags[static_cast<size_t>(s)], tmp_route, tmp_mc, tmp_md);
+          if (batch_prompts[static_cast<size_t>(s)].empty()) {
+            vx::fail("vxd run --concurrency {}: encoded prompt at index {} is empty", C, s);
+          }
           max_plen = std::max(max_plen, static_cast<int>(batch_prompts[static_cast<size_t>(s)].size()));
         }
         if (max_plen >= max_ctx) {
@@ -1876,7 +1909,28 @@ int cmd_run(int argc, char** argv) {
         }
         const int batch_max_toks = std::min(max_tokens, max_ctx - max_plen);
         const int V = bound.spec.n_vocab;
+        const int embd = bound.spec.n_embd;
         const bool need_logits = (temp > 0.0f) || (grammar != nullptr);
+
+        auto slice_mm_spans = [&](const std::vector<axd::engine::MultimodalEmbedSpan>& full_spans,
+                                  int lo_pos,
+                                  int hi_pos) -> std::vector<axd::engine::MultimodalEmbedSpan> {
+          std::vector<axd::engine::MultimodalEmbedSpan> out;
+          if (full_spans.empty() || hi_pos <= lo_pos) return out;
+          for (const auto& sp : full_spans) {
+            if (sp.num_tokens <= 0 || !sp.embeds_f32) continue;
+            const int lo = std::max(lo_pos, sp.token_offset);
+            const int hi = std::min(hi_pos, sp.token_offset + sp.num_tokens);
+            if (lo < hi) {
+              out.push_back(axd::engine::MultimodalEmbedSpan{
+                  lo - lo_pos,
+                  hi - lo,
+                  sp.embeds_f32 + static_cast<size_t>(lo - sp.token_offset) * static_cast<size_t>(embd),
+              });
+            }
+          }
+          return out;
+        };
 
         auto is_stop_id = [&](int32_t tid) -> bool {
           if (tok.eos_id() >= 0 && tid == tok.eos_id()) return true;
@@ -1902,7 +1956,7 @@ int cmd_run(int argc, char** argv) {
         auto run_one_batch = [&](int lim_toks, uint64_t seed_base) -> BatchRunStats {
           BatchRunStats br;
           target_eng.reset_all_kv();
-          const bool batch_spec_enabled = (drafter_arg != "none") && srv_topo.use_batched_spec;
+          const bool batch_spec_enabled = (drafter_arg != "none") && (spec_m > 1) && srv_topo.use_batched_spec;
           const int df_max_slots = (dflash_eng && batch_spec_enabled) ? dflash_eng->max_slots() : 0;
           const int df_top_k = (dflash_eng && dflash_eng->has_candidate_selector()) ? dflash_eng->selector_top_k() : 0;
           if (dflash_eng && df_max_slots > 0) {
@@ -1943,23 +1997,31 @@ int cmd_run(int argc, char** argv) {
           const auto tp0 = std::chrono::steady_clock::now();
           for (int s = 0; s < C; ++s) {
             const auto& p = batch_prompts[static_cast<size_t>(s)];
+            const auto& p_mm = batch_mm_spans[static_cast<size_t>(s)];
+            const auto& p_tags = batch_block_mm_tags[static_cast<size_t>(s)];
             br.total_prompt_toks += static_cast<int>(p.size());
             int shared = 0;
-            if (s > 0) {
+            if (s > 0 && p.size() > 1) {
               int lcp0 = 0;
               const size_t mlen = std::min(p.size() - 1, batch_prompts[0].size());
               while (static_cast<size_t>(lcp0) < mlen && p[static_cast<size_t>(lcp0)] == batch_prompts[0][static_cast<size_t>(lcp0)]) {
                 ++lcp0;
               }
-              shared = target_eng.try_attach_shared_prefix_slot(s, p, {}, lcp0 > 0 ? 0 : -1, lcp0);
+              for (const auto& msp : p_mm) {
+                const int s_lo = std::max(0, msp.token_offset);
+                const int s_hi = s_lo + std::max(0, msp.num_tokens);
+                if (lcp0 > s_lo && lcp0 < s_hi) lcp0 = s_lo;
+              }
+              shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, lcp0 > 0 ? 0 : -1, lcp0);
               br.total_reused_toks += shared;
               if (shared > 0 && dflash_eng && s < df_max_slots && dflash_eng->committed_len_slot(0) >= shared) {
                 dflash_eng->copy_kv_prefix_slot(s, 0, shared);
               }
             }
             const auto pf_sub = std::span<const int32_t>(p).subspan(static_cast<size_t>(shared));
+            const auto sub_mm = slice_mm_spans(p_mm, shared, static_cast<int>(p.size()));
             float* row_l = need_logits ? logits_buf.data() : nullptr;
-            int32_t t0 = target_eng.prefill_slot(s, pf_sub, row_l);
+            int32_t t0 = target_eng.prefill_slot(s, pf_sub, row_l, sub_mm, p_tags);
             if (need_logits) {
               t0 = axd::spec::sample_token_from_logits(
                   row_l, V, sp, p, {}, grammar.get(), grammar ? &g_states[static_cast<size_t>(s)] : nullptr,
@@ -1986,7 +2048,6 @@ int cmd_run(int argc, char** argv) {
           std::vector<axd::engine::BatchDecodeItem> items;
           std::vector<int32_t> argmax_out(static_cast<size_t>(axd::engine::kMaxSpecWindow), 0);
           const auto td0 = std::chrono::steady_clock::now();
-          uint64_t step_iter = 0;
           while (true) {
             active_slots.clear();
             for (int s = 0; s < C; ++s) {
@@ -1995,7 +2056,6 @@ int cmd_run(int argc, char** argv) {
               }
             }
             if (active_slots.empty()) break;
-            ++step_iter;
             const int B = static_cast<int>(active_slots.size());
             const int k_budget = batch_spec_enabled ? (srv_topo.batch_spec_m_cap / B) : 1;
 
@@ -2024,7 +2084,7 @@ int cmd_run(int argc, char** argv) {
                 pl.chain.push_back(next_tok[static_cast<size_t>(s)]);
                 const int rem_gen = lim_toks - static_cast<int>(gen_toks[static_cast<size_t>(s)].size());
                 const int rem_ctx = max_ctx - pl.base_pos - 2;
-                const int max_k = std::min({k_budget, rem_gen, rem_ctx,
+                const int max_k = std::min({k_budget, spec_m, rem_gen, rem_ctx,
                                             srv_topo.batch_spec_m_cap - m_used - (B - 1 - bi)});
                 const bool has_df = (df_synced[static_cast<size_t>(s)] != 0) && dflash_eng != nullptr && s < df_max_slots &&
                                     (dflash_eng->committed_len_slot(s) == pl.base_pos);
@@ -2037,7 +2097,7 @@ int cmd_run(int argc, char** argv) {
                     pl.draft_off = df_cur;
                     df_reqs.push_back(axd::spec::BatchDraftItem{
                         s, next_tok[static_cast<size_t>(s)], k_df, temp,
-                        seed_base ^ (step_iter * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint64_t>(s)});
+                        (temp > 0.0f) ? rngs[static_cast<size_t>(s)]() : 0ull});
                     df_cur += (k_df - 1);
                     pl.chain.resize(static_cast<size_t>(k_df), 0);
                     any_spec = true;
@@ -2218,6 +2278,7 @@ int cmd_run(int argc, char** argv) {
       scfg.grammar = grammar.get();
       scfg.tokenizer = &tok;
       scfg.mm_spans = mm_spans;
+      scfg.block_mm_tags = block_mm_tags;
 
       if (reps > 1) {
         scfg.seed = 999;
@@ -2430,6 +2491,9 @@ int cmd_serve(int argc, char** argv) {
 
   const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd serve");
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
+  auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
+  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512) : 0ull;
+  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512) : 0ull;
 
   if (srv_cfg.model_id.empty()) {
     srv_cfg.model_id = vx::platform::path_to_utf8(vx::platform::utf8_path(model_path).stem());
@@ -2446,11 +2510,13 @@ int cmd_serve(int argc, char** argv) {
   base_popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
   base_popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
   base_popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
+  base_popts.lora_vram_bytes = lora_vram_tp1;
   base_popts.vram_margin_mb_override = vram_margin_mb;
   base_popts.cpu_geglu_skip_ratio = geglu_skip;
   base_popts.max_slots = (max_slots_req > 0) ? max_slots_req : 1;
 
-  const auto gtopo = resolve_gpu_topology_for_model(devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode);
+  const auto gtopo = resolve_gpu_topology_for_model(
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2);
   devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;
@@ -2467,12 +2533,12 @@ int cmd_serve(int argc, char** argv) {
   const bool use_dflash = comp.use_dflash;
   const bool dflash_tp2_active = comp.dflash_tp2_active;
   const bool use_companion = (draft_mf != nullptr);
-  auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
 
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
+  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
 
   const auto srv_topo = axd::plan::build_serving_topology_plan(
@@ -2485,7 +2551,7 @@ int cmd_serve(int argc, char** argv) {
           ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, dflash_tp2_active ? 2 : 1, eff_dflash_slots)
           : comp.drafter_vram_reserve;
   srv_cfg.batch_spec_m_cap = srv_topo.batch_spec_m_cap;
-  srv_cfg.enable_batched_spec = (drafter_arg != "none") && srv_topo.use_batched_spec;
+  srv_cfg.enable_batched_spec = (drafter_arg != "none") && (srv_cfg.default_spec_window > 1) && srv_topo.use_batched_spec;
   popts.max_slots = eff_slots;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
@@ -2681,6 +2747,9 @@ int cmd_chat(int argc, char** argv) {
 
   const axd::engine::TpLinkMode tp_link_mode = resolve_tp_link_mode(tp_link, "vxd chat");
   const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
+  auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
+  const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512) : 0ull;
+  const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512) : 0ull;
 
   axd::plan::PlanOptions base_popts;
   base_popts.max_context = max_ctx;
@@ -2690,11 +2759,13 @@ int cmd_chat(int argc, char** argv) {
   base_popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
   base_popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
   base_popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
+  base_popts.lora_vram_bytes = lora_vram_tp1;
   base_popts.vram_margin_mb_override = vram_margin_mb;
   base_popts.cpu_geglu_skip_ratio = geglu_skip;
   base_popts.max_slots = 1;
 
-  const auto gtopo = resolve_gpu_topology_for_model(devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode);
+  const auto gtopo = resolve_gpu_topology_for_model(
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2);
   devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;
@@ -2702,12 +2773,12 @@ int cmd_chat(int argc, char** argv) {
   const int device = devices[0];
 
   auto comp = prepare_companion_drafter(drafter_arg, devices, tp_p2p_active, max_ctx, 1);
-  auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
 
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
+  popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && comp.use_dflash && !comp.dflash_tp2_active;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
   std::printf("[TOPOLOGY] %s\n", gtopo.sel.reason.c_str());
@@ -2790,8 +2861,12 @@ int cmd_chat(int argc, char** argv) {
     history.push_back({"system", system_prompt, "", {}});
   }
   std::vector<std::string> pending_image_srcs;
+  std::vector<axd::vision::VisionEncodeResult> pending_encoded_imgs;
+  std::vector<uint64_t> pending_img_hashes;
   std::vector<axd::vision::VisionEncodeResult> all_encoded_imgs;
+  std::vector<uint64_t> all_img_hashes;
   std::vector<int32_t> cached_kv_tokens;
+  std::vector<uint64_t> cached_img_hashes;
   uint64_t turn_idx = 0;
   double last_tps = 0.0, last_tau = 0.0;
   int last_reused = 0, last_gen = 0;
@@ -2809,8 +2884,12 @@ int cmd_chat(int argc, char** argv) {
     history.clear();
     if (!system_prompt.empty()) history.push_back({"system", system_prompt, "", {}});
     pending_image_srcs.clear();
+    pending_encoded_imgs.clear();
+    pending_img_hashes.clear();
     all_encoded_imgs.clear();
+    all_img_hashes.clear();
     cached_kv_tokens.clear();
+    cached_img_hashes.clear();
     target_eng.reset_kv();
     if (dflash_eng) dflash_eng->reset_kv();
     if (draft_eng) draft_eng->reset_kv();
@@ -2876,7 +2955,8 @@ int cmd_chat(int argc, char** argv) {
         std::printf("[CHAT] Attached image '%s' (%dx%d -> %d vision tokens)\n",
                     src.c_str(), rgb.width, rgb.height, er.num_merged_tokens);
         pending_image_srcs.push_back(src);
-        all_encoded_imgs.push_back(std::move(er));
+        pending_img_hashes.push_back(hash_vision_result(er));
+        pending_encoded_imgs.push_back(std::move(er));
       } catch (const std::exception& e) {
         std::printf("[CHAT] Failed to load image: %s\n", e.what());
       }
@@ -2889,11 +2969,16 @@ int cmd_chat(int argc, char** argv) {
       continue;
     }
 
+    const size_t prev_img_count = all_encoded_imgs.size();
     std::string user_text = line;
     if (!pending_image_srcs.empty()) {
       std::string prefix;
       for (size_t k = 0; k < pending_image_srcs.size(); ++k) prefix += axd::server::kImagePlaceholderSentinel;
       user_text = prefix + user_text;
+      for (auto& er : pending_encoded_imgs) all_encoded_imgs.push_back(std::move(er));
+      for (uint64_t h : pending_img_hashes) all_img_hashes.push_back(h);
+      pending_encoded_imgs.clear();
+      pending_img_hashes.clear();
     }
     history.push_back({"user", user_text, "", pending_image_srcs});
     pending_image_srcs.clear();
@@ -2914,23 +2999,43 @@ int cmd_chat(int argc, char** argv) {
     std::vector<int32_t> prompt_ids = axd::server::encode_chat_messages(
         tok, fam, history, think_on, reasoning_effort, {}, "auto", force_direct, bound.spec.arch_str);
     std::vector<axd::engine::MultimodalEmbedSpan> mm_spans;
+    std::vector<uint64_t> block_mm_tags;
     if (vision_eng && !all_encoded_imgs.empty()) {
       std::vector<int32_t> expanded;
       axd::server::expand_vision_placeholders(prompt_ids, all_encoded_imgs, vision_eng->spec(), expanded, mm_spans);
       prompt_ids = std::move(expanded);
+      std::vector<std::pair<int, int>> span_ranges;
+      span_ranges.reserve(mm_spans.size());
+      for (const auto& sp : mm_spans) span_ranges.emplace_back(sp.token_offset, sp.num_tokens);
+      block_mm_tags = axd::engine::PagedKvPool::build_block_mm_tags(prompt_ids.size(), all_img_hashes, span_ranges);
     }
 
     const int plen = static_cast<int>(prompt_ids.size());
     if (plen + 16 >= max_ctx) {
       std::printf("[CHAT] Context window full (%d/%d tokens). Run `/reset` to start a fresh session.\n", plen, max_ctx);
       history.pop_back();
+      all_encoded_imgs.resize(prev_img_count);
+      all_img_hashes.resize(prev_img_count);
       continue;
     }
     const int eff_max = std::min(max_tokens, max_ctx - plen - 8);
 
-    // Compute exact reusable KV prefix length against previous turn!
+    // Compute exact reusable KV prefix length against previous turn (respecting image hash boundaries!).
     size_t lcp = 0;
-    const size_t max_lcp = std::min(cached_kv_tokens.size(), prompt_ids.size() > 0 ? prompt_ids.size() - 1 : 0);
+    size_t img_safe_lim = prompt_ids.size() > 0 ? prompt_ids.size() - 1 : 0;
+    if (!all_img_hashes.empty() || !cached_img_hashes.empty()) {
+      size_t m_imgs = 0;
+      while (m_imgs < all_img_hashes.size() && m_imgs < cached_img_hashes.size() &&
+             all_img_hashes[m_imgs] == cached_img_hashes[m_imgs]) {
+        ++m_imgs;
+      }
+      if (m_imgs < mm_spans.size()) {
+        img_safe_lim = std::min(img_safe_lim, static_cast<size_t>(std::max(0, mm_spans[m_imgs].token_offset - 1)));
+      } else if (m_imgs < cached_img_hashes.size()) {
+        img_safe_lim = 0;
+      }
+    }
+    const size_t max_lcp = std::min(cached_kv_tokens.size(), img_safe_lim);
     while (lcp < max_lcp && cached_kv_tokens[lcp] == prompt_ids[lcp]) ++lcp;
     for (const auto& sp : mm_spans) {
       const size_t s_lo = static_cast<size_t>(std::max(0, sp.token_offset));
@@ -2969,6 +3074,7 @@ int cmd_chat(int argc, char** argv) {
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
     scfg.mm_spans = mm_spans;
+    scfg.block_mm_tags = std::move(block_mm_tags);
     scfg.on_token = [&](int32_t tid) -> bool {
       if (mparser) {
         auto step = mparser->push(tid);
@@ -3038,8 +3144,10 @@ int cmd_chat(int argc, char** argv) {
     cached_kv_tokens.insert(cached_kv_tokens.end(), res.tokens.begin(), res.tokens.end());
     if (res.committed_kv_len >= 0 && static_cast<size_t>(res.committed_kv_len) <= cached_kv_tokens.size()) {
       cached_kv_tokens.resize(static_cast<size_t>(res.committed_kv_len));
+      cached_img_hashes = all_img_hashes;
     } else {
       cached_kv_tokens.clear();
+      cached_img_hashes.clear();
     }
     last_tps = res.tok_per_sec();
     last_tau = res.mean_tau();

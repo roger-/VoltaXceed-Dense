@@ -123,6 +123,7 @@ struct SpecConfig {
   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
+  std::vector<uint64_t> block_mm_tags;                // Per-16-token-block multimodal hashes preventing cross-image KV aliasing
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
   std::function<bool()> should_yield;          // Optional preemption check between speculative rounds (for multi-request batching handoff)
   // Standard OpenAI / HF sampling parameters:

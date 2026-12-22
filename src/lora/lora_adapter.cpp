@@ -151,4 +151,46 @@ void apply_lora_vec_cpu(const std::vector<LoraPair>& pairs, const float* x, floa
   }
 }
 
+uint64_t LoraAdapterStack::estimate_vram_bytes(int tp_world, int max_batch_tokens) const {
+  if (empty()) return 0ull;
+  const uint64_t tp = static_cast<uint64_t>(std::max(1, tp_world));
+  auto sum_col_sharded = [tp](const std::vector<LoraPair>& vec) -> uint64_t {
+    uint64_t b = 0;
+    for (const auto& p : vec) {
+      // A [rank, in_dim] is replicated per rank; B [out_dim, rank] is row-sharded across TP ranks.
+      const uint64_t a_bytes = static_cast<uint64_t>(p.rank) * static_cast<uint64_t>(p.in_dim) * sizeof(float);
+      const uint64_t b_rows = (static_cast<uint64_t>(p.out_dim) + tp - 1ull) / tp;
+      const uint64_t b_bytes = b_rows * static_cast<uint64_t>(p.rank) * sizeof(float);
+      b += a_bytes + b_bytes;
+    }
+    return b;
+  };
+  auto sum_row_sharded = [tp](const std::vector<LoraPair>& vec) -> uint64_t {
+    uint64_t b = 0;
+    for (const auto& p : vec) {
+      // A [rank, in_dim] is col-sharded across TP ranks; B [out_dim, rank] is replicated per rank.
+      const uint64_t a_cols = (static_cast<uint64_t>(p.in_dim) + tp - 1ull) / tp;
+      const uint64_t a_bytes = static_cast<uint64_t>(p.rank) * a_cols * sizeof(float);
+      const uint64_t b_bytes = static_cast<uint64_t>(p.out_dim) * static_cast<uint64_t>(p.rank) * sizeof(float);
+      b += a_bytes + b_bytes;
+    }
+    return b;
+  };
+  uint64_t total = 0;
+  for (const auto& ll : layers) {
+    total += sum_col_sharded(ll.wq);
+    total += sum_col_sharded(ll.wk);
+    total += sum_col_sharded(ll.wv);
+    total += sum_col_sharded(ll.wgate);
+    total += sum_row_sharded(ll.wo);
+    total += sum_col_sharded(ll.ffn_gate);
+    total += sum_col_sharded(ll.ffn_up);
+    total += sum_row_sharded(ll.ffn_down);
+  }
+  // Scratch `d_lora_tmp` [max_batch, max_rank] FP32
+  total += static_cast<uint64_t>(std::max(1, max_batch_tokens)) *
+           static_cast<uint64_t>(std::max(1, max_rank)) * sizeof(float);
+  return total;
+}
+
 }  // namespace axd::lora

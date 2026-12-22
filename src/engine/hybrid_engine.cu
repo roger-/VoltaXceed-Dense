@@ -143,6 +143,7 @@ struct DecodeGraphKey {
   uint8_t want_top20 = 0;
   uint8_t has_taps = 0;
   uint8_t vtq_gpu_embd = 0;
+  uint8_t skip_lm_head = 0;
   bool operator==(const DecodeGraphKey& o) const = default;
 };
 
@@ -672,18 +673,11 @@ struct HybridDenseEngine::Impl {
       // expanded SWA rings + prefill activation scratch + lazy d_tap_bf16 (when drafter active) + WMMA unpack scratch.
       int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
       bool pre_any_gate = false;
-      uint64_t swa_bytes_per_tok = 0;
       for (const auto& ls : spec.layers) {
         pre_max_q = std::max(pre_max_q, ls.q_dim());
         pre_max_kv = std::max(pre_max_kv, ls.kv_dim());
         pre_max_ff = std::max(pre_max_ff, ls.n_ff);
         if (ls.has_attn_gate) pre_any_gate = true;
-        if (ls.is_sliding) {
-          const size_t row_b = kv_format_row_bytes(ls.kv_dim(), kv_fmt);
-          const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
-                                                                : (static_cast<size_t>(ls.n_head_kv) * sizeof(__half));
-          swa_bytes_per_tok += static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
-        }
       }
       const bool wmma_preview = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
                                 (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
@@ -708,6 +702,13 @@ struct HybridDenseEngine::Impl {
       if (is_vtq_type(rw.token_embd.type) && (spec.n_embd % 128 == 0)) {
         act_bytes_per_tok += rw.token_embd.row_bytes();
       }
+      if (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && !rw.ple_model_proj.empty()) {
+        act_bytes_per_tok += (2ull * static_cast<uint64_t>(spec.n_layer) * static_cast<uint64_t>(spec.ple_dim) +
+                              static_cast<uint64_t>(spec.ple_dim)) * sizeof(float);
+      }
+      if (cfg.lora_stack && !cfg.lora_stack->empty()) {
+        act_bytes_per_tok += static_cast<uint64_t>(std::max(1, cfg.lora_stack->max_rank)) * sizeof(float);
+      }
       // Lazy d_tap_bf16 scales linearly with max_batch when a drafter is configured (budget up to 8 tap layers).
       const uint64_t tap_bytes_per_tok =
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
@@ -716,13 +717,25 @@ struct HybridDenseEngine::Impl {
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
 
       for (int cand : {4096, 2048, 1024}) {
-        const int eff_cand = std::min(cand, max_batch_cap);
+        const int eff_cand = std::min({cand, max_batch_cap, std::max(kPrefillChunkSize, cfg.max_context)});
         if (eff_cand <= max_batch) continue;
         const uint64_t extra_toks = (eff_cand > kPrefillChunkSize)
                                         ? static_cast<uint64_t>(eff_cand - kPrefillChunkSize)
                                         : 0ull;
+        uint64_t swa_extra_bytes = 0;
+        for (const auto& ls : spec.layers) {
+          if (!ls.is_sliding) continue;
+          const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
+          const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
+          if (new_alloc > cur_alloc) {
+            const size_t row_b = kv_format_row_bytes(ls.kv_dim(), kv_fmt);
+            const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
+                                                                  : (static_cast<size_t>(ls.n_head_kv) * sizeof(__half));
+            swa_extra_bytes += static_cast<uint64_t>(new_alloc - cur_alloc) * static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
+          }
+        }
         const uint64_t incremental_need =
-            extra_toks * (swa_bytes_per_tok + act_bytes_per_tok + tap_bytes_per_tok) +
+            swa_extra_bytes + extra_toks * (act_bytes_per_tok + tap_bytes_per_tok) +
             extra_wmma_unpack + kPromoteSafetyCushion;
         if (spare_vram >= incremental_need) {
           max_batch = eff_cand;
@@ -819,11 +832,14 @@ struct HybridDenseEngine::Impl {
       }
       rt.d_wo = upload_fitq_sp_matrix(rt.attn_type, lw.wo.ptr(), spec.n_embd, rt.rb_wo_in, ls.q_dim(), rt.wo_is_sp);
 
-      // Allocate SWA ring buffers per slot (`num_slots * (sliding_window + max_batch + 40)`)
+      // Allocate SWA ring buffers per slot using the exact shared planner formula (`compute_swa_kv_alloc_tokens`)
       // and a unified Paged KV Pool (`total_global_blocks * 16 + 40`) for Global layers!
-      rt.swa_ring_cap = ls.is_sliding ? (ls.sliding_window + max_batch) : 0;
-      rt.kv_cap_tokens = ls.is_sliding ? (rt.swa_ring_cap + kMaxSpecWindow + 8)
-                                       : (global_scratch_base + kMaxSpecWindow + 8);
+      rt.swa_ring_cap = ls.is_sliding
+                            ? plan::compute_swa_ring_cap_tokens(ls.sliding_window, cfg.max_context, max_batch)
+                            : 0;
+      rt.kv_cap_tokens = ls.is_sliding
+                             ? plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, max_batch, kMaxSpecWindow)
+                             : (global_scratch_base + kMaxSpecWindow + 8);
       const size_t total_kv_toks = ls.is_sliding
                                        ? (static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(num_slots))
                                        : static_cast<size_t>(rt.kv_cap_tokens);
@@ -882,6 +898,13 @@ struct HybridDenseEngine::Impl {
       if (rt.n_vram + rt.n_dma + rt.n_cpu != ls.n_ff) {
         vx::fail("HybridDenseEngine: layer {} FFN slice mismatch ({} + {} + {} != {})",
                  l, rt.n_vram, rt.n_dma, rt.n_cpu, ls.n_ff);
+      }
+      if ((rt.n_dma > 0 || rt.n_cpu > 0) &&
+          (!rt.lora_ffn_gate.empty() || !rt.lora_ffn_up.empty() || !rt.lora_ffn_down.empty())) {
+        vx::fail("HybridDenseEngine: layer {} has FFN LoRA adapters (ffn_gate/up/down) on a CPU/DMA-offloaded FFN "
+                 "(n_vram={}, n_dma={}, n_cpu={}); FFN LoRA requires 100% Full-VRAM FFN residency "
+                 "(use a lower quantization tier, reduce --ctx/--max-slots, or use TP=2)",
+                 l, rt.n_vram, rt.n_dma, rt.n_cpu);
       }
       rt.rb_gu = lw.ffn_gate.row_bytes();
       const size_t full_down_rb = lw.ffn_down.row_bytes();
@@ -2489,6 +2512,7 @@ struct HybridDenseEngine::Impl {
       key.want_top20 = want_top20 ? 1 : 0;
       key.has_taps = allow_taps ? 1 : 0;
       key.vtq_gpu_embd = gpu_vtq_deq ? 1 : 0;
+      key.skip_lm_head = skip_lm_head ? 1 : 0;
 
       DecodeGraphEntry* entry = nullptr;
       for (auto& g : decode_graphs) {
@@ -2651,14 +2675,18 @@ int HybridDenseEngine::kv_format() const { return tp2_impl_ ? tp2_impl_->kv_form
 KvPoolStats HybridDenseEngine::kv_pool_stats() const {
   return tp2_impl_ ? tp2_impl_->kv_pool_stats() : impl_->kv_pool.stats();
 }
+int HybridDenseEngine::kv_pool_available_blocks() const {
+  return tp2_impl_ ? tp2_impl_->kv_pool_available_blocks() : impl_->kv_pool.available_blocks();
+}
 const model::DenseModelSpec& HybridDenseEngine::spec() const { return tp2_impl_ ? tp2_impl_->spec() : impl_->spec; }
 const plan::SplitPlan& HybridDenseEngine::split_plan() const { return tp2_impl_ ? tp2_impl_->split_plan() : impl_->plan; }
 const EngineStats& HybridDenseEngine::stats() const { return tp2_impl_ ? tp2_impl_->stats() : impl_->stats; }
 
 int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                                    float* last_logits_out,
-                                   std::span<const MultimodalEmbedSpan> mm_spans) {
-  return prefill_slot(0, prompt_tokens, last_logits_out, mm_spans);
+                                   std::span<const MultimodalEmbedSpan> mm_spans,
+                                   std::span<const uint64_t> block_mm_tags) {
+  return prefill_slot(0, prompt_tokens, last_logits_out, mm_spans, block_mm_tags);
 }
 
 int32_t HybridDenseEngine::prefill_slot(int slot_id,

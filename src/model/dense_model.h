@@ -128,6 +128,7 @@ struct DenseModelSpec {
   uint64_t bytes_head = 0;
   uint64_t bytes_norms = 0;
   uint64_t bytes_ple_ram = 0;
+  uint64_t bytes_ple_vram = 0;  // FP32 GPU bytes for PLE model_proj, proj_norm, and per-layer inp_gate/proj/post_norm
   uint64_t bytes_attn_total = 0;
   uint64_t bytes_ffn_total = 0;
   std::vector<uint64_t> layer_attn_bytes;

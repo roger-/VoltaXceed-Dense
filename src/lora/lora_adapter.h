@@ -46,6 +46,9 @@ struct LoraAdapterStack {
   int max_rank = 0;
 
   bool empty() const { return total_pairs == 0; }
+
+  // Estimates per-GPU FP32 VRAM bytes for all loaded LoRA A/B weights plus activation scratch (`d_lora_tmp`).
+  uint64_t estimate_vram_bytes(int tp_world = 1, int max_batch_tokens = 512) const;
 };
 
 // Parses `"<path.gguf>"` or `"<path.gguf>:<scale>"` (Windows drive-letter safe!).

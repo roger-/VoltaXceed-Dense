@@ -1190,7 +1190,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
       }
     }
   }
-  int32_t cur_tok = target.prefill(pf_span, need_host_logits ? first_logits.data() : nullptr, pf_mm_spans);
+  int32_t cur_tok = target.prefill(pf_span, need_host_logits ? first_logits.data() : nullptr, pf_mm_spans,
+                                   cfg.block_mm_tags);
   if (has_penalties_or_bias) {
     apply_penalties_with_maps(first_logits.data(), V, sampling, seen_all_tokens, gen_token_counts, {});
     if (greedy && !has_grammar) cur_tok = argmax_logits(first_logits.data(), V);

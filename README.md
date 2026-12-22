@@ -143,7 +143,7 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --devices auto --ctx 4096 --max-tokens 256 --kv-q8 --concurrency 8 \
-  --prompt-file prompts/code_c16.json
+  --prompt "Write a fast binary search in Python with unit tests."
 
 # 6. Production OpenAI-compatible HTTP/1.1 Keep-Alive + SSE server + Web Playground (http://localhost:8080)
 #    Supports topology auto-planner (--devices auto, --max-slots auto|1..32, --dflash-slots auto|off|1..16),

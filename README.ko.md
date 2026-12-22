@@ -144,7 +144,7 @@ python3 tools/vtq128/convert_hf_muse_glimmer_mmproj_vtq.py \
   --model ./vtq_models/muse_glimmer_1_5_30b_vtq_t4.gguf \
   --drafter ./vtq_models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --devices auto --ctx 4096 --max-tokens 256 --kv-q8 --concurrency 8 \
-  --prompt-file prompts/code_c16.json
+  --prompt "파이썬으로 이진 탐색 함수와 단위 테스트를 작성해 주세요."
 
 # 6. 상용 OpenAI 호환 HTTP/1.1 Keep-Alive + SSE 서버 + 웹 플레이그라운드 (http://localhost:8080)
 #    GPU 토폴로지 자동 플래너(--devices auto, --max-slots auto|1..32, --dflash-slots auto|off|1..16),
