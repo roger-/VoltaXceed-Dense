@@ -1166,9 +1166,14 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
       if (cand == 1) { tp_plan.max_slots = 1; break; }
       PlanOptions oc = o1;
       oc.max_slots = cand;
+      if (has_dflash && requested_dflash_slots > 0 && dflash_kv_per_slot_bytes > 0) {
+        const int df_c = std::clamp(requested_dflash_slots, 1, std::min(cand, 16));
+        oc.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(df_c) * dflash_kv_per_slot_bytes;
+      }
       try {
         const auto spc = build_split_plan(model, hw, oc);
-        if (spc.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3) {
+        if (spc.ffn_vram_ratio >= sp1.ffn_vram_ratio - 1e-3 &&
+            (oc.drafter_vram_bytes == 0 || spc.drafter_vram_bytes >= oc.drafter_vram_bytes)) {
           tp_plan.max_slots = cand;
           break;
         }

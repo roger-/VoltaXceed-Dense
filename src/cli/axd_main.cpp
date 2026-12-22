@@ -268,7 +268,8 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
                                                    const std::string& drafter_arg,
                                                    int max_ctx,
                                                    axd::engine::TpLinkMode tp_link_mode,
-                                                   uint64_t lora_vram_tp2 = 0) {
+                                                   uint64_t lora_vram_tp2 = 0,
+                                                   int req_dflash_slots = 1) {
   ResolvedGpuTopology out;
   if (req_devices.size() == 1 || req_devices.size() == 2) {
     out.devices = req_devices;
@@ -371,16 +372,17 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   }
 
   // Estimate companion drafter VRAM for TP=1 vs TP=2 without loading weights into GPU yet
-  // (using the exact same single-source reservation & DFlash sharding rules as `prepare_companion_drafter()`):
+  // (using the exact same single-source reservation, explicit DFlash slot count & sharding rules as `prepare_companion_drafter()`):
   uint64_t df_vram_tp1 = 0, df_vram_tp2 = 0;
   auto drafter_kind = axd::plan::DrafterTopologyKind::None;
+  const int eff_df_slots = std::clamp(req_dflash_slots, 1, 16);
   if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
     try {
       auto dmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg));
       if (axd::spec::is_dflash_gguf(dmf)) {
         const bool can_shard = !is_dflash_tp1_forced() && axd::spec::can_shard_dflash_tp2(dmf);
-        df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 1, 1);
-        df_vram_tp2 = can_shard ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 2, 1) : df_vram_tp1;
+        df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 1, eff_df_slots);
+        df_vram_tp2 = can_shard ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 2, eff_df_slots) : df_vram_tp1;
         drafter_kind = can_shard ? axd::plan::DrafterTopologyKind::DFlashTp2
                                  : axd::plan::DrafterTopologyKind::DFlashTp1;
       } else {
@@ -1607,10 +1609,14 @@ int cmd_run(int argc, char** argv) {
   base_popts.lora_vram_bytes = lora_vram_tp1;
   base_popts.vram_margin_mb_override = vram_margin_mb;
   base_popts.cpu_geglu_skip_ratio = geglu_skip;
-  base_popts.max_slots = std::max(1, concurrency);
+  const int req_slots_run = (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency;
+  const int eff_req_slots_run = (concurrency > 1 || max_slots_req > 0) ? std::clamp(req_slots_run, 1, 32) : 1;
+  const int eff_req_dflash_slots_run =
+      (concurrency > 1 && dflash_slots_req > 0) ? std::clamp(dflash_slots_req, 1, std::min(eff_req_slots_run, 16)) : 1;
+  base_popts.max_slots = eff_req_slots_run;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2);
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_run);
   devices = gtopo.devices;
   const auto& pr = gtopo.pr;
   const auto& hw = gtopo.hw;
@@ -1652,7 +1658,6 @@ int cmd_run(int argc, char** argv) {
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
   popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
 
-  const int req_slots_run = (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency;
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts,
       (concurrency > 1 || max_slots_req > 0) ? req_slots_run : 1,
@@ -2594,10 +2599,16 @@ int cmd_serve(int argc, char** argv) {
   base_popts.lora_vram_bytes = lora_vram_tp1;
   base_popts.vram_margin_mb_override = vram_margin_mb;
   base_popts.cpu_geglu_skip_ratio = geglu_skip;
-  base_popts.max_slots = (max_slots_req > 0) ? max_slots_req : 1;
+  const int eff_req_slots_srv = (max_slots_req > 0) ? std::clamp(max_slots_req, 1, 32) : 1;
+  // When `--max-slots` is explicit, align auto GPU selection with the exact explicit `--dflash-slots` count!
+  // When `--max-slots` is `auto` (0), evaluate the 1-slot minimum baseline and let `build_serving_topology_plan`
+  // expand `max_slots` only as high as Target KV + `min(cand, dflash_slots_req)` DFlash KV fit together.
+  const int eff_req_dflash_slots_srv =
+      (max_slots_req > 0 && dflash_slots_req > 0) ? std::clamp(dflash_slots_req, 1, std::min(eff_req_slots_srv, 16)) : 1;
+  base_popts.max_slots = eff_req_slots_srv;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2);
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_srv);
   devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;

@@ -1802,7 +1802,7 @@ void test_specinfer_multibranch_unbiasedness() {
     std::vector<int32_t> acc_mc;
     for (int tr = 0; tr < n_trials; ++tr) {
       const int32_t x0 = (u01(rng) < 0.6) ? 0 : 1;
-      const int32_t x1 = (u01(rng) < (0.26 / 0.28)) ? 2 : (3 + static_cast<int32_t>(rng() % 13));
+      const int32_t x1 = (u01(rng) < (0.26 / 0.28)) ? 2 : s_ids[V16 + 1 + static_cast<size_t>(rng() % 15)];
 
       axd::engine::TreeWindow tw;
       tw.tokens = {0};
@@ -2666,6 +2666,66 @@ void test_gpu_topology_and_batched_spec_planner() {
         axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
     AXD_EXPECT(sel_downgraded.tp_world == 1 && !sel_downgraded.tp_p2p,
                "Live P2P downgrade re-evaluation rejects infeasible unsharded DFlash TP=2 and falls back to 1-GPU");
+
+    // Case D (PR #5 R2 P1 regression): 3-GPU asymmetric host (32G/16G/16G) with explicit `--max-slots 4 --dflash-slots 4`:
+    //   - GPU 0 & 1 have peer access without native atomic (`p2p_atomic=false` -> Auto treats as Host-LL8).
+    //   - GPU 1 & 2 have identical 16G total capacity (symmetry bonus), but GPU 2 only fits 1-slot DFlash and NOT 4-slot DFlash!
+    //   - Passing explicit 4-slot DFlash VRAM (`df_4slots`) rejects `{1, 2}` and selects `{0, 1}` so final `build_split_plan` succeeds!
+    axd::plan::PlanOptions po4 = po;
+    po4.max_context = 4096;
+    po4.max_slots = 4;
+    po4.tp_world = 2;
+    po4.tp_keep_full_head_on_rank0 = true;
+    const uint64_t df_base_4k = 1400 * kMiB;
+    const uint64_t df_kv_slot = 81 * kMiB;
+    const uint64_t df_1slot = df_base_4k + df_kv_slot;
+    const uint64_t df_4slot = df_base_4k + 4ull * df_kv_slot;
+    po4.drafter_vram_bytes = df_1slot;
+    const auto sp_4m_1df = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
+    po4.drafter_vram_bytes = df_4slot;
+    const auto sp_4m_4df = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
+    const uint64_t g2_free = sp_4m_1df.total_vram_used_bytes + 80 * kMiB + margin;  // Fits 1-slot, FAILS 4-slot!
+    const uint64_t g1_free = sp_4m_4df.total_vram_used_bytes + 120 * kMiB + margin; // Fits 4-slot!
+    const uint64_t g0_free = g1_free + 90 * kMiB;
+    AXD_EXPECT(g2_free < sp_4m_4df.total_vram_used_bytes + margin,
+               "GPU 2 sits strictly between 1-slot and 4-slot DFlash TP=2 requirement");
+    std::vector<axd::plan::GpuCandidate> gpus3 = {
+        {0, "Tesla V100-PCIE-32GB", 7, 0, 80, 32 * kGiB, g0_free, 810.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, g1_free, 830.0, false},
+        {2, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, g2_free, 830.0, false},
+    };
+    std::vector<axd::plan::GpuPairLink> links3 = {
+        {0, 1, true, false, false, 0, 16.0, vx::probe::PairTopo::Node},
+        {0, 2, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+        {1, 2, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
+    };
+    axd::plan::PlanOptions base4 = po;
+    base4.max_context = 4096;
+    base4.max_slots = 4;
+    const auto sel_4df = axd::plan::select_optimal_gpu_topology(
+        muse_vtq4, gpus3, links3, base4, df_4slot, df_4slot / 2, true, 0,
+        axd::plan::DrafterTopologyKind::DFlashTp2, /*tp_link_force_p2p=*/false);
+    AXD_EXPECT(sel_4df.tp_world == 2 && sel_4df.devices.size() == 2 &&
+                   sel_4df.devices[0] == 0 && sel_4df.devices[1] == 1,
+               "Explicit 4-slot DFlash VRAM rejects tight {1,2} symmetry pair and picks feasible {0,1}");
+
+    // Case E: `build_serving_topology_plan` with `--max-slots auto` + explicit `--dflash-slots 8` accounts for
+    // explicit DFlash KV slots during `max_slots` auto-expansion so final `build_split_plan` never fails!
+    axd::plan::HardwareEnvelope tight_env = axd::plan::make_preset_card("v100-16g");
+    tight_env.vram_free_bytes = g1_free;
+    axd::plan::PlanOptions srv_base = base4;
+    srv_base.tp_world = 2;
+    srv_base.tp_keep_full_head_on_rank0 = true;
+    srv_base.max_slots = 1;
+    const auto srv_auto = axd::plan::build_serving_topology_plan(
+        muse_vtq4, tight_env, srv_base, /*requested_max_slots=*/0, /*requested_dflash_slots=*/8,
+        /*has_dflash=*/true, df_base_4k, df_kv_slot, /*tp_p2p_active=*/false);
+    axd::plan::PlanOptions final_po = srv_base;
+    final_po.max_slots = srv_auto.max_slots;
+    final_po.drafter_vram_bytes = df_base_4k + static_cast<uint64_t>(std::max(1, srv_auto.dflash_slots)) * df_kv_slot;
+    const auto sp_final = axd::plan::build_split_plan(muse_vtq4, tight_env, final_po);
+    AXD_EXPECT(sp_final.ffn_vram_ratio >= 0.999,
+               "Auto max_slots with explicit dflash_slots always yields a feasible final build_split_plan");
   }
 
   std::printf(" [PASS] GPU Topology Auto-Selector, ServingTopologyPlan & PagedKvPool Spec-Truncate\n");

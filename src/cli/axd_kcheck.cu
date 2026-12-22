@@ -2127,12 +2127,12 @@ int run_gpu_kcheck(int device, int tp_peer_device, engine::TpLinkMode tp_link_mo
     std::printf(" [%s] Fast FlashAttn d=128/256/512 + Bit-Exact Fused VTQ 2x64 FWHT (Tree+Batch, FP16/INT8/Q4): err=%.2e, fuse_mm=%d, sent=%d\n",
                 ok_attn_fuse ? "PASS" : "FAIL", worst_attn_err, fused_bit_mismatches, sentinel_corrupts);
 
-    // 13c) Multi-Wave & High-Watermark `VoltaSplitKScratch` (`N = 5120/8192` active S=4/S=2 Split-K + `N = 25600/28672` bounds)
+    // 13c) Multi-Wave & High-Watermark `VoltaSplitKScratch` (`N = 5120` active S=2 Split-K + `N = 8192/25600/28672` S=1 bounds)
     {
       bool ok_hi_sk = true;
       double min_cos_hi = 1.0;
       double max_invar_hi = 0.0;
-      const int K_hi = 3072;  // nb=24, nb_split=3 -> exercises S=4/S32=2 (N=5120), S=2 (N=8192), and S=1 bounds (N=25600/28672)!
+      const int K_hi = 3072;  // nb=24, nb_split=3 -> exercises S=2 (N=5120) and S=1 bounds (N=8192/25600/28672) on 80-SM V100 sk_mode=0!
       const int M_hi = 24;
       const uint32_t tp_hi = vx::quant::vtq::kVTQ_T4;
       const size_t rb_hi = vx::quant::row_bytes(tp_hi, K_hi);
