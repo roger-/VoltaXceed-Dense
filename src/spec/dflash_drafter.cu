@@ -2550,7 +2550,10 @@ struct DFlashDrafter::Impl {
       target.dequant_token_embedding(
           rq.root_token, h_root_embd_pin + static_cast<size_t>(b) * static_cast<size_t>(spec.n_embd), eff_embd_scale);
 
-      const uint32_t user_bidir = (((1u << q_len) - 1u) << M_total);
+      const auto low_bits_mask = [](int n) noexcept -> uint32_t {
+        return (n <= 0) ? 0u : ((n >= 32) ? 0xFFFFFFFFu : ((1u << n) - 1u));
+      };
+      const uint32_t user_bidir = (low_bits_mask(q_len) << M_total);
       h_batch_sel_pin[b] = DFlashBatchSelItem{n_draft_total, q_len - 1, rq.root_token, rq.temperature, rq.rng_seed};
       if (rq.temperature > 0.0f) any_stochastic = true;
 
@@ -2603,7 +2606,9 @@ struct DFlashDrafter::Impl {
       for (int row = 0; row < M_total; ++row) {
         const int bs = h_batch_block_starts_pin[row];
         const int local_j = row - bs;
-        const uint32_t cm = (((1u << (local_j + 1)) - 1u) << bs);
+        const int bits = local_j + 1;
+        const uint32_t lo_m = (bits >= 32) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+        const uint32_t cm = (lo_m << bs);
         h_row_idx_pin[row] = static_cast<int32_t>(cm);
       }
       AXD_DF_CK(cudaMemcpyAsync(d_row_idx, h_row_idx_pin, static_cast<size_t>(M_total) * sizeof(int32_t),
@@ -3048,7 +3053,23 @@ struct DFlashDrafter::Tp2Impl {
   bool ll16_fp32 = false;
   int common_sm_count = 80;
   uint32_t df_epoch = 0;
+  int ingest_ll16_sync_cursor = 0;  // Cycles through {1, 2, 3} (disjoint from propose layer-0 slot 0!)
   size_t ll16_slot_stride_u4 = 0;
+
+  void reset_all_slots_state() noexcept {
+    committed_len = 0;
+    max_committed_since_reset = 0;
+    max_written_end_since_reset = 0;
+    std::fill(slot_committed_len.begin(), slot_committed_len.end(), 0);
+    std::fill(slot_max_committed.begin(), slot_max_committed.end(), 0);
+    std::fill(slot_max_written_end.begin(), slot_max_written_end.end(), 0);
+  }
+
+  int next_ingest_ll16_sync_id() noexcept {
+    const int sid = 1 + (ingest_ll16_sync_cursor % 3);  // Strictly in {1, 2, 3} -> never aliases propose slot 0
+    ingest_ll16_sync_cursor = (ingest_ll16_sync_cursor + 1) % 3;
+    return sid;
+  }
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
@@ -3539,8 +3560,7 @@ struct DFlashDrafter::Tp2Impl {
       if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
       rs.row_idx_event_pending = false;
     });
-    committed_len = 0;
-    max_committed_since_reset = 0;
+    reset_all_slots_state();
     vx::fail("DFlashDrafter(TP=2)::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); "
              "inboxes, graphs, and drafter KV reset",
              caller, t0, t1);
@@ -3574,6 +3594,7 @@ struct DFlashDrafter::Tp2Impl {
                          const int32_t* h_indices_or_null,
                          int row_offset, int start_pos, int chunk,
                          uint32_t ep,
+                         int ll16_sync_id,
                          int slot_id = 0,
                          const int32_t* h_slots_opt = nullptr,
                          const int32_t* h_pos_opt = nullptr) {
@@ -3619,7 +3640,7 @@ struct DFlashDrafter::Tp2Impl {
     linear_proj(r, rs.w_fc, rs.d_tap_f32, chunk, rs.d_fc_out);
 
     if (use_ll16) {
-      allreduce_ll16(r, rs.d_fc_out, nullptr, chunk, rs.d_ingest_epoch, /*sync_id=*/0);
+      allreduce_ll16(r, rs.d_fc_out, nullptr, chunk, rs.d_ingest_epoch, ll16_sync_id);
     } else {
       const size_t bytes = static_cast<size_t>(chunk) * static_cast<size_t>(spec.n_embd) * sizeof(float);
       if (pr.bulk_rx_busy) {
@@ -3688,8 +3709,9 @@ struct DFlashDrafter::Tp2Impl {
     for (int off = 0; off < num_tokens; off += safe_cap) {
       const int chunk = std::min(safe_cap, num_tokens - off);
       const uint32_t ep = next_epoch();
+      const int ll16_sid = (chunk <= engine::kMaxSpecWindow) ? next_ingest_ll16_sync_id() : 1;
       exec->run_both([&](int r) {
-        ingest_chunk_rank(r, taps_r[r], nullptr, off, start_pos + off, chunk, ep, slot_id);
+        ingest_chunk_rank(r, taps_r[r], nullptr, off, start_pos + off, chunk, ep, ll16_sid, slot_id);
       });
     }
     sync_stream_and_check_timeout("ingest_contiguous_taps_slot");
@@ -3723,8 +3745,9 @@ struct DFlashDrafter::Tp2Impl {
     for (int off = 0; off < total; off += safe_cap) {
       const int chunk = std::min(safe_cap, total - off);
       const uint32_t ep = next_epoch();
+      const int ll16_sid = (chunk <= engine::kMaxSpecWindow) ? next_ingest_ll16_sync_id() : 1;
       exec->run_both([&](int r) {
-        ingest_chunk_rank(r, taps_r[r], row_indices.data() + off, 0, start_pos + off, chunk, ep, 0);
+        ingest_chunk_rank(r, taps_r[r], row_indices.data() + off, 0, start_pos + off, chunk, ep, ll16_sid, 0);
       });
     }
     if (sync_after) sync_stream_and_check_timeout("ingest_indexed_taps");
@@ -3758,8 +3781,9 @@ struct DFlashDrafter::Tp2Impl {
     for (const auto& [beg, end] : safe_chunks) {
       const int chunk = end - beg;
       const uint32_t ep = next_epoch();
+      const int ll16_sid = (chunk <= engine::kMaxSpecWindow) ? next_ingest_ll16_sync_id() : 1;
       exec->run_both([&](int r) {
-        ingest_chunk_rank(r, taps_r[r], row_idx.data() + beg, 0, 0, chunk, ep, 0,
+        ingest_chunk_rank(r, taps_r[r], row_idx.data() + beg, 0, 0, chunk, ep, ll16_sid, 0,
                           slot_arr.data() + beg, pos_arr.data() + beg);
       });
     }
@@ -4384,7 +4408,10 @@ struct DFlashDrafter::Tp2Impl {
           rk[0].h_root_embd_pin + static_cast<size_t>(b) * static_cast<size_t>(spec.n_embd),
           eff_embd_scale);
 
-      const uint32_t user_bidir = (((1u << q_len) - 1u) << M_total);
+      const auto low_bits_mask = [](int n) noexcept -> uint32_t {
+        return (n <= 0) ? 0u : ((n >= 32) ? 0xFFFFFFFFu : ((1u << n) - 1u));
+      };
+      const uint32_t user_bidir = (low_bits_mask(q_len) << M_total);
       if (rk[0].h_batch_sel_pin) {
         rk[0].h_batch_sel_pin[b] =
             DFlashBatchSelItem{n_draft_total, q_len - 1, rq.root_token, rq.temperature, rq.rng_seed};
@@ -4396,7 +4423,7 @@ struct DFlashDrafter::Tp2Impl {
         h_pos[row] = start + j;
         h_swa[row] = df_ring_wrap(start + j, swa_ring);
         h_bidir[row] = user_bidir;
-        h_causal[row] = static_cast<int32_t>((((1u << (j + 1)) - 1u) << M_total));
+        h_causal[row] = static_cast<int32_t>(low_bits_mask(j + 1) << M_total);
         h_slots[row] = rq.slot_id;
         h_pref[row] = start;
         h_bstart[row] = M_total;
@@ -4853,6 +4880,10 @@ void DFlashDrafter::reset_kv_slot(int slot_id) {
 }
 
 void DFlashDrafter::reset_all_kv() {
+  if (tp2_impl_) {
+    tp2_impl_->reset_all_slots_state();
+    return;
+  }
   const int ns = max_slots();
   for (int s = 0; s < ns; ++s) reset_kv_slot(s);
 }

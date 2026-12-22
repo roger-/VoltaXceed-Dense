@@ -1642,7 +1642,7 @@ struct HybridDenseEngine::Tp2Impl::State {
             post_w, post_eps, layer_scalar,
             do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
             xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
-            d_tap_bf16_opt, tap_slot, num_taps);
+            d_tap_bf16_opt, tap_slot, num_taps, cplan.row_ctas);
       } else {
         kern::tp2::launch_tp2_ll16_allreduce_fused_norm_rot128(
             rs.compute_stream, d_sub, rs.d_x, M, D,

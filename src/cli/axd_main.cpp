@@ -2001,6 +2001,7 @@ int cmd_run(int argc, char** argv) {
             const auto& p_tags = batch_block_mm_tags[static_cast<size_t>(s)];
             br.total_prompt_toks += static_cast<int>(p.size());
             int shared = 0;
+            bool df_prefix_ok = true;
             if (s > 0 && p.size() > 1) {
               int lcp0 = 0;
               const size_t mlen = std::min(p.size() - 1, batch_prompts[0].size());
@@ -2014,8 +2015,15 @@ int cmd_run(int argc, char** argv) {
               }
               shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, lcp0 > 0 ? 0 : -1, lcp0);
               br.total_reused_toks += shared;
-              if (shared > 0 && dflash_eng && s < df_max_slots && dflash_eng->committed_len_slot(0) >= shared) {
-                dflash_eng->copy_kv_prefix_slot(s, 0, shared);
+              if (shared > 0 && dflash_eng && s < df_max_slots) {
+                const int first_draft_pos = static_cast<int>(p.size());
+                if (dflash_eng->committed_len_slot(0) >= shared &&
+                    dflash_eng->copy_kv_prefix_slot(s, 0, shared, first_draft_pos)) {
+                  df_prefix_ok = true;
+                } else {
+                  dflash_eng->reset_kv_slot(s);
+                  df_prefix_ok = false;
+                }
               }
             }
             const auto pf_sub = std::span<const int32_t>(p).subspan(static_cast<size_t>(shared));
@@ -2027,7 +2035,8 @@ int cmd_run(int argc, char** argv) {
                   row_l, V, sp, p, {}, grammar.get(), grammar ? &g_states[static_cast<size_t>(s)] : nullptr,
                   rngs[static_cast<size_t>(s)], probs_scratch);
             }
-            if (dflash_eng && s < df_max_slots && dflash_eng->committed_len_slot(s) == target_eng.seq_len_slot(s)) {
+            if (df_prefix_ok && dflash_eng && s < df_max_slots &&
+                dflash_eng->committed_len_slot(s) == target_eng.seq_len_slot(s)) {
               df_synced[static_cast<size_t>(s)] = 1;
             }
             gen_toks[static_cast<size_t>(s)].push_back(t0);
