@@ -29,19 +29,29 @@ inline constexpr int kMaxBatchSlots = kMaxSpecWindow;  // Up to 32 concurrent KV
 inline constexpr int kPrefillChunkSize = 512;
 
 enum class TpLinkMode : int {
-  Auto = 0,  // Prefer NVLink/P2P, fall back to mapped host LL8 if unavailable
-  P2P = 1,   // Require NVLink/P2P; fail closed if CUDA peer access cannot be enabled
-  Host = 2,  // Force mapped host LL8 (for ablation / non-P2P testing)
+  Auto = 0,     // Prefer NVLink TORQ > PCIe P2P LL8 (PIX/native) > mapped host LL8
+  P2P = 1,      // Require CUDA P2P (NVLink TORQ or PCIe P2P LL8); fail closed if unavailable
+  Host = 2,     // Force mapped host LL8 (for ablation / non-P2P testing)
+  PcieP2P = 3,  // Require direct CUDA P2P using tear-free PCIe LL8 transport
 };
 
-// Probes and enables bidirectional CUDA P2P access between `dev0` and `dev1` according to `link_mode`.
-// Returns true iff bidirectional CUDA P2P access is active; fails closed via vx::fail() if
-// `link_mode == TpLinkMode::P2P` and peer access cannot be enabled.
+enum class TpCommTransport : int {
+  HostMailboxLl8 = 0,
+  PcieP2pLl8 = 1,
+  NvLinkTorq = 2,
+};
+
+// Probes and enables all-pairs bidirectional CUDA P2P across `devices` (`W in {2, 4}`) according to `link_mode`.
+// Returns true iff all-pairs P2P (`NvLinkTorq` or `PcieP2pLl8`) is active; fails closed via vx::fail() if
+// `link_mode` requires P2P (`P2P` or `PcieP2P`) and peer access cannot be enabled/verified.
+bool prepare_tp_p2p(std::span<const int> devices,
+                    TpLinkMode link_mode,
+                    TpCommTransport* out_transport = nullptr);
 bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode);
 
 struct EngineConfig {
   int device = 0;
-  std::vector<int> tp_devices;  // Empty or size 1 -> single GPU (`device`); size 2 -> 2-GPU NVLink/P2P TP=2
+  std::vector<int> tp_devices;  // Empty or size 1 -> single GPU (`device`); size 2 or 4 -> TP=2 / TP=4
   TpLinkMode tp_link_mode = TpLinkMode::Auto;
   bool tp_force_host_link = false;        // Legacy alias for `TpLinkMode::Host` (merged with `tp_link_mode`)
   bool keep_full_head_on_rank0 = false;   // Keep full [0, n_vocab) LM head on rank 0 for single-GPU DFlash sharing
@@ -143,8 +153,10 @@ class HybridDenseEngine {
   bool can_reuse_kv_prefix_slot(int slot_id, int prefix_len) const;
   int device_id() const;
   int tp_peer_device() const;
+  int tp_device(int rank) const;
   int tp_world() const;
   bool tp_p2p_active() const;
+  TpCommTransport tp_transport() const;
   DualRankExecutor* tp2_executor() const;
   int max_slots() const;
   int seq_len() const;

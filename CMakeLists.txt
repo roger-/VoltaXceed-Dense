@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(VoltaXceedDense VERSION 0.1.3 LANGUAGES CXX)
+project(VoltaXceedDense VERSION 0.1.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,7 +38,7 @@ else()
   endif()
 endif()
 
-set(_VXD_BUILD_ID "0.1.3-sm70")
+set(_VXD_BUILD_ID "0.1.6-sm70")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_VXD_BUILD_ID}\""

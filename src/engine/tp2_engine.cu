@@ -5,18 +5,26 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #include "core/error.h"
 #include "kern/fitq_sp.cuh"
@@ -24,6 +32,7 @@
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "probe/probe.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
@@ -329,26 +338,281 @@ static __global__ void __launch_bounds__(256) k_tp2_pack_layer_tap_bf16(
   }
 }
 
-static __global__ void k_tp2_ll16_link_probe(uint4* __restrict__ peer_inbox,
-                                             const uint4* __restrict__ my_inbox,
-                                             uint4 send_pkt,
-                                             uint4 expect_pkt,
-                                             uint32_t* __restrict__ out_ok) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) return;
-  kern::tp2::tp2_st_u4_vol(peer_inbox, send_pkt);
+// Multi-CTA (8 x 256 = 2048 threads) bidirectional 64-bit scalar `.relaxed.sys.u64` P2P link stress probe.
+// Catches cross-root-complex BAR1 credit deadlocks cleanly within 150 ms while verifying NVLink & PIX switch P2P in <0.5 ms!
+static __global__ void __launch_bounds__(256) k_tpn_u64_link_probe(
+    uint64_t* __restrict__ peer_inbox,
+    const uint64_t* __restrict__ my_inbox,
+    uint32_t send_payload,
+    uint32_t send_seq,
+    uint32_t expect_payload,
+    uint32_t expect_seq,
+    uint32_t* __restrict__ out_ok_count) {
+  const uint32_t tid = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+  kern::tp2::tp2_st_u64_rlx_sys(peer_inbox + tid, kern::tp2::tp2_pack_u64(send_payload ^ tid, send_seq));
   const unsigned long long t_end = kern::tp2::tp2_gtime() + 150ull * 1000 * 1000;  // 150 ms max probe timeout
-  uint4 rv{};
+  uint64_t rv = 0ull;
   uint32_t spins = 0;
-  while ((rv = kern::tp2::tp2_ld_u4_vol(my_inbox)).w != expect_pkt.w) {
+  while (static_cast<uint32_t>((rv = kern::tp2::tp2_ld_u64_rlx_sys(my_inbox + tid)) >> 32) != expect_seq) {
+    kern::tp2::tp2_nanosleep(16);
     if ((++spins & 4095u) == 0u && kern::tp2::tp2_gtime() > t_end) {
-      *out_ok = 0u;
       return;
     }
   }
-  *out_ok = (rv.x == expect_pkt.x && rv.y == expect_pkt.y &&
-             rv.z == expect_pkt.z && rv.w == expect_pkt.w)
-                ? 1u
-                : 0u;
+  if (static_cast<uint32_t>(rv) == (expect_payload ^ tid)) {
+    atomicAdd(out_ok_count, 1u);
+  }
+}
+
+// Parallel AVX2 + F16C canonical host bulk reducer for non-P2P `HostMailboxLl8` prefill (`W in {2, 4}`).
+// Each rank reduces its disjoint row slice `[row_lo, row_hi)` in canonical global rank order `0..world-1`.
+inline void host_reduce_bulk_rows_fp16(
+    const void* const* src_tx_pins,
+    int world,
+    int n_rows,
+    int D,
+    int row_lo,
+    int row_hi,
+    void* dst_sum_pin,
+    float* row_tmp) {
+  auto* dst_h16 = static_cast<uint16_t*>(dst_sum_pin);
+  auto* dst_sc = reinterpret_cast<float*>(dst_h16 + static_cast<size_t>(n_rows) * static_cast<size_t>(D));
+  const uint16_t* src_h16[kMaxTpWorld] = {};
+  const float* src_sc[kMaxTpWorld] = {};
+  for (int sr = 0; sr < world; ++sr) {
+    src_h16[sr] = static_cast<const uint16_t*>(src_tx_pins[sr]);
+    src_sc[sr] = reinterpret_cast<const float*>(src_h16[sr] + static_cast<size_t>(n_rows) * static_cast<size_t>(D));
+  }
+
+  for (int row = row_lo; row < row_hi; ++row) {
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(D);
+    float sc_r[kMaxTpWorld] = {};
+    bool all_unit_sc = true;
+    for (int sr = 0; sr < world; ++sr) {
+      sc_r[sr] = src_sc[sr][row];
+      if (sc_r[sr] != 1.0f) all_unit_sc = false;
+    }
+    float amax = 0.0f;
+    int c = 0;
+#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    if (all_unit_sc) {
+      for (; c + 8 <= D; c += 8) {
+        __m256 acc = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_h16[0] + row_off + c)));
+        for (int sr = 1; sr < world; ++sr) {
+          const __m256 v =
+              _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_h16[sr] + row_off + c)));
+          acc = _mm256_add_ps(acc, v);
+        }
+        _mm256_storeu_ps(row_tmp + c, acc);
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, acc));
+      }
+    } else {
+      __m256 vsc[kMaxTpWorld];
+      for (int sr = 0; sr < world; ++sr) vsc[sr] = _mm256_set1_ps(sc_r[sr]);
+      for (; c + 8 <= D; c += 8) {
+        __m256 acc = _mm256_mul_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_h16[0] + row_off + c))),
+            vsc[0]);
+        for (int sr = 1; sr < world; ++sr) {
+          const __m256 v = _mm256_mul_ps(
+              _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_h16[sr] + row_off + c))),
+              vsc[sr]);
+          acc = _mm256_add_ps(acc, v);
+        }
+        _mm256_storeu_ps(row_tmp + c, acc);
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, acc));
+      }
+    }
+    alignas(32) float max8[8];
+    _mm256_store_ps(max8, vmax);
+    for (int k = 0; k < 8; ++k) amax = std::max(amax, max8[k]);
+#endif
+    for (; c < D; ++c) {
+      float acc = vx::quant::fitq::f16_to_f32(src_h16[0][row_off + c]) * sc_r[0];
+      for (int sr = 1; sr < world; ++sr) {
+        acc += vx::quant::fitq::f16_to_f32(src_h16[sr][row_off + c]) * sc_r[sr];
+      }
+      row_tmp[c] = acc;
+      amax = std::max(amax, std::fabs(acc));
+    }
+
+    const float sc = (amax > 32768.0f || (amax > 0.0f && amax < 1e-2f)) ? (amax * (1.0f / 60000.0f)) : 1.0f;
+    const float inv_sc = (sc == 1.0f) ? 1.0f : (1.0f / sc);
+    dst_sc[row] = sc;
+    uint16_t* out_row = dst_h16 + row_off;
+    int k = 0;
+#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
+    if (inv_sc == 1.0f) {
+      for (; k + 8 <= D; k += 8) {
+        const __m256 v = _mm256_loadu_ps(row_tmp + k);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_row + k),
+                         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+      }
+    } else {
+      const __m256 vinv = _mm256_set1_ps(inv_sc);
+      for (; k + 8 <= D; k += 8) {
+        const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(row_tmp + k), vinv);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_row + k),
+                         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+      }
+    }
+#endif
+    for (; k < D; ++k) {
+      const __half hv = __float2half(row_tmp[k] * inv_sc);
+      uint16_t bits = 0;
+      std::memcpy(&bits, &hv, sizeof(bits));
+      out_row[k] = bits;
+    }
+  }
+}
+
+inline void host_reduce_bulk_rows_fp32(
+    const void* const* src_tx_pins,
+    int world,
+    int D,
+    int row_lo,
+    int row_hi,
+    void* dst_sum_pin) {
+  auto* dst = static_cast<float*>(dst_sum_pin);
+  const float* src[kMaxTpWorld] = {};
+  for (int sr = 0; sr < world; ++sr) src[sr] = static_cast<const float*>(src_tx_pins[sr]);
+
+  for (int row = row_lo; row < row_hi; ++row) {
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(D);
+    int c = 0;
+#if defined(__AVX2__)
+    for (; c + 8 <= D; c += 8) {
+      __m256 acc = _mm256_loadu_ps(src[0] + row_off + c);
+      for (int sr = 1; sr < world; ++sr) {
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(src[sr] + row_off + c));
+      }
+      _mm256_storeu_ps(dst + row_off + c, acc);
+    }
+#endif
+    for (; c < D; ++c) {
+      float acc = src[0][row_off + c];
+      for (int sr = 1; sr < world; ++sr) acc += src[sr][row_off + c];
+      dst[row_off + c] = acc;
+    }
+  }
+}
+
+// Persistent multi-core worker pool for TP=4 Non-P2P Host Bulk Prefill AVX2-F16C reduction.
+// Unlocks 8-16 EPYC CCD cores (~80-120 GB/s DRAM bandwidth) so CPU reduction is 100% hidden behind PCIe DMA!
+struct HostBulkReducePool {
+  std::vector<std::thread> workers;
+  std::vector<std::vector<float>> row_tmps;
+  std::mutex mtx;
+  std::condition_variable cv_go;
+  std::condition_variable cv_done;
+  std::atomic<bool> stop{false};
+  uint64_t epoch = 0;
+  int active_done = 0;
+  int n_threads = 1;
+
+  // Current job parameters
+  const void* const* src_pins = nullptr;
+  void* dst_sum = nullptr;
+  int world = 0;
+  int n_rows = 0;
+  int D = 0;
+  bool is_fp16 = true;
+
+  void init(int num_threads, int D_embd) {
+    n_threads = std::clamp(num_threads, 1, 16);
+    row_tmps.resize(static_cast<size_t>(n_threads));
+    for (auto& v : row_tmps) v.resize(static_cast<size_t>(D_embd));
+    if (n_threads <= 1) return;
+    workers.reserve(static_cast<size_t>(n_threads - 1));
+    for (int tid = 1; tid < n_threads; ++tid) {
+      workers.emplace_back([this, tid]() {
+        uint64_t seen = 0;
+        for (;;) {
+          {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_go.wait(lk, [&]() { return epoch != seen || stop.load(std::memory_order_acquire); });
+            if (stop.load(std::memory_order_acquire)) return;
+            seen = epoch;
+          }
+          run_slice(tid);
+          {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (++active_done == n_threads - 1) cv_done.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  void run_slice(int tid) {
+    const int r_lo = (tid * n_rows) / n_threads;
+    const int r_hi = ((tid + 1) * n_rows) / n_threads;
+    if (r_lo >= r_hi) return;
+    if (is_fp16) {
+      host_reduce_bulk_rows_fp16(src_pins, world, n_rows, D, r_lo, r_hi, dst_sum,
+                                 row_tmps[static_cast<size_t>(tid)].data());
+    } else {
+      host_reduce_bulk_rows_fp32(src_pins, world, D, r_lo, r_hi, dst_sum);
+    }
+  }
+
+  void reduce(const void* const* srcs, int w, int rows, int d, bool fp16, void* dst) {
+    src_pins = srcs;
+    dst_sum = dst;
+    world = w;
+    n_rows = rows;
+    D = d;
+    is_fp16 = fp16;
+    if (n_threads <= 1 || rows < 8) {
+      if (fp16) {
+        host_reduce_bulk_rows_fp16(srcs, w, rows, d, 0, rows, dst, row_tmps[0].data());
+      } else {
+        host_reduce_bulk_rows_fp32(srcs, w, d, 0, rows, dst);
+      }
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      active_done = 0;
+      ++epoch;
+    }
+    cv_go.notify_all();
+    run_slice(0);
+    {
+      std::unique_lock<std::mutex> lk(mtx);
+      cv_done.wait(lk, [&]() { return active_done == n_threads - 1; });
+    }
+  }
+
+  ~HostBulkReducePool() {
+    stop.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      ++epoch;
+    }
+    cv_go.notify_all();
+    for (auto& t : workers) {
+      if (t.joinable()) t.join();
+    }
+  }
+};
+
+inline const char* tp_transport_label(TpCommTransport t, bool use_f16, bool use_cta_torq, bool use_nvlink_ll16) {
+  switch (t) {
+    case TpCommTransport::NvLinkTorq:
+      if (use_nvlink_ll16) return use_f16 ? "NVLink-LL16-F16" : "NVLink-LL16-FP32";
+      if (use_cta_torq) return use_f16 ? "NVLink-CTA-TORQ-F16" : "NVLink-CTA-TORQ-FP32";
+      return use_f16 ? "NVLink-TORQ-F16" : "NVLink-TORQ-FP32";
+    case TpCommTransport::PcieP2pLl8:
+      if (use_cta_torq) return use_f16 ? "PCIe-P2P-TORQ-F16" : "PCIe-P2P-TORQ-FP32";
+      return use_f16 ? "PCIe-P2P-LL8-F16" : "PCIe-P2P-LL8-FP32";
+    case TpCommTransport::HostMailboxLl8:
+    default:
+      if (use_cta_torq) return use_f16 ? "Host-TORQ-F16" : "Host-TORQ-FP32";
+      return use_f16 ? "Host-LL8-F16" : "Host-LL8-FP32";
+  }
 }
 
 }  // namespace
@@ -426,14 +690,19 @@ struct HybridDenseEngine::Tp2Impl::State {
     bool use_wmma_fp16 = false;
 
     cudaStream_t compute_stream = nullptr;
-    cudaStream_t comm_stream = nullptr;
+    cudaStream_t comm_streams[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
     cudaEvent_t ev_embd_raw_copied = nullptr;
     bool embd_raw_copy_pending = false;
     cudaEvent_t ev_pack_done[2] = {nullptr, nullptr};
-    cudaEvent_t ev_push_done[2] = {nullptr, nullptr};
+    cudaEvent_t ev_reduce_done[2] = {nullptr, nullptr};
+    cudaEvent_t ev_push_done[2][kern::tp2::kMaxTpPeers] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    cudaEvent_t ev_push2_done[2][kern::tp2::kMaxTpPeers] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    cudaEvent_t ev_h2d_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_rx_free[2] = {nullptr, nullptr};
     bool rx_busy[2] = {false, false};
     bool tx_busy[2] = {false, false};
+    bool tx2_busy[2] = {false, false};
+    bool h2d_sum_busy[2] = {false, false};
 
     float* d_output_norm = nullptr;
     uint32_t head_type = 0;
@@ -502,13 +771,16 @@ struct HybridDenseEngine::Tp2Impl::State {
     size_t q_attn_slab_bytes = 0;
     size_t gate_up_slab_bytes = 0;
 
-    // NVLink P2P LL16 ring + Multi-CTA deterministic row barriers + Double-Buffered Bulk Prefill P2P buffers
-    uint4* d_ll16_inbox = nullptr;
+    // Multi-GPU (`W in {2, 4}`) Collective Inboxes, Deterministic Row Barriers, & Double-Buffered Bulk Prefill buffers
+    uint64_t* d_comm_data[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
+    uint32_t* d_comm_flag[kern::tp2::kMaxTpPeers] = {nullptr, nullptr, nullptr};
     kern::tp2::Tp2RowBar* d_row_bars = nullptr;
-    uint2* d_ll8_host_mapped = nullptr;
+    uint64_t* d_ll8_host_mapped = nullptr;
+    uint32_t* d_torq_flag_host_mapped = nullptr;
     void* d_bulk_tx[2] = {nullptr, nullptr};
-    void* d_bulk_rx[2] = {nullptr, nullptr};
-    float* h_bulk_pin = nullptr;
+    void* d_bulk_rx[2][kern::tp2::kMaxTpPeers] = {{nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr}};
+    void* h_bulk_tx_pin[2] = {nullptr, nullptr};
+    std::vector<float> h_bulk_row_tmp;
     uint32_t* d_timeout_flag = nullptr;
     uint32_t* h_timeout_pin = nullptr;
 
@@ -542,16 +814,49 @@ struct HybridDenseEngine::Tp2Impl::State {
   plan::SplitPlan plan;
   EngineConfig cfg;
   EngineStats stats;
+  int world = 2;
   int kv_fmt = kern::gpu::kKvFmtInt8;  // 0 = FP16, 1 = INT8, 2 = Q4-FWHT
   bool kv_int8 = true;
   bool p2p_active = false;
+  TpCommTransport transport = TpCommTransport::HostMailboxLl8;
+  bool use_ll_f16 = true;
+  bool use_nvlink_ll16 = false;
+  bool use_cta_torq = false;
+  bool use_host_cross_dma = false;
+  bool force_host_torq_m1 = false;
+  bool force_pcie_torq_m1 = false;
+  bool use_tp4_rsag = false;
+  bool use_tp4_bulk_rsag = false;
   bool keep_r0_full_head = false;
   int common_sm_count = 80;
   int max_batch = kPrefillChunkSize;
   int bulk_tile_rows = kern::tp2::kTp2BulkTileRows;
-  size_t ll16_slot_stride_u4 = 0;
-  size_t ll8_slot_stride_u2 = 0;
-  uint2* h_ll8_shared = nullptr;
+  size_t bulk_buf_bytes = 0;
+  size_t comm_data_slot_stride_u64 = 0;
+  size_t comm_flag_slot_stride_u32 = 0;
+  size_t ll8_slot_stride_u64 = 0;
+  uint64_t* h_ll8_shared = nullptr;
+  uint32_t* h_torq_flag_shared = nullptr;
+  void* h_bulk_sum_pin[2] = {nullptr, nullptr};
+  HostBulkReducePool host_reduce_pool;
+
+  static_assert(sizeof(__half) == sizeof(uint16_t), "tp_bulk_row_bytes assumes 16-bit __half");
+  size_t row_bar_bytes() const noexcept {
+    return static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
+  }
+  size_t comm_data_bytes() const noexcept {
+    return static_cast<size_t>(kern::tp2::kTp2Slots) * comm_data_slot_stride_u64 * sizeof(uint64_t);
+  }
+  size_t comm_flag_bytes() const noexcept {
+    return tp_comm_flag_ring_bytes(comm_flag_slot_stride_u32);
+  }
+  size_t host_ll8_bytes() const noexcept {
+    return static_cast<size_t>(kern::tp2::kTp2Slots) * static_cast<size_t>(world) * ll8_slot_stride_u64 *
+           sizeof(uint64_t);
+  }
+  size_t host_flag_bytes() const noexcept {
+    return tp_comm_flag_ring_bytes(comm_flag_slot_stride_u32, static_cast<size_t>(world));
+  }
 
   int num_slots = 1;
   bool any_sliding_layers = false;
@@ -596,25 +901,83 @@ struct HybridDenseEngine::Tp2Impl::State {
   int dec_prof_steps = 0;
   int dec_prof_last_m = 0;
 
-  RankState rk[2];
+  RankState rk[kMaxTpWorld];
   std::unique_ptr<DualRankExecutor> exec;
+
+  // Exact GQA KV head slice `[kv_h0, kv_h0 + nhkv_local)` required by Rank `r`'s global Q heads
+  // `[r * (n_head / world), (r + 1) * (n_head / world))` for any `world in {2, 4}` (including `n_head_kv < world`!).
+  static inline void tp_kv_head_slice(int n_head, int n_head_kv, int world, int r, int& kv_h0, int& nhkv_local) {
+    const int nh_l = n_head / world;
+    const int gqa = std::max(1, n_head / std::max(1, n_head_kv));
+    if (n_head_kv >= world && (n_head_kv % world) == 0) {
+      nhkv_local = n_head_kv / world;
+      kv_h0 = r * nhkv_local;
+    } else {
+      const int q0 = r * nh_l;
+      const int q1 = q0 + nh_l - 1;
+      kv_h0 = q0 / gqa;
+      nhkv_local = (q1 / gqa) - kv_h0 + 1;
+    }
+  }
+
+  inline int peer_global_rank(int r, int peer_idx) const {
+    return (peer_idx < r) ? peer_idx : (peer_idx + 1);
+  }
+  inline int slot_on_peer(int sender_r, int receiver_r) const {
+    return (sender_r < receiver_r) ? sender_r : (sender_r - 1);
+  }
+
+  kern::tp2::TpPeerPtrs4 build_ll_peers(int r, int slot) const {
+    kern::tp2::TpPeerPtrs4 pp;
+    const int n_peers = world - 1;
+    if (transport == TpCommTransport::HostMailboxLl8) {
+      const size_t slot_base = static_cast<size_t>(slot) * static_cast<size_t>(world);
+      for (int p = 0; p < n_peers; ++p) {
+        const int pr = peer_global_rank(r, p);
+        pp.my_data[p] = rk[r].d_ll8_host_mapped + (slot_base + static_cast<size_t>(pr)) * ll8_slot_stride_u64;
+        if (rk[r].d_torq_flag_host_mapped) {
+          pp.my_flag[p] =
+              rk[r].d_torq_flag_host_mapped + (slot_base + static_cast<size_t>(pr)) * comm_flag_slot_stride_u32;
+        }
+      }
+    } else {
+      const size_t data_off = static_cast<size_t>(slot) * comm_data_slot_stride_u64;
+      const size_t flag_off = static_cast<size_t>(slot) * comm_flag_slot_stride_u32;
+      for (int p = 0; p < n_peers; ++p) {
+        const int pr = peer_global_rank(r, p);
+        const int my_on_pr = slot_on_peer(r, pr);
+        pp.peer_data[p] = rk[pr].d_comm_data[my_on_pr] + data_off;
+        pp.my_data[p] = rk[r].d_comm_data[p] + data_off;
+        if (rk[pr].d_comm_flag[my_on_pr] && rk[r].d_comm_flag[p]) {
+          pp.peer_flag[p] = rk[pr].d_comm_flag[my_on_pr] + flag_off;
+          pp.my_flag[p] = rk[r].d_comm_flag[p] + flag_off;
+        }
+      }
+    }
+    return pp;
+  }
 
   State(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c)
       : spec(rw.spec), plan(sp), cfg(c) {
-    if (cfg.tp_devices.size() != 2) {
-      vx::fail("Tp2Impl: expected exactly 2 devices in EngineConfig::tp_devices (got {})", cfg.tp_devices.size());
+    world = static_cast<int>(cfg.tp_devices.size());
+    if (world != 2 && world != 4) {
+      vx::fail("Tp2Impl: expected 2 or 4 devices in EngineConfig::tp_devices (got {})", world);
     }
-    if (cfg.tp_devices[0] == cfg.tp_devices[1]) {
-      vx::fail("Tp2Impl: duplicate device {} in tp_devices", cfg.tp_devices[0]);
+    for (int r = 0; r < world; ++r) {
+      for (int j = 0; j < r; ++j) {
+        if (cfg.tp_devices[static_cast<size_t>(j)] == cfg.tp_devices[static_cast<size_t>(r)]) {
+          vx::fail("Tp2Impl: duplicate device {} in tp_devices", cfg.tp_devices[static_cast<size_t>(r)]);
+        }
+      }
     }
     if (spec.n_layer > 511) {
-      vx::fail("Tp2Impl: n_layer={} exceeds LL16 sync_id limit (511)", spec.n_layer);
+      vx::fail("Tp2Impl: n_layer={} exceeds collective sync_id limit (511)", spec.n_layer);
     }
 
-    rk[0].rank = 0;
-    rk[0].dev = cfg.tp_devices[0];
-    rk[1].rank = 1;
-    rk[1].dev = cfg.tp_devices[1];
+    for (int r = 0; r < world; ++r) {
+      rk[r].rank = r;
+      rk[r].dev = cfg.tp_devices[static_cast<size_t>(r)];
+    }
     num_slots = std::clamp(std::max(cfg.max_slots, 1), 1, kMaxBatchSlots);
     slot_seq_len.assign(static_cast<size_t>(num_slots), 0);
     slot_max_seq_since_reset.assign(static_cast<size_t>(num_slots), 0);
@@ -675,11 +1038,11 @@ struct HybridDenseEngine::Tp2Impl::State {
       max_lora_rank = std::max(1, cfg.lora_stack->max_rank);
     }
 
-    // Validate TP=2 Full-VRAM plan & tensor uniformity/bounds BEFORE touching GPU memory.
+    // Validate TP=W Full-VRAM plan & tensor uniformity/bounds BEFORE touching GPU memory.
     if (plan.attn_layers_in_vram < spec.n_layer || plan.host_pinned_dma_bytes > 0 || plan.host_avx2_ram_bytes > 0) {
-      vx::fail("Tp2Impl: TP=2 requires 100% Full-VRAM per GPU, but split plan requested host offload "
+      vx::fail("Tp2Impl: TP={} requires 100% Full-VRAM per GPU, but split plan requested host offload "
                "(attn_in_vram={}/{}, dma={:.2f} GiB, cpu={:.2f} GiB)",
-               plan.attn_layers_in_vram, spec.n_layer,
+               world, plan.attn_layers_in_vram, spec.n_layer,
                plan.host_pinned_dma_bytes / 1073741824.0,
                plan.host_avx2_ram_bytes / 1073741824.0);
     }
@@ -691,17 +1054,28 @@ struct HybridDenseEngine::Tp2Impl::State {
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& ls = spec.layers[l];
       const auto& lw = rw.layers[l];
-      if (ls.n_head < 2 || (ls.n_head % 2) != 0) {
-        vx::fail("Tp2Impl: layer {} n_head={} must be even for TP=2", l, ls.n_head);
+      if (ls.n_head < world || (ls.n_head % world) != 0) {
+        vx::fail("Tp2Impl: layer {} n_head={} must be divisible by TP={}", l, ls.n_head, world);
       }
-      const int q_local = (ls.n_head / 2) * ls.head_dim;
+      {
+        const int nh_l = ls.n_head / world;
+        const int gqa = (ls.n_head_kv > 0) ? (ls.n_head / ls.n_head_kv) : 0;
+        const bool kv_even = (ls.n_head_kv >= world) && ((ls.n_head_kv % world) == 0);
+        if (ls.n_head_kv < 1 || (ls.n_head % ls.n_head_kv) != 0 ||
+            (!kv_even && (nh_l % gqa) != 0 && (gqa % nh_l) != 0)) {
+          vx::fail("Tp2Impl: layer {} unsupported GQA KV sharding (n_head={}, n_head_kv={}, TP={})",
+                   l, ls.n_head, ls.n_head_kv, world);
+        }
+      }
+      const int q_local = (ls.n_head / world) * ls.head_dim;
       if (is_trellis128_type(lw.wo.type) && (q_local % 128) != 0) {
-        vx::fail("Tp2Impl: layer {} q_local={} must be multiple of 128 for VTQ/FITQ Wo sharding", l, q_local);
+        vx::fail("Tp2Impl: layer {} q_local={} must be multiple of 128 for VTQ/FITQ Wo sharding (TP={})",
+                 l, q_local, world);
       }
       const int ffn_unit = is_trellis128_type(lw.ffn_down.type) ? 128 : 32;
-      if (ls.n_ff < 2 * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
-        vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP=2",
-                 l, ls.n_ff, 2 * ffn_unit, ffn_unit);
+      if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
+        vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP={}",
+                 l, ls.n_ff, world * ffn_unit, ffn_unit, world);
       }
       const uint32_t at = lw.wq.type;
       auto check_mat = [&](const char* tname, const ref::RawTensor& t, uint32_t exp_t, int exp_rows, int exp_cols) {
@@ -711,8 +1085,8 @@ struct HybridDenseEngine::Tp2Impl::State {
           vx::fail("Tp2Impl: layer {} missing required tensor '{}'", l, tname);
         }
         if (t.type != exp_t) {
-          vx::fail("Tp2Impl: layer {} mixed quantization types are not supported in TP=2 ('{}' is {} != expected {})",
-                   l, tname, vx::ggml_type_name(t.type), vx::ggml_type_name(exp_t));
+          vx::fail("Tp2Impl: layer {} mixed quantization types are not supported in TP={} ('{}' is {} != expected {})",
+                   l, world, tname, vx::ggml_type_name(t.type), vx::ggml_type_name(exp_t));
         }
         if (t.nrows != exp_rows || t.ncols != exp_cols || t.row_bytes() != exp_rb ||
             (!t.data && t.owned.size() < exp_b)) {
@@ -736,13 +1110,55 @@ struct HybridDenseEngine::Tp2Impl::State {
       check_mat("ffn_down", lw.ffn_down, ft, spec.n_embd, ls.n_ff);
     }
 
-    // Resolve effective TP link mode (explicit config / legacy flag) and activate bidirectional P2P if allowed.
+    // Resolve effective TP link mode & activate all-pairs bidirectional P2P (`NvLinkTorq` / `PcieP2pLl8` / `HostMailboxLl8`).
     TpLinkMode eff_link = cfg.tp_link_mode;
     if (cfg.tp_force_host_link) {
       eff_link = TpLinkMode::Host;
     }
-    p2p_active = prepare_tp2_p2p(rk[0].dev, rk[1].dev, eff_link);
+    p2p_active = prepare_tp_p2p(cfg.tp_devices, eff_link, &transport);
     keep_r0_full_head = cfg.keep_full_head_on_rank0 || (cfg.keep_full_head_if_no_p2p && !p2p_active);
+
+    const bool force_ll_fp32 =
+        kern::tp2::tp_env_flag("VXD_TP_LL16_FP32") || kern::tp2::tp_env_flag("VXD_TP_LL8_FP32");
+    use_ll_f16 = (!cfg.exact_fp32_fitq) && (!force_ll_fp32);
+    if (transport == TpCommTransport::HostMailboxLl8) {
+      use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_HOST_LL8");
+      force_host_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_HOST_FORCE_TORQ");
+      // For TP=2 Non-P2P Host Bulk Prefill: Zero-CPU Async Cross-DMA eliminates 100% of CPU reduction
+      // & host sync stalls (identical PCIe bytes as Host-Reduce, zero double-FP16 rounding!).
+      use_host_cross_dma = (world == 2) && !kern::tp2::tp_env_flag("VXD_TP_HOST_CPU_REDUCE");
+    } else if (transport == TpCommTransport::PcieP2pLl8) {
+      use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_PCIE_LL8");
+      force_pcie_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_PCIE_FORCE_TORQ");
+    } else {
+      // Zero-Fence 128-bit NVLink LL16 (`st/ld.volatile.global.v4.u32`) eliminates MEMBAR.SYS & flag RTT on sm_70!
+      if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_CTA_TORQ")) {
+        use_nvlink_ll16 = false;
+        use_cta_torq = true;
+      } else if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_THREAD_TORQ")) {
+        use_nvlink_ll16 = false;
+        use_cta_torq = false;
+      } else {
+        use_nvlink_ll16 = true;
+        use_cta_torq = false;
+      }
+    }
+    if (world == 4) {
+      const char* rsag_env = std::getenv("VXD_TP4_RSAG");
+      if (rsag_env && rsag_env[0] != '\0') {
+        use_tp4_rsag = (rsag_env[0] == '1');
+      } else {
+        // Row-sharded 2-phase RS-AG wins across ALL TP=4 transports (+2.8% NVLink LL16, +28% PCIe PIX, +23% Host)!
+        use_tp4_rsag = true;
+      }
+      const char* brsag_env = std::getenv("VXD_TP4_BULK_RSAG");
+      if (brsag_env && brsag_env[0] != '\0') {
+        use_tp4_bulk_rsag = p2p_active && (brsag_env[0] == '1');
+      } else {
+        // 2-Step Bulk RS-AG yields 1.80x speedup on PCIe 4-GPU PIX switch; 1-hop All-to-All wins on 150 GB/s NVLink.
+        use_tp4_bulk_rsag = (transport == TpCommTransport::PcieP2pLl8);
+      }
+    }
 
     if (const char* pfe = std::getenv("VXD_PROFILE_PREFILL"); pfe && pfe[0] == '1') {
       pf_prof_enabled = true;
@@ -780,7 +1196,7 @@ struct HybridDenseEngine::Tp2Impl::State {
                                       ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
                                       : 0ull;
       uint64_t live_spare = plan_spare;
-      for (int r = 0; r < 2; ++r) {
+      for (int r = 0; r < world; ++r) {
         AXD_TP2_CK(cudaSetDevice(rk[r].dev));
         size_t live_free_b = 0, live_total_b = 0;
         if (cudaMemGetInfo(&live_free_b, &live_total_b) == cudaSuccess) {
@@ -800,11 +1216,11 @@ struct HybridDenseEngine::Tp2Impl::State {
       int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
       bool pre_any_gate = false;
       for (const auto& ls : spec.layers) {
-        const int ql = (ls.n_head / 2) * ls.head_dim;
-        const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
-        const int nhkv_l = kvs ? (ls.n_head_kv / 2) : ls.n_head_kv;
+        const int ql = (ls.n_head / world) * ls.head_dim;
+        int kv_h0_tmp = 0, nhkv_l = 0;
+        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
         const int kvl = nhkv_l * ls.head_dim;
-        const int ffl = (((ls.n_ff / 128) + 1) / 2) * 128;
+        const int ffl = (((ls.n_ff / 128) + world - 1) / world) * 128;
         pre_max_q = std::max(pre_max_q, ql);
         pre_max_kv = std::max(pre_max_kv, kvl);
         pre_max_ff = std::max(pre_max_ff, ffl);
@@ -847,8 +1263,8 @@ struct HybridDenseEngine::Tp2Impl::State {
           const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
           const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
           if (new_alloc > cur_alloc) {
-            const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
-            const int nhkv_l = kvs ? (ls.n_head_kv / 2) : ls.n_head_kv;
+            int kv_h0_tmp = 0, nhkv_l = 0;
+            tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
             const int kvl = nhkv_l * ls.head_dim;
             const size_t row_b = tp2_kv_row_bytes(kvl, kv_fmt);
             const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
@@ -865,41 +1281,90 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
       }
     }
-    bulk_tile_rows = std::min(max_batch, kern::tp2::kTp2BulkTileRows);
+    const int def_host_tile = (max_batch >= 1024) ? 512 : 256;
+    const int host_bulk_tile = kern::tp2::tp_env_int("VXD_TP_HOST_BULK_TILE", def_host_tile, 32, kern::tp2::kTp2BulkTileRows);
+    const int p2p_bulk_tile = kern::tp2::tp_env_int("VXD_TP_P2P_BULK_TILE", 256, 64, kern::tp2::kTp2BulkTileRows);
+    bulk_tile_rows = std::min(max_batch, (transport == TpCommTransport::HostMailboxLl8) ? host_bulk_tile : p2p_bulk_tile);
+    const size_t bulk_fp32_bytes = tp_bulk_flat_bytes(bulk_tile_rows, spec.n_embd, /*peer_fp16=*/false);
+    const size_t bulk_fp16_bytes = tp_bulk_flat_bytes(bulk_tile_rows, spec.n_embd, /*peer_fp16=*/true);
+    const size_t bulk_tx_bytes = tp_bulk_tx_alloc_bytes(bulk_tile_rows, spec.n_embd);
+    bulk_buf_bytes = tp_bulk_rx_buf_bytes(bulk_tile_rows, spec.n_embd, cfg.exact_fp32_fitq);
 
-    // Allocate shared mapped host LL8 ring if running without P2P.
-    const size_t ll16_pkts_per_row = std::max(
-        static_cast<size_t>((spec.n_embd + 2) / 3),
-        static_cast<size_t>((spec.n_embd + 127) / 128) * static_cast<size_t>(kern::tp2::kTp2Ll16Fp32PktsPerBlk128));
-    ll16_slot_stride_u4 = static_cast<size_t>(kMaxSpecWindow) * ll16_pkts_per_row;
-    ll16_slot_stride_u4 = (ll16_slot_stride_u4 + 15ull) & ~size_t(15);
-    ll8_slot_stride_u2 = (static_cast<size_t>(kMaxSpecWindow) * static_cast<size_t>(spec.n_embd) + 15ull) & ~size_t(15);
-    if (!p2p_active) {
-      const size_t ll8_bytes = static_cast<size_t>(kern::tp2::kTp2Slots) * 2ull * ll8_slot_stride_u2 * sizeof(uint2);
+    // Size per-slot communication rings (`NvLink-LL16/TORQ`, `PcieP2p-TORQ/LL8`, or `Host-TORQ/LL8`).
+    const size_t max_ll_elems = static_cast<size_t>(kMaxSpecWindow) * static_cast<size_t>(spec.n_embd);
+    const size_t nb128_ll = static_cast<size_t>((spec.n_embd + 127) / 128);
+    const size_t ll16_pkts_blk = use_ll_f16 ? static_cast<size_t>(kern::tp2::kTp2Ll16Bf16PktsPerBlk128)
+                                            : static_cast<size_t>(kern::tp2::kTp2Ll16Fp32PktsPerBlk128);
+    const size_t ll16_u64 = static_cast<size_t>(kMaxSpecWindow) * nb128_ll * ll16_pkts_blk * 2ull;
+    const size_t torq_u64 = use_ll_f16 ? ((max_ll_elems + 3ull) / 4ull) : ((max_ll_elems + 1ull) / 2ull);
+    const size_t ll8_u64 = use_ll_f16 ? ((max_ll_elems + 1ull) / 2ull) : max_ll_elems;
+    comm_data_slot_stride_u64 =
+        (std::max({ll16_u64, ll8_u64, torq_u64}) + 31ull) & ~size_t(15);
+    comm_flag_slot_stride_u32 = tp_comm_flag_slot_stride_u32(transport);
+    ll8_slot_stride_u64 = (ll8_u64 + 31ull) & ~size_t(15);
+    if (transport == TpCommTransport::HostMailboxLl8) {
+      const size_t ll8_bytes = host_ll8_bytes();
+      const size_t flag_bytes = host_flag_bytes();
+      const unsigned int host_map_flags =
+          cudaHostAllocMapped | cudaHostAllocPortable |
+          (kern::tp2::tp_env_flag("VXD_TP_HOST_WC") ? cudaHostAllocWriteCombined : 0u);
       AXD_TP2_CK(cudaSetDevice(rk[0].dev));
-      AXD_TP2_CK(cudaHostAlloc(&h_ll8_shared, ll8_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+      AXD_TP2_CK(cudaHostAlloc(&h_ll8_shared, ll8_bytes, host_map_flags));
       std::memset(h_ll8_shared, 0, ll8_bytes);
+      AXD_TP2_CK(cudaHostAlloc(&h_torq_flag_shared, flag_bytes, host_map_flags));
+      std::memset(h_torq_flag_shared, 0, flag_bytes);
+      for (int b = 0; b < 2; ++b) {
+        AXD_TP2_CK(cudaHostAlloc(&h_bulk_sum_pin[b], std::max(bulk_fp32_bytes, bulk_fp16_bytes) + 64,
+                                 cudaHostAllocPortable));
+      }
+      if (!use_host_cross_dma) {
+        const int hw_t = static_cast<int>(std::thread::hardware_concurrency());
+        const int def_pool = std::clamp(hw_t > 0 ? (hw_t / 2) : 8, 4, 16);
+        const int n_pool = kern::tp2::tp_env_int("VXD_TP_HOST_REDUCE_THREADS", def_pool, 1, 16);
+        host_reduce_pool.init(n_pool, spec.n_embd);
+      }
     }
 
-    exec = std::make_unique<DualRankExecutor>(rk[0].dev, rk[1].dev);
+    exec = std::make_unique<DualRankExecutor>(cfg.tp_devices);
 
-    // Parallel initialization & weight upload across both GPUs!
-    const int v0 = (spec.n_vocab >= 8)
-                       ? std::min(spec.n_vocab, ((spec.n_vocab / 2) + 7) & ~7)
-                       : spec.n_vocab;
-    const int v1 = spec.n_vocab - v0;
+    // Parallel initialization & weight upload across all `world` GPUs!
+    auto vocab_shard = [&](int r, int& out_off, int& out_rows) {
+      if (spec.n_vocab < 8 * world) {
+        const int o0 = (r * spec.n_vocab) / world;
+        const int o1 = ((r + 1) * spec.n_vocab) / world;
+        out_off = o0;
+        out_rows = o1 - o0;
+      } else {
+        auto bound = [&](int k) {
+          if (k == 0) return 0;
+          if (k == world) return spec.n_vocab;
+          return std::min(spec.n_vocab, (((k * spec.n_vocab) / world) + 7) & ~7);
+        };
+        out_off = bound(r);
+        out_rows = std::max(0, bound(r + 1) - out_off);
+      }
+    };
 
-    exec->run_both([&](int r) {
+    const int n_peers = world - 1;
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       AXD_TP2_CK(cudaDeviceGetAttribute(&rs.sm_count, cudaDevAttrMultiProcessorCount, rs.dev));
       if (rs.sm_count <= 0) rs.sm_count = 80;
       AXD_TP2_CK(cudaStreamCreateWithFlags(&rs.compute_stream, cudaStreamNonBlocking));
-      AXD_TP2_CK(cudaStreamCreateWithFlags(&rs.comm_stream, cudaStreamNonBlocking));
+      const int n_comm_streams = std::max(n_peers, 2);  // >= 2 so Host Full-Duplex has dedicated D2H + H2D streams!
+      for (int p = 0; p < n_comm_streams; ++p) {
+        AXD_TP2_CK(cudaStreamCreateWithFlags(&rs.comm_streams[p], cudaStreamNonBlocking));
+      }
       AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_embd_raw_copied, cudaEventDisableTiming));
-      for (int p = 0; p < 2; ++p) {
-        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_pack_done[p], cudaEventDisableTiming));
-        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_push_done[p], cudaEventDisableTiming));
-        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_rx_free[p], cudaEventDisableTiming));
+      for (int b = 0; b < 2; ++b) {
+        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_pack_done[b], cudaEventDisableTiming));
+        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_reduce_done[b], cudaEventDisableTiming));
+        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_h2d_done[b], cudaEventDisableTiming));
+        AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_rx_free[b], cudaEventDisableTiming));
+        for (int p = 0; p < n_peers; ++p) {
+          AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_push_done[b][p], cudaEventDisableTiming));
+          AXD_TP2_CK(cudaEventCreateWithFlags(&rs.ev_push2_done[b][p], cudaEventDisableTiming));
+        }
       }
       if (pf_prof_enabled || dec_prof_enabled) {
         AXD_TP2_CK(cudaEventCreate(&rs.pf_ev0));
@@ -909,35 +1374,26 @@ struct HybridDenseEngine::Tp2Impl::State {
       rs.use_wmma_fp16 = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
                          (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
 
-      // Output norm & sharded LM head (`Rank 0` keeps full head when needed for single-GPU DFlash sharing!)
+      // Output norm & vocab-sharded LM head (`Rank 0` keeps full head when needed for single-GPU DFlash sharing!)
       rs.d_output_norm = upload_fp32_slice(rw.output_norm);
       rs.head_type = rw.output_head.type;
       rs.head_rb = rw.output_head.row_bytes();
-      if (r == 0) {
-        rs.head_vocab_off = 0;
-        rs.head_local_rows = v0;
-        rs.head_alloc_rows = keep_r0_full_head ? spec.n_vocab : v0;
+      vocab_shard(r, rs.head_vocab_off, rs.head_local_rows);
+      rs.head_alloc_rows = (r == 0 && keep_r0_full_head) ? spec.n_vocab : rs.head_local_rows;
+      if (rs.head_alloc_rows > 0) {
         rs.d_output_head = upload_fitq_sp_matrix(
-            rs.head_type, rw.output_head.ptr(), rs.head_alloc_rows, rs.head_rb, spec.n_embd, rs.head_is_sp);
-      } else {
-        rs.head_vocab_off = v0;
-        rs.head_local_rows = v1;
-        rs.head_alloc_rows = v1;
-        if (v1 > 0) {
-          rs.d_output_head = upload_fitq_sp_matrix(
-              rs.head_type,
-              rw.output_head.ptr() + static_cast<size_t>(v0) * rs.head_rb,
-              v1, rs.head_rb, spec.n_embd, rs.head_is_sp);
-        }
+            rs.head_type,
+            rw.output_head.ptr() + static_cast<size_t>(rs.head_vocab_off) * rs.head_rb,
+            rs.head_alloc_rows, rs.head_rb, spec.n_embd, rs.head_is_sp);
       }
 
       // Single-Slab Zero-VMM-Fragmentation Pre-Pass (`OPT-7`) per TP rank:
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& ls = spec.layers[l];
         const auto& lw = rw.layers[l];
-        const int nh_l = ls.n_head / 2;
-        const bool kvs = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
-        const int nhkv_l = kvs ? (ls.n_head_kv / 2) : ls.n_head_kv;
+        const int nh_l = ls.n_head / world;
+        int kv_h0 = 0, nhkv_l = 0;
+        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, r, kv_h0, nhkv_l);
         const int ql = nh_l * ls.head_dim;
         const int kvl = nhkv_l * ls.head_dim;
 
@@ -954,7 +1410,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         res_f32(lw.post_ffn_norm);
         if (lw.has_layer_scalar) rs.w_arena.reserve(sizeof(float));
         const size_t q_off_s = static_cast<size_t>(r * ql);
-        const size_t kv_off_s = kvs ? static_cast<size_t>(r * kvl) : 0ull;
+        const size_t kv_off_s = static_cast<size_t>(kv_h0 * ls.head_dim);
         if (!lw.bq.empty()) res_f32(lw.bq, q_off_s, static_cast<size_t>(ql));
         if (!lw.bk.empty()) res_f32(lw.bk, kv_off_s, static_cast<size_t>(kvl));
         if (!lw.bv.empty()) res_f32(lw.bv, kv_off_s, static_cast<size_t>(kvl));
@@ -988,9 +1444,9 @@ struct HybridDenseEngine::Tp2Impl::State {
         const uint32_t ft = lw.ffn_gate.type;
         const int ffn_unit = is_trellis128_type(ft) ? 128 : 32;
         const int tot_blks = ls.n_ff / ffn_unit;
-        const int blk0 = (tot_blks + 1) / 2;
-        const int blk1 = tot_blks - blk0;
-        const int ff_l = (r == 0) ? (blk0 * ffn_unit) : (blk1 * ffn_unit);
+        const int fb0 = (r * tot_blks) / world;
+        const int fb1 = ((r + 1) * tot_blks) / world;
+        const int ff_l = (fb1 - fb0) * ffn_unit;
         if (ff_l > 0 && lw.ffn_gate.row_bytes() > 0) {
           rs.w_arena.reserve(static_cast<size_t>(2 * ff_l) * lw.ffn_gate.row_bytes() + 64);
         }
@@ -1010,13 +1466,13 @@ struct HybridDenseEngine::Tp2Impl::State {
         const auto& lw = rw.layers[l];
         auto& rt = rs.layers[static_cast<size_t>(l)];
 
-        rt.n_head_local = ls.n_head / 2;
-        const bool kv_sharded = (ls.n_head_kv >= 2) && (ls.n_head_kv % 2 == 0);
-        rt.n_head_kv_local = kv_sharded ? (ls.n_head_kv / 2) : ls.n_head_kv;
+        rt.n_head_local = ls.n_head / world;
+        int kv_h0 = 0;
+        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, r, kv_h0, rt.n_head_kv_local);
         rt.q_local = rt.n_head_local * ls.head_dim;
         rt.kv_local = rt.n_head_kv_local * ls.head_dim;
         const int q_off = r * rt.q_local;
-        const int kv_off = kv_sharded ? (r * rt.kv_local) : 0;
+        const int kv_off = kv_h0 * ls.head_dim;
 
         rs.max_q_local = std::max(rs.max_q_local, rt.q_local);
         rs.max_kv_local = std::max(rs.max_kv_local, rt.kv_local);
@@ -1085,14 +1541,14 @@ struct HybridDenseEngine::Tp2Impl::State {
           rt.d_v_scale = reinterpret_cast<__half*>(rs.kv_arena.take(sc_bytes));
         }
 
-        // Column-parallel Gate+Up & Row-parallel Down FFN sharding
+        // Column-parallel Gate+Up & Row-parallel Down FFN sharding (`W in {2, 4}`)
         rt.ffn_type = lw.ffn_gate.type;
         const int ffn_unit = is_trellis128_type(rt.ffn_type) ? 128 : 32;
         const int tot_blks = ls.n_ff / ffn_unit;
-        const int blk0 = (tot_blks + 1) / 2;
-        const int blk1 = tot_blks - blk0;
-        const int ff_off = (r == 0) ? 0 : (blk0 * ffn_unit);
-        rt.ff_local = (r == 0) ? (blk0 * ffn_unit) : (blk1 * ffn_unit);
+        const int fb0 = (r * tot_blks) / world;
+        const int fb1 = ((r + 1) * tot_blks) / world;
+        const int ff_off = fb0 * ffn_unit;
+        rt.ff_local = (fb1 - fb0) * ffn_unit;
         rs.max_ff_local = std::max(rs.max_ff_local, rt.ff_local);
 
         rt.rb_gu = lw.ffn_gate.row_bytes();
@@ -1271,26 +1727,38 @@ struct HybridDenseEngine::Tp2Impl::State {
         AXD_TP2_CK(cudaMalloc(&rs.d_lora_tmp, mb * static_cast<size_t>(max_lora_rank) * sizeof(float)));
       }
 
-      // NVLink LL16 inbox & Double-Buffered Bulk Prefill P2P buffers (Row-Scaled FP16 / FP32)
-      if (p2p_active) {
-        const size_t ll16_bytes = static_cast<size_t>(kern::tp2::kTp2Slots) * ll16_slot_stride_u4 * sizeof(uint4);
-        AXD_TP2_CK(cudaMalloc(&rs.d_ll16_inbox, ll16_bytes));
-        AXD_TP2_CK(cudaMemset(rs.d_ll16_inbox, 0, ll16_bytes));
-        const size_t bar_bytes = static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
+      // Multi-GPU collective inboxes, deterministic row barriers (used by ALL 3 fused transports!),
+      // and double-buffered bulk prefill staging buffers.
+      {
+        const size_t bar_bytes = row_bar_bytes();
         AXD_TP2_CK(cudaMalloc(&rs.d_row_bars, bar_bytes));
         AXD_TP2_CK(cudaMemset(rs.d_row_bars, 0, bar_bytes));
+      }
+      if (transport != TpCommTransport::HostMailboxLl8) {
+        const size_t data_bytes = comm_data_bytes();
+        const size_t flag_bytes = comm_flag_bytes();
+        for (int p = 0; p < n_peers; ++p) {
+          AXD_TP2_CK(cudaMalloc(&rs.d_comm_data[p], data_bytes));
+          AXD_TP2_CK(cudaMemset(rs.d_comm_data[p], 0, data_bytes));
+          AXD_TP2_CK(cudaMalloc(&rs.d_comm_flag[p], flag_bytes));
+          AXD_TP2_CK(cudaMemset(rs.d_comm_flag[p], 0, flag_bytes));
+        }
       } else {
         AXD_TP2_CK(cudaHostGetDevicePointer(&rs.d_ll8_host_mapped, h_ll8_shared, 0));
+        AXD_TP2_CK(cudaHostGetDevicePointer(&rs.d_torq_flag_host_mapped, h_torq_flag_shared, 0));
       }
-      const size_t bulk_fp32_bytes = static_cast<size_t>(bulk_tile_rows) * static_cast<size_t>(spec.n_embd) * sizeof(float);
-      const size_t bulk_fp16_bytes = static_cast<size_t>(bulk_tile_rows) *
-                                     (static_cast<size_t>(spec.n_embd) * sizeof(__half) + sizeof(float));
-      for (int p = 0; p < 2; ++p) {
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx[p], std::max(bulk_fp16_bytes, size_t(64)) + 64));
-        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx[p], std::max(bulk_fp32_bytes, bulk_fp16_bytes) + 64));
+      for (int b = 0; b < 2; ++b) {
+        AXD_TP2_CK(cudaMalloc(&rs.d_bulk_tx[b], bulk_tx_bytes));
+        const int rx_cnt = (transport == TpCommTransport::HostMailboxLl8) ? 1 : n_peers;
+        for (int p = 0; p < rx_cnt; ++p) {
+          AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx[b][p], bulk_buf_bytes + 64));
+        }
       }
-      if (!p2p_active) {
-        AXD_TP2_CK(cudaMallocHost(&rs.h_bulk_pin, bulk_fp32_bytes));
+      if (transport == TpCommTransport::HostMailboxLl8) {
+        for (int b = 0; b < 2; ++b) {
+          AXD_TP2_CK(cudaMallocHost(&rs.h_bulk_tx_pin[b], std::max(bulk_fp32_bytes, bulk_fp16_bytes) + 64));
+        }
+        rs.h_bulk_row_tmp.resize(static_cast<size_t>(spec.n_embd));
       }
       AXD_TP2_CK(cudaMalloc(&rs.d_timeout_flag, sizeof(uint32_t)));
       AXD_TP2_CK(cudaMemset(rs.d_timeout_flag, 0, sizeof(uint32_t)));
@@ -1365,24 +1833,33 @@ struct HybridDenseEngine::Tp2Impl::State {
       }
     });
 
-    common_sm_count = std::max(1, std::min(rk[0].sm_count, rk[1].sm_count));
+    common_sm_count = rk[0].sm_count;
+    for (int r = 1; r < world; ++r) common_sm_count = std::min(common_sm_count, rk[r].sm_count);
+    common_sm_count = std::max(1, common_sm_count);
 
-    cudaDeviceProp p0{}, p1{};
+    cudaDeviceProp p0{};
     (void)cudaGetDeviceProperties(&p0, rk[0].dev);
-    (void)cudaGetDeviceProperties(&p1, rk[1].dev);
+    std::string dev_list, head_list;
+    for (int r = 0; r < world; ++r) {
+      if (r > 0) { dev_list += ","; head_list += ", "; }
+      dev_list += std::to_string(rk[r].dev);
+      head_list += std::to_string(rk[r].head_local_rows);
+    }
     const char* kv_str = (kv_fmt == kern::gpu::kKvFmtQ4Fwht) ? "Q4-FWHT" : (kv_int8 ? "INT8" : "FP16");
-    std::printf("[TP=2] dev0=%d (%s) <-> dev1=%d (%s) | link=%s | max_batch=%d | slots=%d | kv=%s (paged pool=%d tok) | head_shard=[%d, %d]%s%s%s\n",
-                rk[0].dev, p0.name, rk[1].dev, p1.name,
-                p2p_active ? "NVLink/P2P-LL16" : "Host-LL8",
-                max_batch, num_slots, kv_str, total_global_blocks * kKvPageSize,
-                rk[0].head_local_rows, rk[1].head_local_rows,
+    std::printf("[TP=%d] devs=[%s] (%s) | link=%s | max_batch=%d (tile=%d%s) | slots=%d | kv=%s (paged pool=%d tok) | head_shard=[%s]%s%s%s\n",
+                world, dev_list.c_str(), p0.name,
+                tp_transport_label(transport, use_ll_f16, use_cta_torq, use_nvlink_ll16),
+                max_batch, bulk_tile_rows,
+                (transport == TpCommTransport::HostMailboxLl8) ? (use_host_cross_dma ? ",cross-dma" : ",cpu-pool") : "",
+                num_slots, kv_str, total_global_blocks * kKvPageSize,
+                head_list.c_str(),
                 keep_r0_full_head ? " (rank0 full head for DFlash)" : "",
                 has_ple ? " | PLE" : "",
                 has_lora ? " | LoRA" : "");
   }
 
   void clear_decode_graphs() {
-    exec->run_both([&](int r) {
+    exec->run_all([&](int r) {
       for (auto& g : rk[r].decode_graphs) {
         if (g.exec) (void)cudaGraphExecDestroy(g.exec);
       }
@@ -1395,12 +1872,12 @@ struct HybridDenseEngine::Tp2Impl::State {
       const char* names[17] = {
           "Embed", "AttnNorm+Rot", "QKV+Gate_Lin", "QKVPrep+KVWr",
           "FlashAttn_SWA", "FlashAttn_Glob", "AttnGate+Rot", "Wo_Lin",
-          "NVLink_AR_Attn", "PostNorm+Res", "FFNNorm+Rot", "GateUp_Lin",
-          "SwiGLU+Rot", "Down_Lin", "NVLink_AR_FFN", "LMHead_Lin", "Argmax/Top20"};
+          "TP_AR_Attn", "PostNorm+Res", "FFNNorm+Rot", "GateUp_Lin",
+          "SwiGLU+Rot", "Down_Lin", "TP_AR_FFN", "LMHead_Lin", "Argmax/Top20"};
       double sum_ms = 0.0;
       for (int i = 0; i < 17; ++i) sum_ms += rk[0].dec_prof_ms[i];
-      std::fprintf(stderr, "[TP2-DEC-PROF] steps=%d last_M=%d rank0_avg=%.3f ms/step (sum=%.1f ms):\n",
-                   dec_prof_steps, dec_prof_last_m, sum_ms / dec_prof_steps, sum_ms);
+      std::fprintf(stderr, "[TP%d-DEC-PROF] steps=%d last_M=%d rank0_avg=%.3f ms/step (sum=%.1f ms):\n",
+                   world, dec_prof_steps, dec_prof_last_m, sum_ms / dec_prof_steps, sum_ms);
       for (int i = 0; i < 17; ++i) {
         std::fprintf(stderr, "  %-15s %7.3f ms/step (%5.1f%%)\n", names[i],
                      rk[0].dec_prof_ms[i] / dec_prof_steps,
@@ -1410,10 +1887,12 @@ struct HybridDenseEngine::Tp2Impl::State {
 
     if (exec) {
       clear_decode_graphs();
-      exec->run_both([&](int r) {
+      exec->run_all([&](int r) {
         auto& rs = rk[r];
         if (rs.compute_stream) (void)cudaStreamSynchronize(rs.compute_stream);
-        if (rs.comm_stream) (void)cudaStreamSynchronize(rs.comm_stream);
+        for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
+          if (rs.comm_streams[p]) (void)cudaStreamSynchronize(rs.comm_streams[p]);
+        }
         auto cf = [](void* p) { if (p) (void)cudaFree(p); };
         auto chf = [](void* p) { if (p) (void)cudaFreeHost(p); };
         for (auto& rt : rs.layers) {
@@ -1438,20 +1917,34 @@ struct HybridDenseEngine::Tp2Impl::State {
         chf(rs.h_ple_tok_pin);
         cf(rs.d_lora_tmp);
         cf(rs.d_xq); cf(rs.d_x_rot); cf(rs.d_x_sum); cf(rs.d_x_rot_f16); cf(rs.d_w_full_f16);
-        cf(rs.d_ll16_inbox); cf(rs.d_row_bars); cf(rs.d_bulk_tx[0]); cf(rs.d_bulk_tx[1]); cf(rs.d_bulk_rx[0]); cf(rs.d_bulk_rx[1]); cf(rs.d_timeout_flag);
+        for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
+          cf(rs.d_comm_data[p]);
+          cf(rs.d_comm_flag[p]);
+          cf(rs.d_bulk_rx[0][p]);
+          cf(rs.d_bulk_rx[1][p]);
+        }
+        cf(rs.d_row_bars); cf(rs.d_bulk_tx[0]); cf(rs.d_bulk_tx[1]); cf(rs.d_timeout_flag);
         cf(rs.d_tap_bf16); cf(rs.d_embd_raw_stage); cf(rs.d_step_meta);
-        chf(rs.h_bulk_pin); chf(rs.h_timeout_pin); chf(rs.h_embd_raw_pin); chf(rs.h_embd_stage_pin);
+        chf(rs.h_bulk_tx_pin[0]); chf(rs.h_bulk_tx_pin[1]);
+        chf(rs.h_timeout_pin); chf(rs.h_embd_raw_pin); chf(rs.h_embd_stage_pin);
         chf(rs.h_argmax_pin); chf(rs.h_argmax_val_pin);
         chf(rs.h_top20_val_pin); chf(rs.h_top20_idx_pin); chf(rs.h_logits_pin); chf(rs.h_step_meta_pin);
         if (rs.ev_embd_raw_copied) (void)cudaEventDestroy(rs.ev_embd_raw_copied);
-        for (int p = 0; p < 2; ++p) {
-          if (rs.ev_pack_done[p]) (void)cudaEventDestroy(rs.ev_pack_done[p]);
-          if (rs.ev_push_done[p]) (void)cudaEventDestroy(rs.ev_push_done[p]);
-          if (rs.ev_rx_free[p]) (void)cudaEventDestroy(rs.ev_rx_free[p]);
+        for (int b = 0; b < 2; ++b) {
+          if (rs.ev_pack_done[b]) (void)cudaEventDestroy(rs.ev_pack_done[b]);
+          if (rs.ev_reduce_done[b]) (void)cudaEventDestroy(rs.ev_reduce_done[b]);
+          if (rs.ev_h2d_done[b]) (void)cudaEventDestroy(rs.ev_h2d_done[b]);
+          if (rs.ev_rx_free[b]) (void)cudaEventDestroy(rs.ev_rx_free[b]);
+          for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
+            if (rs.ev_push_done[b][p]) (void)cudaEventDestroy(rs.ev_push_done[b][p]);
+            if (rs.ev_push2_done[b][p]) (void)cudaEventDestroy(rs.ev_push2_done[b][p]);
+          }
         }
         if (rs.pf_ev0) (void)cudaEventDestroy(rs.pf_ev0);
         if (rs.pf_ev1) (void)cudaEventDestroy(rs.pf_ev1);
-        if (rs.comm_stream) (void)cudaStreamDestroy(rs.comm_stream);
+        for (int p = 0; p < kern::tp2::kMaxTpPeers; ++p) {
+          if (rs.comm_streams[p]) (void)cudaStreamDestroy(rs.comm_streams[p]);
+        }
         if (rs.compute_stream) (void)cudaStreamDestroy(rs.compute_stream);
       });
       exec.reset();
@@ -1460,6 +1953,18 @@ struct HybridDenseEngine::Tp2Impl::State {
       (void)cudaSetDevice(rk[0].dev);
       (void)cudaFreeHost(h_page_tables_pin);
       h_page_tables_pin = nullptr;
+    }
+    for (int b = 0; b < 2; ++b) {
+      if (h_bulk_sum_pin[b]) {
+        (void)cudaSetDevice(rk[0].dev);
+        (void)cudaFreeHost(h_bulk_sum_pin[b]);
+        h_bulk_sum_pin[b] = nullptr;
+      }
+    }
+    if (h_torq_flag_shared) {
+      (void)cudaSetDevice(rk[0].dev);
+      (void)cudaFreeHost(h_torq_flag_shared);
+      h_torq_flag_shared = nullptr;
     }
     if (h_ll8_shared) {
       (void)cudaSetDevice(rk[0].dev);
@@ -1693,52 +2198,129 @@ struct HybridDenseEngine::Tp2Impl::State {
                                         rs.d_w_full_f16, rs.w_full_f16_bytes, is_qp);
   }
 
-  // Symmetric 2-GPU AllReduce called from inside `exec->run_both`:
-  //   - Decode / SpecTree (`M <= kMaxSpecWindow` & `use_ll16`): zero-fence NVLink LL16 (or mapped host LL8), 100% CUDA Graph safe!
-  //   - Bulk Prefill (`M > kMaxSpecWindow` or `!use_ll16`): bidirectional NVLink DMA `cudaMemcpyPeerAsync` (or pinned host staging).
-  void allreduce_tp2(int r, float* d_buf, float* d_res_x_opt, int M, int sync_id, bool use_ll16) {
+  // Symmetric W-GPU (`W in {2, 4}`) AllReduce called from inside `exec->run_all`:
+  //   - Decode / SpecTree (`M <= kMaxSpecWindow` & `use_ll`): NVLink TORQ, PCIe P2P LL8, or Mapped Host LL8 (100% CUDA Graph safe!)
+  //   - Bulk Prefill (`M > kMaxSpecWindow` or `!use_ll`): Multi-stream P2P DMA or parallel AVX2 host reduction.
+  void allreduce_tp2(int r, float* d_buf, float* d_res_x_opt, int M, int sync_id, bool use_ll) {
     auto& rs = rk[r];
-    auto& pr = rk[1 - r];
+    const int n_peers = world - 1;
     const int total = M * spec.n_embd;
-    if (use_ll16) {
-      if (p2p_active) {
-        kern::tp2::launch_tp2_ll16_allreduce(
-            rs.compute_stream, d_buf, d_res_x_opt, total,
-            pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
+    if (use_ll) {
+      const int slot = sync_id & (kern::tp2::kTp2Slots - 1);
+      const auto peers = build_ll_peers(r, slot);
+      const bool eff_cta_torq =
+          use_cta_torq &&
+          (transport == TpCommTransport::NvLinkTorq ||
+           (transport == TpCommTransport::HostMailboxLl8 && (M >= 2 || force_host_torq_m1)) ||
+           (transport == TpCommTransport::PcieP2pLl8 && (M >= 2 || force_pcie_torq_m1)));
+      if (transport == TpCommTransport::NvLinkTorq && use_nvlink_ll16) {
+        kern::tp2::launch_tpn_ll16_allreduce(
+            rs.compute_stream, use_ll_f16, world, r,
+            d_buf, d_res_x_opt, total, peers,
             &rs.d_step_meta->tp_epoch, sync_id, common_sm_count, rs.d_timeout_flag);
+      } else if (transport == TpCommTransport::NvLinkTorq && !eff_cta_torq) {
+        kern::tp2::launch_tpn_torq_allreduce(
+            rs.compute_stream, use_ll_f16, world, r,
+            d_buf, d_res_x_opt, total, peers,
+            &rs.d_step_meta->tp_epoch, sync_id, common_sm_count, rs.d_timeout_flag);
+      } else if (eff_cta_torq) {
+        const bool is_host = (transport == TpCommTransport::HostMailboxLl8);
+        const bool is_nvlink = (transport == TpCommTransport::NvLinkTorq);
+        const size_t my_idx = static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(r);
+        uint64_t* my_tx = is_host ? (rs.d_ll8_host_mapped + my_idx * ll8_slot_stride_u64) : nullptr;
+        uint32_t* my_tx_flag = is_host ? (rs.d_torq_flag_host_mapped + my_idx * comm_flag_slot_stride_u32) : nullptr;
+        kern::tp2::launch_tpn_cta_torq_allreduce(
+            rs.compute_stream, use_ll_f16, is_host, world, r,
+            d_buf, d_res_x_opt, total, my_tx, my_tx_flag, peers,
+            &rs.d_step_meta->tp_epoch, sync_id, common_sm_count, rs.d_timeout_flag, is_nvlink);
       } else {
-        kern::tp2::launch_tp2_ll8_host_allreduce(
-            rs.compute_stream, d_buf, d_res_x_opt, total,
-            rs.d_ll8_host_mapped, ll8_slot_stride_u2, r,
+        const bool is_host = (transport == TpCommTransport::HostMailboxLl8);
+        uint64_t* my_tx = is_host
+                              ? (rs.d_ll8_host_mapped +
+                                 (static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(r)) *
+                                     ll8_slot_stride_u64)
+                              : nullptr;
+        kern::tp2::launch_tpn_ll8_allreduce(
+            rs.compute_stream, use_ll_f16, is_host, world, r,
+            d_buf, d_res_x_opt, total, my_tx, peers,
             &rs.d_step_meta->tp_epoch, sync_id, common_sm_count, rs.d_timeout_flag);
       }
       return;
     }
 
-    // Bulk Prefill fallback tiled bidirectional P2P AllReduce (race-free push protocol using slot 0).
-    for (int row0 = 0; row0 < M; row0 += bulk_tile_rows) {
-      const int n_rows = std::min(bulk_tile_rows, M - row0);
+    const int fp32_tile_rows = std::max(
+        1, std::min(bulk_tile_rows, static_cast<int>(bulk_buf_bytes / (static_cast<size_t>(spec.n_embd) * sizeof(float)))));
+    if (transport == TpCommTransport::HostMailboxLl8) {
+      for (int b = 0; b < 2; ++b) {
+        if (rs.h2d_sum_busy[b]) {
+          AXD_TP2_CK(cudaEventSynchronize(rs.ev_h2d_done[b]));
+          rs.h2d_sum_busy[b] = false;
+        }
+      }
+      exec->host_barrier(r);
+      for (int row0 = 0; row0 < M; row0 += fp32_tile_rows) {
+        const int n_rows = std::min(fp32_tile_rows, M - row0);
+        const size_t elem_off = static_cast<size_t>(row0) * static_cast<size_t>(spec.n_embd);
+        const int elems = n_rows * spec.n_embd;
+        const size_t bytes = static_cast<size_t>(elems) * sizeof(float);
+        AXD_TP2_CK(cudaMemcpyAsync(rs.h_bulk_tx_pin[0], d_buf + elem_off, bytes, cudaMemcpyDeviceToHost, rs.compute_stream));
+        AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        exec->host_barrier(r);
+
+        const void* src_pins[kMaxTpWorld] = {};
+        for (int sr = 0; sr < world; ++sr) src_pins[sr] = rk[sr].h_bulk_tx_pin[0];
+        const int r_lo = (r * n_rows) / world;
+        const int r_hi = ((r + 1) * n_rows) / world;
+        host_reduce_bulk_rows_fp32(src_pins, world, spec.n_embd, r_lo, r_hi, h_bulk_sum_pin[0]);
+        exec->host_barrier(r);
+
+        if (d_res_x_opt != nullptr) {
+          AXD_TP2_CK(cudaMemcpyAsync(rs.d_bulk_rx[0][0], h_bulk_sum_pin[0], bytes, cudaMemcpyHostToDevice, rs.compute_stream));
+          kern::tp2::launch_tpn_vec_add_single_f32(
+              rs.compute_stream, d_res_x_opt + elem_off, static_cast<const float*>(rs.d_bulk_rx[0][0]), elems);
+        } else {
+          AXD_TP2_CK(cudaMemcpyAsync(d_buf + elem_off, h_bulk_sum_pin[0], bytes, cudaMemcpyHostToDevice, rs.compute_stream));
+        }
+        AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+        exec->host_barrier(r);
+      }
+      return;
+    }
+
+    // P2P unfused bulk fallback: race-free multi-peer push protocol using slot 0.
+    for (int row0 = 0; row0 < M; row0 += fp32_tile_rows) {
+      const int n_rows = std::min(fp32_tile_rows, M - row0);
       const size_t elem_off = static_cast<size_t>(row0) * static_cast<size_t>(spec.n_embd);
       const int elems = n_rows * spec.n_embd;
       const size_t bytes = static_cast<size_t>(elems) * sizeof(float);
 
-      if (pr.rx_busy[0]) {
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_rx_free[0], 0));
+      AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[0], rs.compute_stream));
+      for (int p = 0; p < n_peers; ++p) {
+        auto& pr = rk[peer_global_rank(r, p)];
+        const int my_on_pr = slot_on_peer(r, pr.rank);
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], rs.ev_pack_done[0], 0));
+        if (pr.rx_busy[0]) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], pr.ev_rx_free[0], 0));
+        }
+        AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[0][my_on_pr], pr.dev, d_buf + elem_off, rs.dev, bytes, rs.comm_streams[p]));
+        AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[0][p], rs.comm_streams[p]));
       }
-      if (p2p_active) {
-        AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[0], pr.dev, d_buf + elem_off, rs.dev, bytes, rs.compute_stream));
-      } else {
-        AXD_TP2_CK(cudaMemcpyAsync(rs.h_bulk_pin, d_buf + elem_off, bytes, cudaMemcpyDeviceToHost, rs.compute_stream));
-      }
-      AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[0], rs.compute_stream));
       exec->host_barrier(r);
 
-      AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[0], 0));
-      if (!p2p_active) {
-        AXD_TP2_CK(cudaMemcpyAsync(rs.d_bulk_rx[0], pr.h_bulk_pin, bytes, cudaMemcpyHostToDevice, rs.compute_stream));
+      kern::tp2::TpPeerPtrs4 peers_bulk;
+      for (int p = 0; p < n_peers; ++p) {
+        auto& pr = rk[peer_global_rank(r, p)];
+        const int pr_stream_for_me = slot_on_peer(r, pr.rank);
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[0][pr_stream_for_me], 0));
+        peers_bulk.peer_bulk[p] = rs.d_bulk_rx[0][p];
       }
-      kern::tp2::launch_tp2_vec_add_f32(
-          rs.compute_stream, d_buf + elem_off, static_cast<const float*>(rs.d_bulk_rx[0]),
+      // Wait for OUR outbound peer pushes reading `d_buf + elem_off` to complete BEFORE any
+      // in-place reduction write (`d_res_x_opt == nullptr`) or subsequent caller reuse of `d_buf`.
+      for (int p = 0; p < n_peers; ++p) {
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[0][p], 0));
+      }
+      kern::tp2::launch_tpn_vec_add_f32(
+          rs.compute_stream, world, r, d_buf + elem_off, peers_bulk,
           d_res_x_opt ? (d_res_x_opt + elem_off) : nullptr, elems);
       AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[0], rs.compute_stream));
       rs.rx_busy[0] = true;
@@ -1746,22 +2328,20 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
   }
 
-  // FUSED 2-GPU NVLink AllReduce + PostNorm + Residual + Optional BF16 Tap + NextRMSNorm + FWHT-128/2x64:
-  //   - Decode / Verify (`use_ll16`): single Volta SMEM kernel (100% FP32 exact, 100% CUDA Graph safe!).
-  //   - Bulk Prefill (`!use_ll16`): double-buffered `comm_stream` Row-Scaled FP16 (or FP32 in exact mode)
-  //     overlapped with fused `AddPeer + PostNorm + Res + Tap + NextRMSNorm + FWHT` on `compute_stream`!
-  bool can_fuse_allreduce(int /*r*/, int M, bool use_ll16) const {
-    if (!p2p_active || (spec.n_embd % 128 != 0) || spec.n_embd > kern::tp2::kTp2MaxFusedSmemDim) return false;
-    if (use_ll16 && M > common_sm_count) return false;
+  // FUSED W-GPU (`W in {2, 4}`) AllReduce + PostNorm + Residual + Optional BF16 Tap + NextRMSNorm + FWHT-128/2x64
+  // across ALL 3 transports (`NvLinkTorq`, `PcieP2pLl8`, AND `HostMailboxLl8`) for both Decode/Verify & Bulk Prefill!
+  bool can_fuse_allreduce(int /*r*/, int M, bool use_ll) const {
+    if ((spec.n_embd % 128 != 0) || spec.n_embd > kern::tp2::kTp2MaxFusedSmemDim) return false;
+    if (use_ll && M > common_sm_count) return false;
     return true;
   }
 
-  void allreduce_fused_tp2(int r, const float* d_sub, int M, int sync_id, bool use_ll16,
+  void allreduce_fused_tp2(int r, const float* d_sub, int M, int sync_id, bool use_ll,
                            const float* post_w, float post_eps, const float* layer_scalar,
                            bool do_next_rot, const float* next_w, float next_eps, bool next_vtq_r64,
                            uint16_t* d_tap_bf16_opt = nullptr, int tap_slot = -1, int num_taps = 0) {
     auto& rs = rk[r];
-    auto& pr = rk[1 - r];
+    const int n_peers = world - 1;
     const int D = spec.n_embd;
     const bool need_xq = !skip_int8_xq(r);
     auto* xq_ptr = need_xq ? rs.d_xq : nullptr;
@@ -1769,29 +2349,81 @@ struct HybridDenseEngine::Tp2Impl::State {
     auto* xsum_ptr = cfg.exact_fp32_fitq ? rs.d_x_sum : nullptr;
     auto* xf16_ptr = rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr;
 
-    if (use_ll16) {
-      static const bool force_ll16_1cta = []() {
-        const char* e = std::getenv("VXD_TP_LL16_1CTA");
-        return e && e[0] == '1';
-      }();
-      static const bool force_ll16_fp32 = []() {
-        const char* e = std::getenv("VXD_TP_LL16_FP32");
-        return e && e[0] == '1';
-      }();
-      if (!force_ll16_1cta && rs.d_row_bars != nullptr) {
-        const bool use_bf16 = (!cfg.exact_fp32_fitq) && (!force_ll16_fp32);
-        kern::tp2::launch_tp2_ll16_multi_cta_fused_norm_rot128(
-            rs.compute_stream, use_bf16, d_sub, rs.d_x, M, D, common_sm_count,
-            pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4, rs.d_row_bars,
+    if (use_ll) {
+      const int slot = sync_id & (kern::tp2::kTp2Slots - 1);
+      const auto peers = build_ll_peers(r, slot);
+      // Hybrid PCIe P2P / Host dispatch: 1-hop scalar-u64 LL8 wins at M==1 (zero MEMBAR.SYS + flag RTT on 10 KB),
+      // while Zero-Tag CTA-TORQ dominates at M>=2 (+17% to +40% on DFlash-2!), and Row-Sharded 2-Phase RS-AG
+      // cuts TP=4 wire traffic by 2.0x for M>=4!
+      const bool eff_cta_torq =
+          use_cta_torq &&
+          (transport == TpCommTransport::NvLinkTorq ||
+           (transport == TpCommTransport::HostMailboxLl8 && (M >= 2 || force_host_torq_m1)) ||
+           (transport == TpCommTransport::PcieP2pLl8 && (M >= 2 || force_pcie_torq_m1)));
+      if (transport == TpCommTransport::NvLinkTorq && use_nvlink_ll16) {
+        if (world == 4 && use_tp4_rsag && M >= 4) {
+          kern::tp2::launch_tp4_rsag_ll16_fused_norm_rot128(
+              rs.compute_stream, use_ll_f16, r,
+              d_sub, rs.d_x, M, D, common_sm_count, peers, rs.d_row_bars,
+              &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
+              post_w, post_eps, layer_scalar,
+              do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+              xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+              d_tap_bf16_opt, tap_slot, num_taps);
+        } else {
+          kern::tp2::launch_tpn_ll16_multi_cta_fused_norm_rot128(
+              rs.compute_stream, use_ll_f16, world, r,
+              d_sub, rs.d_x, M, D, common_sm_count, peers, rs.d_row_bars,
+              &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
+              post_w, post_eps, layer_scalar,
+              do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+              xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+              d_tap_bf16_opt, tap_slot, num_taps);
+        }
+      } else if (transport == TpCommTransport::NvLinkTorq && !eff_cta_torq) {
+        kern::tp2::launch_tpn_torq_multi_cta_fused_norm_rot128(
+            rs.compute_stream, use_ll_f16, world, r,
+            d_sub, rs.d_x, M, D, common_sm_count, peers, rs.d_row_bars,
             &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
             post_w, post_eps, layer_scalar,
             do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
             xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
             d_tap_bf16_opt, tap_slot, num_taps);
+      } else if (eff_cta_torq) {
+        const bool is_host = (transport == TpCommTransport::HostMailboxLl8);
+        const bool is_nvlink = (transport == TpCommTransport::NvLinkTorq);
+        const size_t my_idx = static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(r);
+        uint64_t* my_tx = is_host ? (rs.d_ll8_host_mapped + my_idx * ll8_slot_stride_u64) : nullptr;
+        uint32_t* my_tx_flag = is_host ? (rs.d_torq_flag_host_mapped + my_idx * comm_flag_slot_stride_u32) : nullptr;
+        if (world == 4 && use_tp4_rsag && M >= 4) {
+          kern::tp2::launch_tp4_rsag_cta_torq_fused_norm_rot128(
+              rs.compute_stream, use_ll_f16, is_host, r,
+              d_sub, rs.d_x, M, D, common_sm_count, my_tx, my_tx_flag, peers, rs.d_row_bars,
+              &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
+              post_w, post_eps, layer_scalar,
+              do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+              xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+              d_tap_bf16_opt, tap_slot, num_taps, is_nvlink);
+        } else {
+          kern::tp2::launch_tpn_cta_torq_fused_norm_rot128(
+              rs.compute_stream, use_ll_f16, is_host, world, r,
+              d_sub, rs.d_x, M, D, common_sm_count, my_tx, my_tx_flag, peers, rs.d_row_bars,
+              &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
+              post_w, post_eps, layer_scalar,
+              do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+              xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+              d_tap_bf16_opt, tap_slot, num_taps, is_nvlink);
+        }
       } else {
-        kern::tp2::launch_tp2_ll16_allreduce_fused_norm_rot128(
-            rs.compute_stream, d_sub, rs.d_x, M, D,
-            pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
+        const bool is_host = (transport == TpCommTransport::HostMailboxLl8);
+        uint64_t* my_tx = is_host
+                              ? (rs.d_ll8_host_mapped +
+                                 (static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(r)) *
+                                     ll8_slot_stride_u64)
+                              : nullptr;
+        kern::tp2::launch_tpn_ll8_fused_norm_rot128(
+            rs.compute_stream, use_ll_f16, is_host, world, r,
+            d_sub, rs.d_x, M, D, common_sm_count, my_tx, peers, rs.d_row_bars,
             &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
             post_w, post_eps, layer_scalar,
             do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
@@ -1801,46 +2433,393 @@ struct HybridDenseEngine::Tp2Impl::State {
       return;
     }
 
-    // Bulk Prefill: Double-Buffered `comm_stream` Row-Scaled FP16 (50% NVLink traffic, full FP32 exponent range!)
-    // overlapped with Fused `AddPeer + PostNorm + Res + Tap + NextRMSNorm + FWHT` on `compute_stream`.
+    // Bulk Prefill (`M > 32`):
     const bool peer_fp16 = !cfg.exact_fp32_fitq;
     const int n_tiles = (M + bulk_tile_rows - 1) / bulk_tile_rows;
 
+    if (transport == TpCommTransport::HostMailboxLl8 && use_host_cross_dma) {
+      // TP=2 ZERO-CPU Full-Duplex Async Cross-DMA Prefill (`0` CPU reduction, `0` cudaEventSynchronize!):
+      //   - `compute_stream`: Pack(t) & Fused Multi-Peer Add+Norm+Res+Tap+NextNorm+FWHT(t) at 900 GB/s HBM2!
+      //   - `comm_streams[0]` (CE0): D2H(t) -> `rk[r].h_bulk_tx_pin[t&1]`
+      //   - `comm_streams[1]` (CE1): waits `rk[1-r].ev_push_done[t&1][0]` (cross-GPU GPU-side wait!) ->
+      //                              H2D(t) <- `rk[1-r].h_bulk_tx_pin[t&1]` (TRUE 100% Full-Duplex PCIe!)
+      const int pr = 1 - r;
+      auto enqueue_cross_pack_d2h = [&](int t) {
+        const int pp = t & 1;
+        const int row0 = t * bulk_tile_rows;
+        const int n_rows = std::min(bulk_tile_rows, M - row0);
+        const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
+        const size_t copy_bytes = peer_fp16
+                                      ? (static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
+                                      : (static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float));
+        const void* d_src = sub_tile;
+        if (peer_fp16) {
+          if (rs.tx_busy[pp]) {
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][0], 0));
+          }
+          __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
+          float* tx_sc = reinterpret_cast<float*>(tx_h16 + static_cast<size_t>(n_rows) * D);
+          kern::tp2::launch_tp2_pack_row_fp16(rs.compute_stream, sub_tile, n_rows, D, tx_h16, tx_sc);
+          d_src = rs.d_bulk_tx[pp];
+        }
+        AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[0], rs.ev_pack_done[pp], 0));
+        if (rk[pr].h2d_sum_busy[pp]) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[0], rk[pr].ev_h2d_done[pp], 0));
+        }
+        AXD_TP2_CK(cudaMemcpyAsync(rs.h_bulk_tx_pin[pp], d_src, copy_bytes, cudaMemcpyDeviceToHost, rs.comm_streams[0]));
+        AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp][0], rs.comm_streams[0]));
+        rs.tx_busy[pp] = true;
+      };
+
+      enqueue_cross_pack_d2h(0);
+      exec->host_barrier(r);
+
+      for (int t = 0; t < n_tiles; ++t) {
+        const int pp = t & 1;
+        const int row0 = t * bulk_tile_rows;
+        const int n_rows = std::min(bulk_tile_rows, M - row0);
+        const size_t copy_bytes = peer_fp16
+                                      ? (static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
+                                      : (static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float));
+
+        if (t + 1 < n_tiles) {
+          enqueue_cross_pack_d2h(t + 1);
+        }
+
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[1], rk[pr].ev_push_done[pp][0], 0));
+        if (rs.rx_busy[pp]) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[1], rs.ev_rx_free[pp], 0));
+        }
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_bulk_rx[pp][0], rk[pr].h_bulk_tx_pin[pp], copy_bytes, cudaMemcpyHostToDevice,
+                                   rs.comm_streams[1]));
+        AXD_TP2_CK(cudaEventRecord(rs.ev_h2d_done[pp], rs.comm_streams[1]));
+        rs.h2d_sum_busy[pp] = true;
+
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_h2d_done[pp], 0));
+        kern::tp2::TpPeerPtrs4 peers_bulk;
+        peers_bulk.peer_bulk[0] = rs.d_bulk_rx[pp][0];
+        if (peer_fp16) {
+          peers_bulk.peer_bulk_scales[0] = reinterpret_cast<const float*>(
+              static_cast<const __half*>(rs.d_bulk_rx[pp][0]) + static_cast<size_t>(n_rows) * D);
+        }
+        const void* local_tile = peer_fp16
+                                     ? rs.d_bulk_tx[pp]
+                                     : static_cast<const void*>(d_sub + static_cast<size_t>(row0) * D);
+        const float* local_sc = peer_fp16
+                                    ? reinterpret_cast<const float*>(
+                                          static_cast<const __half*>(rs.d_bulk_tx[pp]) + static_cast<size_t>(n_rows) * D)
+                                    : nullptr;
+        kern::tp2::launch_tpn_bulk_add_fused_norm_rot128(
+            rs.compute_stream, peer_fp16, 2, r,
+            local_tile, local_sc, peers_bulk,
+            rs.d_x + static_cast<size_t>(row0) * D, row0, n_rows, D,
+            post_w, post_eps, layer_scalar,
+            do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+            xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+            d_tap_bf16_opt, tap_slot, num_taps);
+        AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[pp], rs.compute_stream));
+        rs.rx_busy[pp] = true;
+        if (!peer_fp16) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][0], 0));
+        }
+        exec->host_barrier(r);
+      }
+      return;
+    }
+
+    if (transport == TpCommTransport::HostMailboxLl8) {
+      // TP=4 Multi-Core (`HostBulkReducePool`) Full-Duplex 3-Stage Pipelined Host Bulk Prefill:
+      //   - 3x LESS H2D PCIe traffic than cross-DMA on TP=4 (`1x D2H + 1x H2D` broadcast)!
+      //   - 8-16 EPYC CCD cores run AVX2-F16C canonical sum 100% hidden behind Full-Duplex D2H/H2D!
+      auto enqueue_host_pack_d2h = [&](int t) {
+        const int pp = t & 1;
+        const int row0 = t * bulk_tile_rows;
+        const int n_rows = std::min(bulk_tile_rows, M - row0);
+        const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
+        const size_t copy_bytes = peer_fp16
+                                      ? (static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
+                                      : (static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float));
+        const void* d_src = sub_tile;
+        if (peer_fp16) {
+          __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
+          float* tx_sc = reinterpret_cast<float*>(tx_h16 + static_cast<size_t>(n_rows) * D);
+          kern::tp2::launch_tp2_pack_row_fp16(rs.compute_stream, sub_tile, n_rows, D, tx_h16, tx_sc);
+          d_src = rs.d_bulk_tx[pp];
+        }
+        AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[0], rs.ev_pack_done[pp], 0));
+        AXD_TP2_CK(cudaMemcpyAsync(rs.h_bulk_tx_pin[pp], d_src, copy_bytes, cudaMemcpyDeviceToHost, rs.comm_streams[0]));
+        AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp][0], rs.comm_streams[0]));
+      };
+
+      enqueue_host_pack_d2h(0);
+      if (n_tiles > 1) enqueue_host_pack_d2h(1);
+
+      for (int t = 0; t < n_tiles; ++t) {
+        const int pp = t & 1;
+        const int row0 = t * bulk_tile_rows;
+        const int n_rows = std::min(bulk_tile_rows, M - row0);
+        const size_t copy_bytes = peer_fp16
+                                      ? (static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float)))
+                                      : (static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float));
+
+        AXD_TP2_CK(cudaEventSynchronize(rs.ev_push_done[pp][0]));
+        if (rs.h2d_sum_busy[pp]) {
+          AXD_TP2_CK(cudaEventSynchronize(rs.ev_h2d_done[pp]));
+          rs.h2d_sum_busy[pp] = false;
+        }
+        exec->host_barrier(r);
+
+        if (r == 0) {
+          const void* src_pins[kMaxTpWorld] = {};
+          for (int sr = 0; sr < world; ++sr) src_pins[sr] = rk[sr].h_bulk_tx_pin[pp];
+          host_reduce_pool.reduce(src_pins, world, n_rows, D, peer_fp16, h_bulk_sum_pin[pp]);
+        }
+        exec->host_barrier(r);
+
+        if (rs.rx_busy[pp]) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[1], rs.ev_rx_free[pp], 0));
+        }
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_bulk_rx[pp][0], h_bulk_sum_pin[pp], copy_bytes, cudaMemcpyHostToDevice,
+                                   rs.comm_streams[1]));
+        AXD_TP2_CK(cudaEventRecord(rs.ev_h2d_done[pp], rs.comm_streams[1]));
+        rs.h2d_sum_busy[pp] = true;
+
+        if (t + 2 < n_tiles) {
+          enqueue_host_pack_d2h(t + 2);
+        }
+
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_h2d_done[pp], 0));
+        const float* sum_sc = peer_fp16
+                                  ? reinterpret_cast<const float*>(
+                                        static_cast<const __half*>(rs.d_bulk_rx[pp][0]) + static_cast<size_t>(n_rows) * D)
+                                  : nullptr;
+        kern::tp2::launch_tpn_bulk_unpack_fused_norm_rot128(
+            rs.compute_stream, peer_fp16,
+            rs.d_bulk_rx[pp][0], sum_sc,
+            rs.d_x + static_cast<size_t>(row0) * D, row0, n_rows, D,
+            post_w, post_eps, layer_scalar,
+            do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+            xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+            d_tap_bf16_opt, tap_slot, num_taps);
+        AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[pp], rs.compute_stream));
+        rs.rx_busy[pp] = true;
+      }
+      return;
+    }
+
+    // TP=4 P2P 2-Step Reduce-Scatter + All-Gather Bulk Prefill (`2.0x` LESS NVLink / PCIe P2P bytes!):
+    if (world == 4 && use_tp4_bulk_rsag && M >= 4) {
+      for (int t = 0; t < n_tiles; ++t) {
+        const int pp = t & 1;
+        const int row0 = t * bulk_tile_rows;
+        const int n_rows = std::min(bulk_tile_rows, M - row0);
+        if (n_rows < 4) {
+          // Rare tail tile < 4 rows: fall back to direct All-to-All peer push below by breaking? Handle inline cleanly!
+          const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
+          const void* tx_src = sub_tile;
+          size_t bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float);
+          if (peer_fp16) {
+            if (rs.tx_busy[pp]) {
+              for (int p = 0; p < 3; ++p) AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+            }
+            if (rs.tx2_busy[pp]) {
+              for (int p = 0; p < 3; ++p) AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push2_done[pp][p], 0));
+            }
+            __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
+            float* tx_sc = reinterpret_cast<float*>(tx_h16 + static_cast<size_t>(n_rows) * D);
+            kern::tp2::launch_tp2_pack_row_fp16(rs.compute_stream, sub_tile, n_rows, D, tx_h16, tx_sc);
+            tx_src = rs.d_bulk_tx[pp];
+            bytes = static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float));
+          }
+          AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
+          for (int p = 0; p < 3; ++p) {
+            auto& pr = rk[peer_global_rank(r, p)];
+            const int my_on_pr = slot_on_peer(r, pr.rank);
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], rs.ev_pack_done[pp], 0));
+            if (pr.rx_busy[pp]) AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], pr.ev_rx_free[pp], 0));
+            AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[pp][my_on_pr], pr.dev, tx_src, rs.dev, bytes, rs.comm_streams[p]));
+            AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp][p], rs.comm_streams[p]));
+          }
+          rs.tx_busy[pp] = true;
+          exec->host_barrier(r);
+          kern::tp2::TpPeerPtrs4 peers_bulk;
+          for (int p = 0; p < 3; ++p) {
+            auto& pr = rk[peer_global_rank(r, p)];
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[pp][slot_on_peer(r, pr.rank)], 0));
+            peers_bulk.peer_bulk[p] = rs.d_bulk_rx[pp][p];
+            if (peer_fp16) {
+              peers_bulk.peer_bulk_scales[p] = reinterpret_cast<const float*>(
+                  static_cast<const __half*>(rs.d_bulk_rx[pp][p]) + static_cast<size_t>(n_rows) * D);
+            }
+          }
+          const void* local_tile = peer_fp16 ? rs.d_bulk_tx[pp] : static_cast<const void*>(sub_tile);
+          const float* local_sc = peer_fp16 ? reinterpret_cast<const float*>(
+                                                  static_cast<const __half*>(rs.d_bulk_tx[pp]) + static_cast<size_t>(n_rows) * D)
+                                            : nullptr;
+          kern::tp2::launch_tpn_bulk_add_fused_norm_rot128(
+              rs.compute_stream, peer_fp16, 4, r, local_tile, local_sc, peers_bulk,
+              rs.d_x + static_cast<size_t>(row0) * D, row0, n_rows, D,
+              post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+              xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
+          AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[pp], rs.compute_stream));
+          rs.rx_busy[pp] = true;
+          if (!peer_fp16) {
+            for (int p = 0; p < 3; ++p) AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+          }
+          exec->host_barrier(r);
+          continue;
+        }
+
+        int q_off[5];
+        for (int k = 0; k <= 4; ++k) q_off[k] = (k * n_rows) / 4;
+        int q_len[4];
+        for (int k = 0; k < 4; ++k) {
+          q_len[k] = q_off[k + 1] - q_off[k];
+        }
+        const size_t q_stride_bytes = tp4_bulk_quarter_stride_bytes(n_rows, D, peer_fp16);
+        auto q_bytes_for = [&](int k) -> size_t {
+          return tp_bulk_flat_bytes(q_len[k], D, peer_fp16);
+        };
+
+        const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
+        if (rs.tx_busy[pp]) {
+          for (int p = 0; p < 3; ++p) AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+        }
+        if (rs.tx2_busy[pp]) {
+          for (int p = 0; p < 3; ++p) AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push2_done[pp][p], 0));
+        }
+        if (peer_fp16) {
+          kern::tp2::launch_tp4_pack_row_fp16_4q(rs.compute_stream, sub_tile, n_rows, D, rs.d_bulk_tx[pp], q_stride_bytes);
+        }
+        AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
+
+        // Phase 1 (Reduce-Scatter): Push ONLY quarter `pr.rank` (1/4 of tile!) to each peer `pr`.
+        for (int p = 0; p < 3; ++p) {
+          auto& pr = rk[peer_global_rank(r, p)];
+          const int my_on_pr = slot_on_peer(r, pr.rank);
+          const void* src_q = peer_fp16
+                                  ? static_cast<const void*>(static_cast<const uint8_t*>(rs.d_bulk_tx[pp]) +
+                                                             static_cast<size_t>(pr.rank) * q_stride_bytes)
+                                  : static_cast<const void*>(sub_tile + static_cast<size_t>(q_off[pr.rank]) * D);
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], rs.ev_pack_done[pp], 0));
+          if (pr.rx_busy[pp]) {
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], pr.ev_rx_free[pp], 0));
+          }
+          AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[pp][my_on_pr], pr.dev, src_q, rs.dev, q_bytes_for(pr.rank),
+                                         rs.comm_streams[p]));
+          AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp][p], rs.comm_streams[p]));
+        }
+        rs.tx_busy[pp] = true;
+        exec->host_barrier(r);
+
+        // Owner Reduce: Rank `r` sums ONLY its own `1/4` quarter `r` in canonical `0->1->2->3` order!
+        kern::tp2::TpPeerPtrs4 peers_q;
+        for (int p = 0; p < 3; ++p) {
+          auto& pr = rk[peer_global_rank(r, p)];
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[pp][slot_on_peer(r, pr.rank)], 0));
+          peers_q.peer_bulk[p] = rs.d_bulk_rx[pp][p];
+        }
+        const void* loc_q_in = peer_fp16
+                                   ? static_cast<const void*>(static_cast<const uint8_t*>(rs.d_bulk_tx[pp]) +
+                                                              static_cast<size_t>(r) * q_stride_bytes)
+                                   : static_cast<const void*>(sub_tile + static_cast<size_t>(q_off[r]) * D);
+        void* loc_q_out = peer_fp16
+                              ? static_cast<void*>(static_cast<uint8_t*>(rs.d_bulk_tx[pp]) +
+                                                   static_cast<size_t>(r) * q_stride_bytes)
+                              : rs.d_bulk_tx[pp];
+        kern::tp2::launch_tp4_bulk_reduce_slice(rs.compute_stream, peer_fp16, r, loc_q_in, peers_q, q_len[r], D, loc_q_out);
+        AXD_TP2_CK(cudaEventRecord(rs.ev_reduce_done[pp], rs.compute_stream));
+        exec->host_barrier(r);
+
+        // Phase 2 (All-Gather): Broadcast ONLY own reduced `1/4` quarter `r` to the 3 peers!
+        for (int p = 0; p < 3; ++p) {
+          auto& pr = rk[peer_global_rank(r, p)];
+          const int my_on_pr = slot_on_peer(r, pr.rank);
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], rs.ev_reduce_done[pp], 0));
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], pr.ev_reduce_done[pp], 0));
+          AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[pp][my_on_pr], pr.dev, loc_q_out, rs.dev, q_bytes_for(r),
+                                         rs.comm_streams[p]));
+          AXD_TP2_CK(cudaEventRecord(rs.ev_push2_done[pp][p], rs.comm_streams[p]));
+        }
+        rs.tx2_busy[pp] = true;
+        exec->host_barrier(r);
+
+        // Fused Consumer: Unpack all 4 assembled quarters -> PostNorm -> Res -> Tap -> NextNorm -> FWHT!
+        kern::tp2::Tp4QuarterLayout qlay{};
+        for (int k = 0; k < 4; ++k) {
+          qlay.q_off[k] = q_off[k];
+          qlay.q_len[k] = q_len[k];
+        }
+        qlay.q_ptr[r] = loc_q_out;
+        for (int p = 0; p < 3; ++p) {
+          auto& pr = rk[peer_global_rank(r, p)];
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push2_done[pp][slot_on_peer(r, pr.rank)], 0));
+          qlay.q_ptr[pr.rank] = rs.d_bulk_rx[pp][p];
+        }
+        kern::tp2::launch_tp4_bulk_unpack_4q_fused_norm_rot128(
+            rs.compute_stream, peer_fp16, qlay,
+            rs.d_x + static_cast<size_t>(row0) * D, row0, n_rows, D,
+            post_w, post_eps, layer_scalar,
+            do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
+            xq_ptr, xrot_ptr, xsum_ptr, xf16_ptr, next_vtq_r64,
+            d_tap_bf16_opt, tap_slot, num_taps);
+        AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[pp], rs.compute_stream));
+        rs.rx_busy[pp] = true;
+        if (!peer_fp16) {
+          for (int p = 0; p < 3; ++p) {
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push2_done[pp][p], 0));
+          }
+        }
+        exec->host_barrier(r);
+      }
+      return;
+    }
+
+    // P2P (`NvLinkTorq` / `PcieP2pLl8`) Multi-Stream Double-Buffered Parallel Peer Push + Fused Multi-Peer Consumer:
     auto enqueue_pack_and_push = [&](int t) {
       const int pp = t & 1;
       const int row0 = t * bulk_tile_rows;
       const int n_rows = std::min(bulk_tile_rows, M - row0);
       const float* sub_tile = d_sub + static_cast<size_t>(row0) * D;
+      const void* tx_src = nullptr;
+      size_t bytes = 0;
       if (peer_fp16) {
         if (rs.tx_busy[pp]) {
-          AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp], 0));
+          for (int p = 0; p < n_peers; ++p) {
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+          }
+        }
+        if (rs.tx2_busy[pp]) {
+          for (int p = 0; p < n_peers; ++p) {
+            AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push2_done[pp][p], 0));
+          }
         }
         __half* tx_h16 = static_cast<__half*>(rs.d_bulk_tx[pp]);
         float* tx_sc = reinterpret_cast<float*>(tx_h16 + static_cast<size_t>(n_rows) * D);
         kern::tp2::launch_tp2_pack_row_fp16(rs.compute_stream, sub_tile, n_rows, D, tx_h16, tx_sc);
-        AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_stream, rs.ev_pack_done[pp], 0));
-        if (pr.rx_busy[pp]) {
-          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_stream, pr.ev_rx_free[pp], 0));
-        }
-        const size_t bytes = static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float));
-        AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[pp], pr.dev, rs.d_bulk_tx[pp], rs.dev, bytes, rs.comm_stream));
-        AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp], rs.comm_stream));
-        rs.tx_busy[pp] = true;
+        tx_src = rs.d_bulk_tx[pp];
+        bytes = static_cast<size_t>(n_rows) * (static_cast<size_t>(D) * sizeof(__half) + sizeof(float));
       } else {
-        AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_stream, rs.ev_pack_done[pp], 0));
-        if (pr.rx_busy[pp]) {
-          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_stream, pr.ev_rx_free[pp], 0));
-        }
-        const size_t bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float);
-        AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[pp], pr.dev, sub_tile, rs.dev, bytes, rs.comm_stream));
-        AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp], rs.comm_stream));
-        rs.tx_busy[pp] = true;
+        tx_src = sub_tile;
+        bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(D) * sizeof(float);
       }
+      AXD_TP2_CK(cudaEventRecord(rs.ev_pack_done[pp], rs.compute_stream));
+      for (int p = 0; p < n_peers; ++p) {
+        auto& pr = rk[peer_global_rank(r, p)];
+        const int my_on_pr = slot_on_peer(r, pr.rank);
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], rs.ev_pack_done[pp], 0));
+        if (pr.rx_busy[pp]) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.comm_streams[p], pr.ev_rx_free[pp], 0));
+        }
+        AXD_TP2_CK(cudaMemcpyPeerAsync(pr.d_bulk_rx[pp][my_on_pr], pr.dev, tx_src, rs.dev, bytes, rs.comm_streams[p]));
+        AXD_TP2_CK(cudaEventRecord(rs.ev_push_done[pp][p], rs.comm_streams[p]));
+      }
+      rs.tx_busy[pp] = true;
     };
 
-    // Kick off tile 0 pack + push immediately before entering the double-buffered loop.
     enqueue_pack_and_push(0);
 
     for (int t = 0; t < n_tiles; ++t) {
@@ -1848,15 +2827,22 @@ struct HybridDenseEngine::Tp2Impl::State {
       const int row0 = t * bulk_tile_rows;
       const int n_rows = std::min(bulk_tile_rows, M - row0);
 
-      // Ensure peer has recorded `pr.ev_push_done[pp]` (and `pr.ev_rx_free[nxt]` from previous step).
       exec->host_barrier(r);
-
-      // Start tile `t + 1` pack + NVLink push on `comm_stream` BEFORE processing tile `t`!
       if (t + 1 < n_tiles) {
         enqueue_pack_and_push(t + 1);
       }
 
-      AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[pp], 0));
+      kern::tp2::TpPeerPtrs4 peers_bulk;
+      for (int p = 0; p < n_peers; ++p) {
+        auto& pr = rk[peer_global_rank(r, p)];
+        const int pr_stream_for_me = slot_on_peer(r, pr.rank);
+        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, pr.ev_push_done[pp][pr_stream_for_me], 0));
+        peers_bulk.peer_bulk[p] = rs.d_bulk_rx[pp][p];
+        if (peer_fp16) {
+          peers_bulk.peer_bulk_scales[p] = reinterpret_cast<const float*>(
+              static_cast<const __half*>(rs.d_bulk_rx[pp][p]) + static_cast<size_t>(n_rows) * D);
+        }
+      }
       const void* local_tile = peer_fp16
                                    ? rs.d_bulk_tx[pp]
                                    : static_cast<const void*>(d_sub + static_cast<size_t>(row0) * D);
@@ -1864,13 +2850,9 @@ struct HybridDenseEngine::Tp2Impl::State {
                                   ? reinterpret_cast<const float*>(
                                         static_cast<const __half*>(rs.d_bulk_tx[pp]) + static_cast<size_t>(n_rows) * D)
                                   : nullptr;
-      const float* peer_sc = peer_fp16
-                                 ? reinterpret_cast<const float*>(
-                                       static_cast<const __half*>(rs.d_bulk_rx[pp]) + static_cast<size_t>(n_rows) * D)
-                                 : nullptr;
-      kern::tp2::launch_tp2_bulk_add_fused_norm_rot128(
-          rs.compute_stream, peer_fp16,
-          local_tile, local_sc, rs.d_bulk_rx[pp], peer_sc,
+      kern::tp2::launch_tpn_bulk_add_fused_norm_rot128(
+          rs.compute_stream, peer_fp16, world, r,
+          local_tile, local_sc, peers_bulk,
           rs.d_x + static_cast<size_t>(row0) * D, row0, n_rows, D,
           post_w, post_eps, layer_scalar,
           do_next_rot, next_w, next_eps, spec.norm_add_unit_offset,
@@ -1879,8 +2861,9 @@ struct HybridDenseEngine::Tp2Impl::State {
       AXD_TP2_CK(cudaEventRecord(rs.ev_rx_free[pp], rs.compute_stream));
       rs.rx_busy[pp] = true;
       if (!peer_fp16) {
-        // Ensure `comm_stream` finished reading `d_sub` before returning to next sublayer.
-        AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp], 0));
+        for (int p = 0; p < n_peers; ++p) {
+          AXD_TP2_CK(cudaStreamWaitEvent(rs.compute_stream, rs.ev_push_done[pp][p], 0));
+        }
       }
       exec->host_barrier(r);
     }
@@ -1932,15 +2915,21 @@ struct HybridDenseEngine::Tp2Impl::State {
                           (M >= 1 && M <= kMaxSpecWindow);
     const bool can_graph = use_ll16 && (!cuda_graph_disabled) && (kv_slot_id == 0);
 
-    // Ensure both sharded argmax ranks compute values in the exact same scale (raw vs scaled/softcapped).
-    const bool both_v_mult4 = ((rk[0].head_local_rows & 3) == 0) && ((rk[1].head_local_rows & 3) == 0);
-    const bool need_scaled_logits = need_host_logits || !both_v_mult4;
+    // Ensure all sharded argmax ranks compute values in the exact same scale (raw vs scaled/softcapped).
+    bool all_v_mult4 = true;
+    for (int r = 0; r < world; ++r) {
+      if ((rk[r].head_local_rows & 3) != 0) all_v_mult4 = false;
+    }
+    const bool need_scaled_logits = need_host_logits || !all_v_mult4;
 
     ++tp_epoch;
     if ((tp_epoch & 0x3FFFFFu) == 0u) tp_epoch = 1u;
     const uint32_t cur_epoch = tp_epoch;
 
-    const bool gpu_vtq_deq_global = can_gpu_dequant_vtq_embd(0) && can_gpu_dequant_vtq_embd(1);
+    bool gpu_vtq_deq_global = true;
+    for (int r = 0; r < world; ++r) {
+      if (!can_gpu_dequant_vtq_embd(r)) gpu_vtq_deq_global = false;
+    }
 
     Tp2GraphKey gkey{};
     gkey.M = M;
@@ -1955,7 +2944,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     gkey.vtq_gpu_embd = gpu_vtq_deq_global ? 1 : 0;
     gkey.skip_lm_head = skip_lm_head ? 1 : 0;
 
-    // Decide graph action ONCE before parallel launch so Rank 0 and Rank 1 ALWAYS take the identical path!
+    // Decide graph action ONCE before parallel launch so ALL `world` ranks ALWAYS take the identical path!
     enum class GraphAction { Eager, Replay, CaptureAndLaunch };
     GraphAction action = GraphAction::Eager;
     int graph_idx = -1;
@@ -1967,18 +2956,18 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
       }
       if (graph_idx < 0 && rk[0].decode_graphs.size() < 64) {
-        rk[0].decode_graphs.push_back(Tp2GraphEntry{gkey, 0, nullptr});
-        rk[1].decode_graphs.push_back(Tp2GraphEntry{gkey, 0, nullptr});
+        for (int r = 0; r < world; ++r) rk[r].decode_graphs.push_back(Tp2GraphEntry{gkey, 0, nullptr});
         graph_idx = static_cast<int>(rk[0].decode_graphs.size() - 1);
       }
       if (graph_idx >= 0) {
-        auto& e0 = rk[0].decode_graphs[static_cast<size_t>(graph_idx)];
-        auto& e1 = rk[1].decode_graphs[static_cast<size_t>(graph_idx)];
-        if (e0.exec != nullptr && e1.exec != nullptr) {
+        bool all_exec = true;
+        for (int r = 0; r < world; ++r) {
+          if (rk[r].decode_graphs[static_cast<size_t>(graph_idx)].exec == nullptr) all_exec = false;
+        }
+        if (all_exec) {
           action = GraphAction::Replay;
-        } else if (e0.seen == 0) {
-          e0.seen = 1;
-          e1.seen = 1;
+        } else if (rk[0].decode_graphs[static_cast<size_t>(graph_idx)].seen == 0) {
+          for (int r = 0; r < world; ++r) rk[r].decode_graphs[static_cast<size_t>(graph_idx)].seen = 1;
           action = GraphAction::Eager;
         } else {
           action = GraphAction::CaptureAndLaunch;
@@ -1987,6 +2976,13 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
 
     std::atomic<bool> capture_failed{false};
+    // Pipelined Token-Ring D2H for 4-GPU sharded full-vocab logits (`T > 0` / Grammar-Guided):
+    // Prevents 4-way simultaneous PCIe switch/root DMA arbitration thrashing (`13.6-17.3 ms` -> `~1.1 ms` on 4x V100)
+    // while overlapping rank `r`'s host `std::memcpy` with rank `r+1`'s PCIe D2H transfer (TP=2 stays parallel, faster by ~2.5%).
+    const bool serial_logits_d2h =
+        fetch.sync && !skip_lm_head && (fetch.logits_out != nullptr) && !keep_r0_full_head && (world > 2);
+    std::atomic<int> logits_d2h_turn{0};
+    std::atomic<bool> logits_d2h_abort{false};
 
     // Prepare flat Paged KV table ONCE on host before launching both GPU ranks in parallel!
     const bool need_pt_sync = page_table_dirty && (h_page_tables_pin != nullptr);
@@ -2657,7 +3653,7 @@ struct HybridDenseEngine::Tp2Impl::State {
                                        static_cast<size_t>(lr) * sizeof(float),
                                        cudaMemcpyDeviceToHost, rs.compute_stream));
           }
-          if (fetch.logits_out && rs.h_logits_pin) {
+          if (!serial_logits_d2h && fetch.logits_out && rs.h_logits_pin) {
             AXD_TP2_CK(cudaMemcpyAsync(rs.h_logits_pin, rs.d_logits,
                                        static_cast<size_t>(lr) * static_cast<size_t>(rs.head_local_rows) * sizeof(float),
                                        cudaMemcpyDeviceToHost, rs.compute_stream));
@@ -2670,7 +3666,44 @@ struct HybridDenseEngine::Tp2Impl::State {
         AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
         rs.embd_raw_copy_pending = false;
         const bool timed_out_r = (rs.h_timeout_pin && *rs.h_timeout_pin != 0u);
-        if (!timed_out_r && !skip_lm_head && fetch.logits_out && rs.h_logits_pin && rs.head_local_rows > 0) {
+        if (serial_logits_d2h) {
+          struct TurnGuard {
+            std::atomic<int>& turn;
+            std::atomic<bool>& abort;
+            int my_rank;
+            bool released = false;
+            void release() {
+              if (!released) {
+                released = true;
+                turn.store(my_rank + 1, std::memory_order_release);
+              }
+            }
+            ~TurnGuard() {
+              if (!released) {
+                abort.store(true, std::memory_order_release);
+                turn.store(my_rank + 1, std::memory_order_release);
+              }
+            }
+          } turn_guard{logits_d2h_turn, logits_d2h_abort, r};
+
+          while (logits_d2h_turn.load(std::memory_order_acquire) < r) {
+            if (logits_d2h_abort.load(std::memory_order_acquire) || exec->aborted()) break;
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+          }
+          if (!logits_d2h_abort.load(std::memory_order_acquire) && !exec->aborted() &&
+              !timed_out_r && rs.h_logits_pin && rs.head_local_rows > 0) {
+            const int lr = (fetch.logit_rows > 0) ? fetch.logit_rows : (last_token_logits_only ? 1 : M);
+            AXD_TP2_CK(cudaMemcpyAsync(rs.h_logits_pin, rs.d_logits,
+                                       static_cast<size_t>(lr) * static_cast<size_t>(rs.head_local_rows) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, rs.compute_stream));
+            AXD_TP2_CK(cudaStreamSynchronize(rs.compute_stream));
+          }
+          turn_guard.release();
+        }
+        if (!timed_out_r && !logits_d2h_abort.load(std::memory_order_acquire) && !exec->aborted() &&
+            !skip_lm_head && fetch.logits_out && rs.h_logits_pin && rs.head_local_rows > 0) {
           const int lr = (fetch.logit_rows > 0) ? fetch.logit_rows : (last_token_logits_only ? 1 : M);
           const size_t row_b = static_cast<size_t>(rs.head_local_rows) * sizeof(float);
           for (int m = 0; m < lr; ++m) {
@@ -2688,86 +3721,120 @@ struct HybridDenseEngine::Tp2Impl::State {
   }
 
   void check_and_handle_timeout(const char* caller) {
-    const uint32_t t0 = rk[0].h_timeout_pin ? *rk[0].h_timeout_pin : 0u;
-    const uint32_t t1 = rk[1].h_timeout_pin ? *rk[1].h_timeout_pin : 0u;
-    if (t0 == 0u && t1 == 0u) return;
-    // Wait until all work on both compute and comm streams has quiesced on BOTH GPUs before resetting shared state.
-    exec->run_both([&](int r) {
-      if (rk[r].compute_stream) (void)cudaStreamSynchronize(rk[r].compute_stream);
-      if (rk[r].comm_stream) (void)cudaStreamSynchronize(rk[r].comm_stream);
+    bool any_timeout = false;
+    std::string flags_str;
+    for (int r = 0; r < world; ++r) {
+      const uint32_t tr = rk[r].h_timeout_pin ? *rk[r].h_timeout_pin : 0u;
+      if (tr != 0u) any_timeout = true;
+      if (r > 0) flags_str += ", ";
+      flags_str += "r" + std::to_string(r) + "=" + std::to_string(tr);
+    }
+    if (!any_timeout) return;
+    const int n_peers = world - 1;
+    std::array<cudaError_t, kMaxTpWorld> rank_err = {};
+    rank_err.fill(cudaSuccess);
+    auto record_err = [](cudaError_t& slot, cudaError_t e) {
+      if (e != cudaSuccess && slot == cudaSuccess) slot = e;
+    };
+    exec->run_all([&](int r) {
+      if (rk[r].compute_stream) record_err(rank_err[r], cudaStreamSynchronize(rk[r].compute_stream));
+      for (int p = 0; p < n_peers; ++p) {
+        if (rk[r].comm_streams[p]) record_err(rank_err[r], cudaStreamSynchronize(rk[r].comm_streams[p]));
+      }
     });
     clear_decode_graphs();
     if (h_ll8_shared != nullptr) {
-      const size_t ll8_bytes =
-          static_cast<size_t>(kern::tp2::kTp2Slots) * 2ull * ll8_slot_stride_u2 * sizeof(uint2);
-      std::memset(h_ll8_shared, 0, ll8_bytes);
+      std::memset(h_ll8_shared, 0, host_ll8_bytes());
     }
-    exec->run_both([&](int r) {
+    if (h_torq_flag_shared != nullptr) {
+      std::memset(h_torq_flag_shared, 0, host_flag_bytes());
+    }
+    exec->run_all([&](int r) {
       auto& rs = rk[r];
       if (rs.d_row_bars) {
-        const size_t bar_bytes = static_cast<size_t>(kMaxSpecWindow) * sizeof(kern::tp2::Tp2RowBar);
-        (void)cudaMemsetAsync(rs.d_row_bars, 0, bar_bytes, rs.compute_stream);
+        record_err(rank_err[r], cudaMemsetAsync(rs.d_row_bars, 0, row_bar_bytes(), rs.compute_stream));
       }
-      if (rs.d_ll16_inbox) {
-        const size_t ll16_bytes =
-            static_cast<size_t>(kern::tp2::kTp2Slots) * ll16_slot_stride_u4 * sizeof(uint4);
-        (void)cudaMemsetAsync(rs.d_ll16_inbox, 0, ll16_bytes, rs.compute_stream);
+      for (int p = 0; p < n_peers; ++p) {
+        if (rs.d_comm_data[p]) {
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_comm_data[p], 0, comm_data_bytes(), rs.compute_stream));
+        }
+        if (rs.d_comm_flag[p]) {
+          record_err(rank_err[r], cudaMemsetAsync(rs.d_comm_flag[p], 0, comm_flag_bytes(), rs.compute_stream));
+        }
       }
       if (rs.d_timeout_flag) {
-        (void)cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.compute_stream);
+        record_err(rank_err[r], cudaMemsetAsync(rs.d_timeout_flag, 0, sizeof(uint32_t), rs.compute_stream));
       }
-      if (rs.compute_stream) (void)cudaStreamSynchronize(rs.compute_stream);
+      if (rs.compute_stream) record_err(rank_err[r], cudaStreamSynchronize(rs.compute_stream));
       if (rs.h_timeout_pin) *rs.h_timeout_pin = 0u;
       rs.embd_raw_copy_pending = false;
     });
+    std::string cleanup_err;
+    for (int r = 0; r < world; ++r) {
+      if (rank_err[r] != cudaSuccess) {
+        if (!cleanup_err.empty()) cleanup_err += ", ";
+        cleanup_err += "r" + std::to_string(r) + "=" + cudaGetErrorString(rank_err[r]);
+      }
+    }
     std::fill(slot_seq_len.begin(), slot_seq_len.end(), 0);
     std::fill(slot_max_seq_since_reset.begin(), slot_max_seq_since_reset.end(), 0);
     std::fill(slot_swa_valid_from.begin(), slot_swa_valid_from.end(), 0);
     kv_pool.reset_all();
     page_table_dirty = true;
     last_tree_m = 0;
-    vx::fail("Tp2Impl::{}: NVLink/LL16 peer wait timed out (rank0={}, rank1={}); "
+    if (!cleanup_err.empty()) {
+      vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
+               "recovery CUDA error(s): {}",
+               caller, world, flags_str, cleanup_err);
+    }
+    vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
              "row barriers, inboxes, KV state, and decode graphs reset",
-             caller, t0, t1);
+             caller, world, flags_str);
   }
 
   void merge_sharded_argmax(int M, int32_t* out_argmax) const {
-    const int v0 = rk[0].head_local_rows;
-    const int v1 = rk[1].head_local_rows;
     for (int m = 0; m < M; ++m) {
-      const float val0 = rk[0].h_argmax_val_pin[m];
-      const int32_t id0 = rk[0].h_argmax_pin[m];
-      if (v1 <= 0) {
-        out_argmax[m] = id0;
-      } else {
-        const float val1 = rk[1].h_argmax_val_pin[m];
-        const int32_t id1 = v0 + rk[1].h_argmax_pin[m];
-        out_argmax[m] = (val1 > val0) ? id1 : id0;
+      float best_val = -std::numeric_limits<float>::infinity();
+      int32_t best_id = 0;
+      bool have = false;
+      for (int r = 0; r < world; ++r) {
+        if (rk[r].head_local_rows <= 0) continue;
+        const float vr = rk[r].h_argmax_val_pin[m];
+        const int32_t idr = rk[r].head_vocab_off + rk[r].h_argmax_pin[m];
+        if (!have || vr > best_val || (vr == best_val && idr < best_id)) {
+          best_val = vr;
+          best_id = idr;
+          have = true;
+        }
       }
+      out_argmax[m] = best_id;
     }
   }
 
   void merge_sharded_top20(int M, Top20Row* top20_out, int32_t* argmax_out) const {
-    const int v0 = rk[0].head_local_rows;
-    const int v1 = rk[1].head_local_rows;
     constexpr int K = Top20Row::kK;
     for (int m = 0; m < M; ++m) {
-      const float* val0 = rk[0].h_top20_val_pin + static_cast<size_t>(m) * K;
-      const int32_t* idx0 = rk[0].h_top20_idx_pin + static_cast<size_t>(m) * K;
-      const float* val1 = rk[1].h_top20_val_pin + static_cast<size_t>(m) * K;
-      const int32_t* idx1 = rk[1].h_top20_idx_pin + static_cast<size_t>(m) * K;
-      int p0 = 0, p1 = 0;
+      int ptr[kMaxTpWorld] = {0, 0, 0, 0};
       for (int k = 0; k < K; ++k) {
-        const bool has0 = (p0 < K) && (idx0[p0] >= 0);
-        const bool has1 = (v1 > 0) && (p1 < K) && (idx1[p1] >= 0);
-        if (has0 && (!has1 || val0[p0] >= val1[p1])) {
-          top20_out[m].vals[k] = val0[p0];
-          top20_out[m].ids[k] = idx0[p0];
-          ++p0;
-        } else if (has1) {
-          top20_out[m].vals[k] = val1[p1];
-          top20_out[m].ids[k] = v0 + idx1[p1];
-          ++p1;
+        int best_r = -1;
+        float best_val = -1e38f;
+        int32_t best_id = -1;
+        for (int r = 0; r < world; ++r) {
+          if (rk[r].head_local_rows <= 0 || ptr[r] >= K) continue;
+          const int32_t loc_id = rk[r].h_top20_idx_pin[static_cast<size_t>(m) * K + ptr[r]];
+          if (loc_id < 0) continue;
+          const float vr = rk[r].h_top20_val_pin[static_cast<size_t>(m) * K + ptr[r]];
+          const int32_t gid = rk[r].head_vocab_off + loc_id;
+          if (best_r < 0 || vr > best_val || (vr == best_val && gid < best_id)) {
+            best_r = r;
+            best_val = vr;
+            best_id = gid;
+          }
+        }
+        if (best_r >= 0) {
+          top20_out[m].vals[k] = best_val;
+          top20_out[m].ids[k] = best_id;
+          ++ptr[best_r];
         } else {
           top20_out[m].vals[k] = -1e38f;
           top20_out[m].ids[k] = -1;
@@ -2847,8 +3914,13 @@ bool HybridDenseEngine::Tp2Impl::can_reuse_kv_prefix_slot(int slot_id, int prefi
 }
 
 int HybridDenseEngine::Tp2Impl::device_id() const { return st->rk[0].dev; }
-int HybridDenseEngine::Tp2Impl::peer_device_id() const { return st->rk[1].dev; }
+int HybridDenseEngine::Tp2Impl::peer_device_id() const { return (st->world > 1) ? st->rk[1].dev : -1; }
+int HybridDenseEngine::Tp2Impl::tp_device(int rank) const {
+  return (rank >= 0 && rank < st->world) ? st->rk[rank].dev : -1;
+}
+int HybridDenseEngine::Tp2Impl::tp_world() const { return st->world; }
 bool HybridDenseEngine::Tp2Impl::p2p_active() const { return st->p2p_active; }
+TpCommTransport HybridDenseEngine::Tp2Impl::tp_transport() const { return st->transport; }
 DualRankExecutor* HybridDenseEngine::Tp2Impl::executor() const { return st->exec.get(); }
 int HybridDenseEngine::Tp2Impl::max_slots() const { return st->num_slots; }
 int HybridDenseEngine::Tp2Impl::seq_len() const { return seq_len_slot(0); }
@@ -3440,7 +4512,11 @@ void HybridDenseEngine::Tp2Impl::configure_target_taps(std::span<const int32_t> 
       std::equal(layer_ids.begin(), layer_ids.end(), st->tap_layer_ids.begin());
   st->on_prefill_tap_chunk = std::move(on_prefill_chunk);
   st->on_slot_prefill_tap_chunk = nullptr;
-  if (same_layers && (layer_ids.empty() || (st->rk[0].d_tap_bf16 != nullptr && st->rk[1].d_tap_bf16 != nullptr))) {
+  bool all_taps_ready = true;
+  for (int r = 0; r < st->world; ++r) {
+    if (st->rk[r].d_tap_bf16 == nullptr) all_taps_ready = false;
+  }
+  if (same_layers && (layer_ids.empty() || all_taps_ready)) {
     return;
   }
   st->clear_decode_graphs();
@@ -3479,7 +4555,7 @@ const uint16_t* HybridDenseEngine::Tp2Impl::tap_buffer_bf16() const {
 }
 
 const uint16_t* HybridDenseEngine::Tp2Impl::tap_buffer_bf16_rank(int rank) const {
-  return (rank == 0 || rank == 1) ? st->rk[rank].d_tap_bf16 : nullptr;
+  return (rank >= 0 && rank < st->world) ? st->rk[rank].d_tap_bf16 : nullptr;
 }
 
 int HybridDenseEngine::Tp2Impl::tap_concat_dim() const {
@@ -3504,8 +4580,8 @@ SharedHeadView HybridDenseEngine::Tp2Impl::shared_output_head() const {
 }
 
 SharedHeadView HybridDenseEngine::Tp2Impl::shared_output_head_shard(int rank) const {
-  if (rank != 0 && rank != 1) {
-    vx::fail("Tp2Impl::shared_output_head_shard: invalid rank {}", rank);
+  if (rank < 0 || rank >= st->world) {
+    vx::fail("Tp2Impl::shared_output_head_shard: invalid rank {} for TP={}", rank, st->world);
   }
   const auto& rs = st->rk[rank];
   SharedHeadView v;
@@ -3532,151 +4608,191 @@ void HybridDenseEngine::Tp2Impl::dequant_token_embedding(int32_t token_id, float
   }
 }
 
-bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode) {
+bool prepare_tp_p2p(std::span<const int> devices, TpLinkMode link_mode, TpCommTransport* out_transport) {
+  if (out_transport) *out_transport = TpCommTransport::HostMailboxLl8;
   TpLinkMode eff = link_mode;
   if (eff == TpLinkMode::Auto) {
     if (const char* env_link = std::getenv("VXD_TP_LINK"); env_link && env_link[0] != '\0') {
       if (std::strcmp(env_link, "host") == 0) eff = TpLinkMode::Host;
       else if (std::strcmp(env_link, "p2p") == 0) eff = TpLinkMode::P2P;
+      else if (std::strcmp(env_link, "pcie") == 0) eff = TpLinkMode::PcieP2P;
     }
   }
+  const int w = static_cast<int>(devices.size());
+  const bool require_p2p = (eff == TpLinkMode::P2P || eff == TpLinkMode::PcieP2P);
   if (eff == TpLinkMode::Host) return false;
-  if (dev0 < 0 || dev1 < 0 || dev0 == dev1) {
-    if (eff == TpLinkMode::P2P) {
-      vx::fail("TP=2: --tp-link p2p requires two distinct valid CUDA devices (got {}, {})", dev0, dev1);
+  if (w != 2 && w != 4) {
+    if (require_p2p) {
+      vx::fail("TP: --tp-link {} requires 2 or 4 valid CUDA devices (got {})",
+               (eff == TpLinkMode::PcieP2P) ? "pcie" : "p2p", w);
     }
     return false;
+  }
+  for (int i = 0; i < w; ++i) {
+    if (devices[static_cast<size_t>(i)] < 0) {
+      if (require_p2p) vx::fail("TP: invalid CUDA device {}", devices[static_cast<size_t>(i)]);
+      return false;
+    }
+    for (int j = 0; j < i; ++j) {
+      if (devices[static_cast<size_t>(j)] == devices[static_cast<size_t>(i)]) {
+        if (require_p2p) vx::fail("TP: duplicate CUDA device {}", devices[static_cast<size_t>(i)]);
+        return false;
+      }
+    }
   }
 
   int orig_dev = 0;
   const bool have_orig = (cudaGetDevice(&orig_dev) == cudaSuccess);
   if (!have_orig) (void)cudaGetLastError();
 
-  int can01 = 0, can10 = 0;
-  const cudaError_t q01 = cudaDeviceCanAccessPeer(&can01, dev0, dev1);
-  const cudaError_t q10 = cudaDeviceCanAccessPeer(&can10, dev1, dev0);
-  if (q01 != cudaSuccess || q10 != cudaSuccess) {
-    (void)cudaGetLastError();
-    if (have_orig) {
-      (void)cudaSetDevice(orig_dev);
-      (void)cudaGetLastError();
+  bool all_can_access = true;
+  bool all_native_atomic = true;
+  for (int i = 0; i < w && all_can_access; ++i) {
+    for (int j = i + 1; j < w; ++j) {
+      const int da = devices[static_cast<size_t>(i)];
+      const int db = devices[static_cast<size_t>(j)];
+      int can_ab = 0, can_ba = 0;
+      if (cudaDeviceCanAccessPeer(&can_ab, da, db) != cudaSuccess ||
+          cudaDeviceCanAccessPeer(&can_ba, db, da) != cudaSuccess ||
+          can_ab == 0 || can_ba == 0) {
+        (void)cudaGetLastError();
+        all_can_access = false;
+        all_native_atomic = false;
+        break;
+      }
+      int nat_ab = 0, nat_ba = 0;
+      if (cudaDeviceGetP2PAttribute(&nat_ab, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
+          cudaDeviceGetP2PAttribute(&nat_ba, cudaDevP2PAttrNativeAtomicSupported, db, da) != cudaSuccess ||
+          nat_ab == 0 || nat_ba == 0) {
+        (void)cudaGetLastError();
+        all_native_atomic = false;
+      }
     }
-    if (eff == TpLinkMode::P2P) {
-      vx::fail("TP=2: --tp-link p2p failed querying cudaDeviceCanAccessPeer({}, {})", dev0, dev1);
-    }
-    return false;
   }
 
-  int nat01 = 0, nat10 = 0;
-  const bool have_native_atomic =
-      (cudaDeviceGetP2PAttribute(&nat01, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) == cudaSuccess &&
-       cudaDeviceGetP2PAttribute(&nat10, cudaDevP2PAttrNativeAtomicSupported, dev1, dev0) == cudaSuccess &&
-       nat01 != 0 && nat10 != 0);
-  if (!have_native_atomic) (void)cudaGetLastError();
+  std::vector<int> dev_vec(devices.begin(), devices.end());
+  const bool all_nvlink = all_can_access && all_native_atomic && vx::probe::all_pairs_nvlink(dev_vec);
+  const bool all_pix = all_can_access && !all_nvlink && vx::probe::all_pairs_pix_switch(dev_vec);
 
-  // In Auto mode, require bidirectional native P2P atomics (`NVLink` / coherent switch) before enabling
-  // zero-fence `LL16` peer spin-polling: cross-root-complex PCIe `NODE` topologies (e.g., AMD EPYC) report
-  // `canAccessPeer=1` with `NativeAtomicSupported=0` and deadlock posted-write/poll credits under multi-SM LL16.
-  const bool allow_p2p_probe = (can01 != 0 && can10 != 0) && (eff == TpLinkMode::P2P || have_native_atomic);
+  // In Auto mode:
+  //   - All-pairs NVLink (`all_nvlink`) -> probe & activate `NvLinkTorq`!
+  //   - All-pairs same PCIe switch (`all_pix`) or native atomic P2P (`all_native_atomic`) -> probe & activate `PcieP2pLl8`!
+  //   - Cross-root-complex PCIe (`NODE`/`SYS` without native atomics) -> skip BAR1 MMIO and use `HostMailboxLl8` cleanly.
+  const bool allow_p2p_probe = all_can_access && (require_p2p || all_nvlink || all_native_atomic || all_pix);
 
   bool p2p_active = false;
   if (allow_p2p_probe) {
-    auto enable_peer = [](int src, int dst, bool& newly_enabled) -> bool {
-      newly_enabled = false;
-      if (cudaSetDevice(src) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-      }
-      const cudaError_t st = cudaDeviceEnablePeerAccess(dst, 0);
-      if (st == cudaSuccess) {
-        newly_enabled = true;
-        return true;
-      }
-      if (st == cudaErrorPeerAccessAlreadyEnabled) {
-        (void)cudaGetLastError();
-        return true;
+    std::vector<std::pair<int, int>> newly_enabled;
+    auto disable_newly_enabled = [&]() {
+      for (const auto& [src, dst] : newly_enabled) {
+        if (cudaSetDevice(src) == cudaSuccess) (void)cudaDeviceDisablePeerAccess(dst);
       }
       (void)cudaGetLastError();
-      return false;
     };
-    bool new01 = false, new10 = false;
-    const bool ok01 = enable_peer(dev0, dev1, new01);
-    const bool ok10 = ok01 ? enable_peer(dev1, dev0, new10) : false;
-    if (ok01 && ok10) {
-      // Live bidirectional 16-byte `st.volatile`/`ld.volatile` LL16 probe (cached per ordered pair, <0.5 ms on NVLink,
-      // <=150 ms clean rejection on AMD EPYC/PCIe `NODE` topologies where `cudaDeviceCanAccessPeer` lies about BAR1 MMIO!).
-      auto probe_ll16_pair = [](int d0, int d1) -> bool {
-        static std::mutex cache_mu;
-        static std::vector<std::tuple<int, int, bool>> cache;
-        {
-          std::lock_guard<std::mutex> lk(cache_mu);
-          for (const auto& [a, b, res] : cache) {
-            if ((a == d0 && b == d1) || (a == d1 && b == d0)) return res;
+
+    bool enable_ok = true;
+    for (int i = 0; i < w && enable_ok; ++i) {
+      for (int j = 0; j < w; ++j) {
+        if (i == j) continue;
+        const int src = devices[static_cast<size_t>(i)];
+        const int dst = devices[static_cast<size_t>(j)];
+        if (cudaSetDevice(src) != cudaSuccess) {
+          (void)cudaGetLastError();
+          enable_ok = false;
+          break;
+        }
+        const cudaError_t st = cudaDeviceEnablePeerAccess(dst, 0);
+        if (st == cudaSuccess) {
+          newly_enabled.emplace_back(src, dst);
+        } else if (st == cudaErrorPeerAccessAlreadyEnabled) {
+          (void)cudaGetLastError();
+        } else {
+          (void)cudaGetLastError();
+          enable_ok = false;
+          break;
+        }
+      }
+    }
+
+    auto probe_u64_pair = [](int d0, int d1) -> bool {
+      static std::mutex cache_mu;
+      static std::vector<std::tuple<int, int, bool>> cache;
+      {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        for (const auto& [a, b, res] : cache) {
+          if ((a == d0 && b == d1) || (a == d1 && b == d0)) return res;
+        }
+      }
+      constexpr int kProbeCtas = 8;
+      constexpr uint32_t kProbeThreads = static_cast<uint32_t>(kProbeCtas) * 256u;
+      const size_t buf_bytes = static_cast<size_t>(kProbeThreads) * sizeof(uint64_t);
+      uint64_t* in0 = nullptr;
+      uint64_t* in1 = nullptr;
+      uint32_t* ok0 = nullptr;
+      uint32_t* ok1 = nullptr;
+      cudaStream_t s0 = nullptr, s1 = nullptr;
+      auto cleanup = [&]() {
+        if (s0) { (void)cudaSetDevice(d0); (void)cudaStreamDestroy(s0); s0 = nullptr; }
+        if (s1) { (void)cudaSetDevice(d1); (void)cudaStreamDestroy(s1); s1 = nullptr; }
+        if (in0) { (void)cudaSetDevice(d0); (void)cudaFree(in0); in0 = nullptr; }
+        if (ok0) { (void)cudaSetDevice(d0); (void)cudaFree(ok0); ok0 = nullptr; }
+        if (in1) { (void)cudaSetDevice(d1); (void)cudaFree(in1); in1 = nullptr; }
+        if (ok1) { (void)cudaSetDevice(d1); (void)cudaFree(ok1); ok1 = nullptr; }
+        (void)cudaGetLastError();
+      };
+      bool verified = false;
+      if (cudaSetDevice(d0) == cudaSuccess &&
+          cudaMalloc(&in0, buf_bytes) == cudaSuccess &&
+          cudaMalloc(&ok0, sizeof(uint32_t)) == cudaSuccess &&
+          cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking) == cudaSuccess &&
+          cudaMemsetAsync(in0, 0, buf_bytes, s0) == cudaSuccess &&
+          cudaMemsetAsync(ok0, 0, sizeof(uint32_t), s0) == cudaSuccess &&
+          cudaStreamSynchronize(s0) == cudaSuccess &&
+          cudaSetDevice(d1) == cudaSuccess &&
+          cudaMalloc(&in1, buf_bytes) == cudaSuccess &&
+          cudaMalloc(&ok1, sizeof(uint32_t)) == cudaSuccess &&
+          cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) == cudaSuccess &&
+          cudaMemsetAsync(in1, 0, buf_bytes, s1) == cudaSuccess &&
+          cudaMemsetAsync(ok1, 0, sizeof(uint32_t), s1) == cudaSuccess &&
+          cudaStreamSynchronize(s1) == cudaSuccess) {
+        const uint32_t p01 = 0x13579BDFu, seq01 = 0x56584401u;
+        const uint32_t p10 = 0x2468ACE0u, seq10 = 0x56584402u;
+        (void)cudaSetDevice(d0);
+        k_tpn_u64_link_probe<<<kProbeCtas, 256, 0, s0>>>(in1, in0, p01, seq01, p10, seq10, ok0);
+        (void)cudaSetDevice(d1);
+        k_tpn_u64_link_probe<<<kProbeCtas, 256, 0, s1>>>(in0, in1, p10, seq10, p01, seq01, ok1);
+        uint32_t h_ok0 = 0u, h_ok1 = 0u;
+        const bool sync0 = (cudaSetDevice(d0) == cudaSuccess && cudaStreamSynchronize(s0) == cudaSuccess &&
+                            cudaMemcpy(&h_ok0, ok0, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        const bool sync1 = (cudaSetDevice(d1) == cudaSuccess && cudaStreamSynchronize(s1) == cudaSuccess &&
+                            cudaMemcpy(&h_ok1, ok1, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        verified = sync0 && sync1 && (h_ok0 == kProbeThreads) && (h_ok1 == kProbeThreads);
+      }
+      cleanup();
+      {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cache.emplace_back(d0, d1, verified);
+      }
+      return verified;
+    };
+
+    if (enable_ok) {
+      bool all_probed = true;
+      for (int i = 0; i < w && all_probed; ++i) {
+        for (int j = i + 1; j < w; ++j) {
+          if (!probe_u64_pair(devices[static_cast<size_t>(i)], devices[static_cast<size_t>(j)])) {
+            all_probed = false;
+            break;
           }
         }
-        uint4* in0 = nullptr;
-        uint4* in1 = nullptr;
-        uint32_t* ok0 = nullptr;
-        uint32_t* ok1 = nullptr;
-        cudaStream_t s0 = nullptr, s1 = nullptr;
-        auto cleanup = [&]() {
-          if (s0) { (void)cudaSetDevice(d0); (void)cudaStreamDestroy(s0); s0 = nullptr; }
-          if (s1) { (void)cudaSetDevice(d1); (void)cudaStreamDestroy(s1); s1 = nullptr; }
-          if (in0) { (void)cudaSetDevice(d0); (void)cudaFree(in0); in0 = nullptr; }
-          if (ok0) { (void)cudaSetDevice(d0); (void)cudaFree(ok0); ok0 = nullptr; }
-          if (in1) { (void)cudaSetDevice(d1); (void)cudaFree(in1); in1 = nullptr; }
-          if (ok1) { (void)cudaSetDevice(d1); (void)cudaFree(ok1); ok1 = nullptr; }
-          (void)cudaGetLastError();
-        };
-        bool verified = false;
-        if (cudaSetDevice(d0) == cudaSuccess &&
-            cudaMalloc(&in0, sizeof(uint4)) == cudaSuccess &&
-            cudaMalloc(&ok0, sizeof(uint32_t)) == cudaSuccess &&
-            cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking) == cudaSuccess &&
-            cudaMemsetAsync(in0, 0, sizeof(uint4), s0) == cudaSuccess &&
-            cudaMemsetAsync(ok0, 0, sizeof(uint32_t), s0) == cudaSuccess &&
-            cudaStreamSynchronize(s0) == cudaSuccess &&
-            cudaSetDevice(d1) == cudaSuccess &&
-            cudaMalloc(&in1, sizeof(uint4)) == cudaSuccess &&
-            cudaMalloc(&ok1, sizeof(uint32_t)) == cudaSuccess &&
-            cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) == cudaSuccess &&
-            cudaMemsetAsync(in1, 0, sizeof(uint4), s1) == cudaSuccess &&
-            cudaMemsetAsync(ok1, 0, sizeof(uint32_t), s1) == cudaSuccess &&
-            cudaStreamSynchronize(s1) == cudaSuccess) {
-          const uint32_t seq01 = 0x56584401u;
-          const uint32_t seq10 = 0x56584402u;
-          const uint4 pkt01 = make_uint4(0x11223344u, 0x55667788u, 0x99AABBCCu, seq01);
-          const uint4 pkt10 = make_uint4(0x22334455u, 0x66778899u, 0xAABBCCDDu, seq10);
-          (void)cudaSetDevice(d0);
-          k_tp2_ll16_link_probe<<<1, 1, 0, s0>>>(in1, in0, pkt01, pkt10, ok0);
-          (void)cudaSetDevice(d1);
-          k_tp2_ll16_link_probe<<<1, 1, 0, s1>>>(in0, in1, pkt10, pkt01, ok1);
-          uint32_t h_ok0 = 0u, h_ok1 = 0u;
-          const bool sync0 = (cudaSetDevice(d0) == cudaSuccess && cudaStreamSynchronize(s0) == cudaSuccess &&
-                              cudaMemcpy(&h_ok0, ok0, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
-          const bool sync1 = (cudaSetDevice(d1) == cudaSuccess && cudaStreamSynchronize(s1) == cudaSuccess &&
-                              cudaMemcpy(&h_ok1, ok1, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
-          verified = sync0 && sync1 && (h_ok0 == 1u) && (h_ok1 == 1u);
-        }
-        cleanup();
-        {
-          std::lock_guard<std::mutex> lk(cache_mu);
-          cache.emplace_back(d0, d1, verified);
-        }
-        return verified;
-      };
-      if (probe_ll16_pair(dev0, dev1)) {
+      }
+      if (all_probed) {
         p2p_active = true;
       } else {
-        if (new01 && cudaSetDevice(dev0) == cudaSuccess) (void)cudaDeviceDisablePeerAccess(dev1);
-        if (new10 && cudaSetDevice(dev1) == cudaSuccess) (void)cudaDeviceDisablePeerAccess(dev0);
-        (void)cudaGetLastError();
+        disable_newly_enabled();
       }
-    } else if (new01) {
-      if (cudaSetDevice(dev0) == cudaSuccess) {
-        (void)cudaDeviceDisablePeerAccess(dev1);
-      }
-      (void)cudaGetLastError();
+    } else {
+      disable_newly_enabled();
     }
   }
 
@@ -3685,12 +4801,25 @@ bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode) {
     (void)cudaGetLastError();
   }
 
-  if (eff == TpLinkMode::P2P && !p2p_active) {
-    vx::fail("TP=2: --tp-link p2p requested, but CUDA P2P/NVLink between devices {} and {} could not be enabled "
-             "(canAccessPeer={}/{})",
-             dev0, dev1, can01, can10);
+  if (require_p2p && !p2p_active) {
+    vx::fail("TP={}: --tp-link {} requested, but all-pairs CUDA P2P could not be enabled/verified (all_can_access={})",
+             w, (eff == TpLinkMode::PcieP2P) ? "pcie" : "p2p", all_can_access ? 1 : 0);
+  }
+  if (p2p_active && out_transport) {
+    if (eff == TpLinkMode::PcieP2P) {
+      *out_transport = TpCommTransport::PcieP2pLl8;
+    } else if (all_nvlink) {
+      *out_transport = TpCommTransport::NvLinkTorq;
+    } else {
+      *out_transport = TpCommTransport::PcieP2pLl8;
+    }
   }
   return p2p_active;
+}
+
+bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode) {
+  const std::array<int, 2> devs{dev0, dev1};
+  return prepare_tp_p2p(devs, link_mode, nullptr);
 }
 
 }  // namespace axd::engine

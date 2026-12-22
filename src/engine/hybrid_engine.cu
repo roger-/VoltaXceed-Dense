@@ -2720,11 +2720,11 @@ struct HybridDenseEngine::Impl {
 HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
                                      const plan::SplitPlan& split_plan,
                                      const EngineConfig& cfg) {
-  if (cfg.tp_devices.size() == 2) {
+  if (cfg.tp_devices.size() == 2 || cfg.tp_devices.size() == 4) {
     tp2_impl_ = std::make_unique<Tp2Impl>(weights, split_plan, cfg);
   } else {
-    if (cfg.tp_devices.size() > 2) {
-      vx::fail("HybridDenseEngine: only 1-GPU or 2-GPU TP=2 is currently supported (got {} devices)",
+    if (cfg.tp_devices.size() > 1) {
+      vx::fail("HybridDenseEngine: only 1-GPU, 2-GPU (TP=2), or 4-GPU (TP=4) is supported (got {} devices)",
                cfg.tp_devices.size());
     }
     EngineConfig eff;
@@ -2816,8 +2816,15 @@ bool HybridDenseEngine::can_reuse_kv_prefix_slot(int slot_id, int prefix_len) co
 
 int HybridDenseEngine::device_id() const { return tp2_impl_ ? tp2_impl_->device_id() : impl_->cfg.device; }
 int HybridDenseEngine::tp_peer_device() const { return tp2_impl_ ? tp2_impl_->peer_device_id() : -1; }
-int HybridDenseEngine::tp_world() const { return tp2_impl_ ? 2 : 1; }
+int HybridDenseEngine::tp_device(int rank) const {
+  if (tp2_impl_) return tp2_impl_->tp_device(rank);
+  return (rank == 0) ? impl_->cfg.device : -1;
+}
+int HybridDenseEngine::tp_world() const { return tp2_impl_ ? tp2_impl_->tp_world() : 1; }
 bool HybridDenseEngine::tp_p2p_active() const { return tp2_impl_ ? tp2_impl_->p2p_active() : false; }
+TpCommTransport HybridDenseEngine::tp_transport() const {
+  return tp2_impl_ ? tp2_impl_->tp_transport() : TpCommTransport::HostMailboxLl8;
+}
 DualRankExecutor* HybridDenseEngine::tp2_executor() const { return tp2_impl_ ? tp2_impl_->executor() : nullptr; }
 int HybridDenseEngine::max_slots() const { return tp2_impl_ ? tp2_impl_->max_slots() : impl_->num_slots; }
 int HybridDenseEngine::seq_len() const { return seq_len_slot(0); }

@@ -109,8 +109,8 @@ std::vector<int> parse_device_list(std::string_view s, std::string_view flag_nam
     if (comma == std::string_view::npos) break;
     pos = comma + 1;
   }
-  if (out.empty() || (!allow_auto_or_multi && out.size() > 2)) {
-    vx::fail("{}: expected 1 or 2 GPU indices (e.g. `0` or `4,5`), got '{}'", flag_name, s);
+  if (out.empty() || (!allow_auto_or_multi && out.size() != 1 && out.size() != 2 && out.size() != 4)) {
+    vx::fail("{}: expected 1, 2, or 4 GPU indices (e.g. `0`, `2,3`, or `2,3,4,5`), got '{}'", flag_name, s);
   }
   return out;
 }
@@ -128,12 +128,14 @@ int parse_dflash_slots_arg(std::string_view sv, std::string_view flag_name) {
 axd::engine::TpLinkMode resolve_tp_link_mode(std::string_view cli_tp_link, std::string_view cmd_name) {
   if (cli_tp_link == "host") return axd::engine::TpLinkMode::Host;
   if (cli_tp_link == "p2p") return axd::engine::TpLinkMode::P2P;
+  if (cli_tp_link == "pcie") return axd::engine::TpLinkMode::PcieP2P;
   if (cli_tp_link != "auto") {
-    vx::fail("{}: --tp-link must be auto, p2p, or host (got '{}')", cmd_name, cli_tp_link);
+    vx::fail("{}: --tp-link must be auto, p2p, pcie, or host (got '{}')", cmd_name, cli_tp_link);
   }
   if (const char* env_link = std::getenv("VXD_TP_LINK"); env_link && env_link[0] != '\0') {
     if (std::strcmp(env_link, "host") == 0) return axd::engine::TpLinkMode::Host;
     if (std::strcmp(env_link, "p2p") == 0) return axd::engine::TpLinkMode::P2P;
+    if (std::strcmp(env_link, "pcie") == 0) return axd::engine::TpLinkMode::PcieP2P;
   }
   return axd::engine::TpLinkMode::Auto;
 }
@@ -154,9 +156,10 @@ axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
     hw.vram_free_bytes = std::min(hw.vram_free_bytes, hwi.vram_free_bytes);
     hw.gddr_bw_gbs = std::min(hw.gddr_bw_gbs, hwi.gddr_bw_gbs);
   }
-  if (devices.size() == 2) {
-    out_tp_p2p = axd::engine::prepare_tp2_p2p(devices[0], devices[1], link_mode);
-    out_tp_nvlink = out_tp_p2p && vx::probe::all_pairs_nvlink(devices);
+  if (devices.size() == 2 || devices.size() == 4) {
+    axd::engine::TpCommTransport tr = axd::engine::TpCommTransport::HostMailboxLl8;
+    out_tp_p2p = axd::engine::prepare_tp_p2p(devices, link_mode, &tr);
+    out_tp_nvlink = (tr == axd::engine::TpCommTransport::NvLinkTorq);
   }
   return hw;
 }
@@ -166,17 +169,13 @@ struct PreparedCompanionDrafter {
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
   bool use_dflash = false;
   bool dflash_tp2_active = false;
+  int dflash_tp_world = 1;
   uint64_t drafter_vram_reserve = 0;
   uint64_t dflash_base_vram_bytes = 0;
   uint64_t dflash_kv_per_slot_bytes = 0;
 };
 
-bool is_dflash_tp1_forced() {
-  const char* e = std::getenv("VXD_DFLASH_TP1");
-  return e && e[0] != '\0' && std::atoi(e) != 0;
-}
-
-// Shared TP2/DFlash policy used identically by `vxd run`, `vxd serve`, and `vxd chat`:
+// Shared TP=2/4 DFlash policy used identically by `vxd run`, `vxd serve`, and `vxd chat`:
 // aligns VRAM reservation, DFlash sharding, and Rank-0 full-head sizing with actual activated CUDA P2P state.
 PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_arg,
                                                    const std::vector<int>& devices,
@@ -187,18 +186,18 @@ PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_ar
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
   if (!use_companion) return out;
 
-  const bool force_dflash_tp1 = is_dflash_tp1_forced();
   out.draft_mf = std::make_unique<vx::gguf::ModelFiles>(
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
   if (axd::spec::is_dflash_gguf(*out.draft_mf)) {
     out.use_dflash = true;
-    out.dflash_tp2_active = (devices.size() == 2) && tp_p2p_active && !force_dflash_tp1 &&
-                            axd::spec::can_shard_dflash_tp2(*out.draft_mf);
-    const int df_tp = out.dflash_tp2_active ? 2 : 1;
-    out.dflash_kv_per_slot_bytes = axd::spec::estimate_dflash_kv_per_slot_bytes(*out.draft_mf, max_ctx, df_tp);
-    const uint64_t vram_1 = axd::spec::estimate_dflash_vram_bytes(*out.draft_mf, max_ctx, df_tp, 1);
+    const int w = static_cast<int>(devices.size());
+    const bool can_sh = axd::spec::should_shard_dflash_tp(*out.draft_mf, w, tp_p2p_active);
+    out.dflash_tp2_active = can_sh;
+    out.dflash_tp_world = can_sh ? w : 1;
+    out.dflash_kv_per_slot_bytes = axd::spec::estimate_dflash_kv_per_slot_bytes(*out.draft_mf, max_ctx, out.dflash_tp_world);
+    const uint64_t vram_1 = axd::spec::estimate_dflash_vram_bytes(*out.draft_mf, max_ctx, out.dflash_tp_world, 1);
     out.dflash_base_vram_bytes = (vram_1 > out.dflash_kv_per_slot_bytes) ? (vram_1 - out.dflash_kv_per_slot_bytes) : 0ull;
-    out.drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*out.draft_mf, max_ctx, df_tp, std::max(1, dflash_slots));
+    out.drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*out.draft_mf, max_ctx, out.dflash_tp_world, std::max(1, dflash_slots));
   } else {
     const auto d_bound = axd::model::bind_dense_gguf(*out.draft_mf);
     out.drafter_vram_reserve = axd::plan::estimate_companion_drafter_vram_bytes(d_bound.spec);
@@ -261,7 +260,7 @@ uint64_t hash_vision_result(const axd::vision::VisionEncodeResult& er) {
 }
 
 // Probes GPUs and resolves `--devices auto` (or multi-GPU candidate lists) using model VRAM fit + P2P/NVLink topology!
-// When user explicitly specifies 1 or 2 GPUs (e.g. `--device 0` or `--devices 4,5`), probes ONLY those GPUs (never touching busy peers).
+// When user explicitly specifies 1, 2, or 4 GPUs (e.g. `0`, `2,3`, `2,3,4,5`), probes ONLY those GPUs (never touching busy peers).
 ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_devices,
                                                    const axd::model::DenseModelSpec& mspec,
                                                    const axd::plan::PlanOptions& base_opts,
@@ -269,9 +268,10 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
                                                    int max_ctx,
                                                    axd::engine::TpLinkMode tp_link_mode,
                                                    uint64_t lora_vram_tp2 = 0,
-                                                   int req_dflash_slots = 1) {
+                                                   int req_dflash_slots = 1,
+                                                   uint64_t lora_vram_tp4 = 0) {
   ResolvedGpuTopology out;
-  if (req_devices.size() == 1 || req_devices.size() == 2) {
+  if (req_devices.size() == 1 || req_devices.size() == 2 || req_devices.size() == 4) {
     out.devices = req_devices;
     vx::probe::Options po;
     po.devices = out.devices;
@@ -283,11 +283,18 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
     out.sel.tp_nvlink = out.tp_nvlink;
     out.sel.link_label = (out.devices.size() == 1)
                              ? "single-gpu"
-                             : (out.tp_nvlink ? "NVLink-P2P"
-                                              : (out.tp_p2p_active ? "PCIe-P2P" : "PCIe-Host-LL8"));
-    out.sel.reason = (out.devices.size() == 1)
-                         ? std::format("pinned GPU {}", out.devices[0])
-                         : std::format("pinned TP=2 ({},{}) via {}", out.devices[0], out.devices[1], out.sel.link_label);
+                             : (out.tp_nvlink ? "NVLink-TORQ"
+                                              : (out.tp_p2p_active ? "PCIe-P2P-LL8" : "PCIe-Host-LL8"));
+    if (out.devices.size() == 1) {
+      out.sel.reason = std::format("pinned GPU {}", out.devices[0]);
+    } else {
+      std::string dev_csv;
+      for (size_t i = 0; i < out.devices.size(); ++i) {
+        if (i > 0) dev_csv += ",";
+        dev_csv += std::to_string(out.devices[i]);
+      }
+      out.sel.reason = std::format("pinned TP={} ({}) via {}", out.devices.size(), dev_csv, out.sel.link_label);
+    }
     return out;
   }
 
@@ -349,7 +356,8 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   for (const auto& gc : topo_cands) cand_ids.push_back(gc.device_id);
 
   std::vector<axd::plan::GpuPairLink> pair_links;
-  const bool tp_link_force_p2p = (tp_link_mode == axd::engine::TpLinkMode::P2P);
+  const bool tp_link_force_p2p =
+      (tp_link_mode == axd::engine::TpLinkMode::P2P || tp_link_mode == axd::engine::TpLinkMode::PcieP2P);
   if (cand_ids.size() >= 2) {
     std::vector<double> solo_h2d(cand_ids.size(), 12.0);
     const auto mtopo = vx::probe::probe_multi_topology(cand_ids, out.pr.gpus, solo_h2d);
@@ -357,13 +365,13 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
       axd::plan::GpuPairLink gl;
       gl.dev_a = p.dev_a;
       gl.dev_b = p.dev_b;
-      // Match `prepare_tp2_p2p()`: Host disables P2P, Auto requires bidirectional native atomics, P2P forces peer access.
-      const bool p2p_allowed =
-          p.p2p_supported &&
-          (tp_link_force_p2p || (tp_link_mode == axd::engine::TpLinkMode::Auto && p.p2p_atomic_supported));
+      // Match `prepare_tp_p2p()`: Host disables P2P, Auto requires native atomics or PIX switch, P2P/PCIe forces P2P.
+      const bool auto_ok = (tp_link_mode == axd::engine::TpLinkMode::Auto) &&
+                           (p.p2p_atomic_supported || p.topo == vx::probe::PairTopo::Pix);
+      const bool p2p_allowed = p.p2p_supported && (tp_link_force_p2p || auto_ok);
       gl.p2p_supported = p2p_allowed;
       gl.p2p_atomic = p.p2p_atomic_supported;
-      gl.nvlink_active = p.nvlink_active && p2p_allowed;
+      gl.nvlink_active = p.nvlink_active && p2p_allowed && (tp_link_mode != axd::engine::TpLinkMode::PcieP2P);
       gl.nvlink_lanes = p.nvlink_lanes;
       gl.p2p_bi_gbs = p.p2p_bi_gbs;
       gl.topo = p.topo;
@@ -371,37 +379,39 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
     }
   }
 
-  // Estimate companion drafter VRAM for TP=1 vs TP=2 without loading weights into GPU yet
+  // Estimate companion drafter VRAM for TP=1 / TP=2 / TP=4 without loading weights into GPU yet
   // (using the exact same single-source reservation, explicit DFlash slot count & sharding rules as `prepare_companion_drafter()`):
-  uint64_t df_vram_tp1 = 0, df_vram_tp2 = 0;
+  uint64_t df_vram_tp1 = 0, df_vram_tp2 = 0, df_vram_tp4 = 0;
   auto drafter_kind = axd::plan::DrafterTopologyKind::None;
   const int eff_df_slots = std::clamp(req_dflash_slots, 1, 16);
   if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
     try {
       auto dmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg));
       if (axd::spec::is_dflash_gguf(dmf)) {
-        const bool can_shard = !is_dflash_tp1_forced() && axd::spec::can_shard_dflash_tp2(dmf);
+        const bool can_sh2 = axd::spec::should_shard_dflash_tp(dmf, 2, /*tp_p2p_active=*/true);
+        const bool can_sh4 = axd::spec::should_shard_dflash_tp(dmf, 4, /*tp_p2p_active=*/true);
         df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 1, eff_df_slots);
-        df_vram_tp2 = can_shard ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 2, eff_df_slots) : df_vram_tp1;
-        drafter_kind = can_shard ? axd::plan::DrafterTopologyKind::DFlashTp2
-                                 : axd::plan::DrafterTopologyKind::DFlashTp1;
+        df_vram_tp2 = can_sh2 ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 2, eff_df_slots) : df_vram_tp1;
+        df_vram_tp4 = can_sh4 ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 4, eff_df_slots) : df_vram_tp1;
+        drafter_kind = axd::plan::classify_dflash_topology_kind(can_sh2, can_sh4);
       } else {
         const auto db = axd::model::bind_dense_gguf(dmf);
         df_vram_tp1 = axd::plan::estimate_companion_drafter_vram_bytes(db.spec);
         df_vram_tp2 = df_vram_tp1;
+        df_vram_tp4 = df_vram_tp1;
         drafter_kind = axd::plan::DrafterTopologyKind::Companion;
       }
     } catch (...) {
     }
   }
 
-  // Select optimal topology, then verify live CUDA P2P (`prepare_tp2_p2p` + LL16 probe) ONLY on the chosen pair.
-  // If live P2P verification downgrades a TP=2 pair to Host-LL8 (changing unsharded DFlash + full Rank-0 head VRAM),
+  // Select optimal topology, then verify live CUDA P2P (`prepare_tp_p2p` + u64 stress probe) ONLY on the chosen subset.
+  // If live P2P verification downgrades a TP=2/4 subset to Host-LL8 (changing unsharded DFlash + full Rank-0 head VRAM),
   // update `pair_links` with the observed ground truth and re-evaluate candidates cleanly.
   while (true) {
     out.sel = axd::plan::select_optimal_gpu_topology(
         mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2,
-        /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p);
+        /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p, df_vram_tp4, lora_vram_tp4);
     out.devices = out.sel.devices;
 
     vx::probe::Options sel_po;
@@ -409,16 +419,21 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
     out.pr = vx::probe::load_or_run_cached(sel_po, vx::probe::probe_gpus);
     out.hw = select_tp_envelope(out.pr, out.devices, tp_link_mode, out.tp_p2p_active, out.tp_nvlink);
 
-    if (out.devices.size() == 2 && (out.sel.tp_p2p != out.tp_p2p_active || out.sel.tp_nvlink != out.tp_nvlink)) {
+    if ((out.devices.size() == 2 || out.devices.size() == 4) &&
+        (out.sel.tp_p2p != out.tp_p2p_active || out.sel.tp_nvlink != out.tp_nvlink)) {
       bool updated = false;
-      for (auto& lk : pair_links) {
-        if ((lk.dev_a == out.devices[0] && lk.dev_b == out.devices[1]) ||
-            (lk.dev_a == out.devices[1] && lk.dev_b == out.devices[0])) {
-          if (lk.p2p_supported != out.tp_p2p_active || lk.nvlink_active != out.tp_nvlink) {
-            lk.p2p_supported = out.tp_p2p_active;
-            lk.nvlink_active = out.tp_nvlink;
-            if (!out.tp_p2p_active) lk.p2p_atomic = false;
-            updated = true;
+      for (size_t i = 0; i < out.devices.size(); ++i) {
+        for (size_t j = i + 1; j < out.devices.size(); ++j) {
+          for (auto& lk : pair_links) {
+            if ((lk.dev_a == out.devices[i] && lk.dev_b == out.devices[j]) ||
+                (lk.dev_a == out.devices[j] && lk.dev_b == out.devices[i])) {
+              if (lk.p2p_supported != out.tp_p2p_active || lk.nvlink_active != out.tp_nvlink) {
+                lk.p2p_supported = out.tp_p2p_active;
+                lk.nvlink_active = out.tp_nvlink;
+                if (!out.tp_p2p_active) lk.p2p_atomic = false;
+                updated = true;
+              }
+            }
           }
         }
       }
@@ -511,19 +526,19 @@ LoadedPrompt load_prompt_case(const std::string& path) {
 
 void print_usage() {
   std::printf(
-      "VoltaXceed-Dense (`vxd` v0.1.4) - Volta sm_70 (V100 16GB/32GB, 1x & 2x NVLink TP=2) & Ampere sm_86 VTQ/FITQ + DFlash-2 + Vision Engine\n"
+      "VoltaXceed-Dense (`vxd` v0.1.6) - Volta sm_70 (V100 16GB/32GB, 1x / 2x / 4x NVLink TORQ & PCIe LL8 TP=2/4) & Ampere sm_86 VTQ/FITQ + DFlash-2 + Vision Engine\n"
       "\n"
       "Commands:\n"
       "  vxd probe\n"
       "      Measure local GPU (sm_70/sm_86), HBM2/GDDR6 BW, PCIe H2D/D2H BW, and Per-NUMA AVX2 RAM BW.\n"
       "  vxd plan [--model <file.gguf> | --preset muse-glimmer-30b|gemma4-31b|gemma4-12b|qwen3-32b|llama3-70b]\n"
       "           [--card live|v100-16g|v100-32g|t4-16g|all-volta|all-sm86|rtx3060-12g|rtx3090-24g]\n"
-      "           [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5] [--global-ffn-type FITQ_T3P5] [--tp 1|2]\n"
+      "           [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5] [--global-ffn-type FITQ_T3P5] [--tp 1|2|4]\n"
       "           [--ctx 32768] [--max-slots 1..32] [--kv-pool-tokens <N>] [--spec-m 16] [--vram-margin-mb 832]\n"
       "           [--geglu-skip 0.0] [--kv-q8|--kv-q4|--kv-f16]\n"
       "      Compute exact Full-VRAM (V100 16GB!) or 3-Way Hybrid + Paged KV + DFlash-2 split & roofline tok/s.\n"
-      "  vxd kcheck [--device 0 | --devices 0,1] [--tp-link auto|p2p|host]\n"
-      "      Run Volta sm_70 FP16 WMMA / sm_86 IMMA / Paged KV / Q4-FWHT / PLE / LoRA / Embeddings & TP=2 checks.\n"
+      "  vxd kcheck [--device 0 | --devices 0,1 | --devices 2,3,4,5] [--tp-link auto|p2p|pcie|host]\n"
+      "      Run Volta sm_70 FP16 WMMA / sm_86 IMMA / Paged KV / Q4-FWHT / PLE / LoRA / Embeddings & TP=2/4 checks.\n"
       "  vxd vision-check --mmproj <vision.gguf> --image <img.png|url> [--allow-remote-images] [--device 0]\n"
       "                   [--vision-mode auto|vram|hybrid|stream] [--dump-f32 <out.bin>]\n"
       "      Encode an image with the Vision Encoder, inspect VRAM/RAM tier placement & stats, or dump FP32 features.\n"
@@ -538,19 +553,19 @@ void print_usage() {
       "          [--chat|--no-chat] [--reasoning-effort auto|low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 8192]\n"
       "          [--concurrency 1..32] [--max-slots auto|1..32] [--dflash-slots auto|off|1..16] [--kv-q8|--kv-q4|--kv-f16] [--kv-pool-tokens <N>]\n"
       "          [--temp 0.0] [--reps 1] [--cooldown-temp 0] [--cooldown-sec 0] [--vram-margin-mb <MiB>]\n"
-      "          [--relax 0.30] [--relax-prose 0.10] [--no-relax] [--devices auto|0|0,1] [--tp-link auto|p2p|host]\n"
-      "      Run end-to-end 1-GPU / 2-GPU NVLink TP=2 + DFlash-2 + Continuous Batching + Vision + LoRA inference.\n"
+      "          [--relax 0.30] [--relax-prose 0.10] [--no-relax] [--devices auto|0|0,1|2,3,4,5] [--tp-link auto|p2p|pcie|host]\n"
+      "      Run end-to-end 1-GPU / 2-GPU / 4-GPU TP=2/4 + DFlash-2 + Continuous Batching + Vision + LoRA inference.\n"
       "  vxd chat --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>] [--lora <adapter.gguf>[:scale]]\n"
       "           [--mmproj <vision.gguf>] [--allow-remote-images] [--system \"...\"] [--ctx 8192] [--max-tokens 1024]\n"
       "           [--temp 0.7] [--reasoning-effort auto|low|medium|high|none] [--kv-q8|--kv-q4|--kv-f16]\n"
-      "           [--device 0 | --devices 0,1] [--tp-link auto|p2p|host]\n"
+      "           [--device 0 | --devices 0,1 | --devices 2,3,4,5] [--tp-link auto|p2p|pcie|host]\n"
       "      Interactive multi-turn terminal REPL with KV prefix reuse, live streaming, and /commands.\n"
       "  vxd serve --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>] [--lora <adapter.gguf>[:scale]]\n"
       "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-vram-layers <N>]\n"
       "            [--allow-local-images] [--allow-remote-images] [--host 127.0.0.1] [--port 8080] [--ctx 8192]\n"
       "            [--max-slots auto|1..32] [--kv-q8|--kv-q4|--kv-f16] [--kv-pool-tokens <N>] [--chunked-prefill 512]\n"
       "            [--spec-m 16] [--vram-margin-mb <MiB>] [--relax <r>] [--relax-prose <r>] [--no-relax]\n"
-      "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0 | --devices 0,1] [--tp-link auto|p2p|host]\n"
+      "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0 | --devices 0,1 | --devices 2,3,4,5] [--tp-link auto|p2p|pcie|host]\n"
       "      Start OpenAI HTTP/1.1 Keep-Alive + SSE server (/v1/chat/completions, /v1/completions, /v1/embeddings,\n"
       "      /tokenize, /detokenize, /slots, /metrics, /health + Continuous Batching + Paged Prefix Sharing).\n");
 }
@@ -625,7 +640,9 @@ int cmd_plan(int argc, char** argv) {
       if (popts.kv_pool_tokens < 0) vx::fail("vxd plan: --kv-pool-tokens must be >= 0");
     } else if (a == "--tp") {
       popts.tp_world = vx::cli::parse_strict_int(next(), "--tp");
-      if (popts.tp_world < 1 || popts.tp_world > 2) vx::fail("vxd plan: --tp must be 1 or 2");
+      if (popts.tp_world != 1 && popts.tp_world != 2 && popts.tp_world != 4) {
+        vx::fail("vxd plan: --tp must be 1, 2, or 4");
+      }
     } else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
     else vx::fail("vxd plan: unknown argument '{}'", a);
@@ -1351,8 +1368,13 @@ void cooldown_gpus(const std::vector<std::string>& pci_bus_ids,
     temp = max_temp();
   }
   const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::printf("[COOLDOWN] %s (devs=%d,%d): max_temp=%dC (target<=%dC, waited=%.1fs)\n",
-              tag, devices[0], devices[1], temp, target_temp_c, waited);
+  std::string devs_csv;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    if (i > 0) devs_csv += ",";
+    devs_csv += std::to_string(devices[i]);
+  }
+  std::printf("[COOLDOWN] %s (devs=%s): max_temp=%dC (target<=%dC, waited=%.1fs)\n",
+              tag, devs_csv.c_str(), temp, target_temp_c, waited);
 }
 
 int cmd_vision_check(int argc, char** argv) {
@@ -1497,8 +1519,8 @@ int cmd_run(int argc, char** argv) {
       devices = parse_device_list(next(), a);
     } else if (a == "--tp-link") {
       tp_link = std::string(next());
-      if (tp_link != "auto" && tp_link != "p2p" && tp_link != "host") {
-        vx::fail("vxd run: --tp-link must be auto, p2p, or host (got '{}')", tp_link);
+      if (tp_link != "auto" && tp_link != "p2p" && tp_link != "pcie" && tp_link != "host") {
+        vx::fail("vxd run: --tp-link must be auto, p2p, pcie, or host (got '{}')", tp_link);
       }
     } else if (a == "--threads") {
       threads = vx::cli::parse_strict_int(next(), "--threads");
@@ -1596,6 +1618,7 @@ int cmd_run(int argc, char** argv) {
   auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
   const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512, &bound.spec) : 0ull;
   const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512, &bound.spec) : 0ull;
+  const uint64_t lora_vram_tp4 = lora_stack ? lora_stack->estimate_vram_bytes(4, 512, &bound.spec) : 0ull;
 
   axd::plan::PlanOptions base_popts;
   base_popts.max_context = max_ctx;
@@ -1616,7 +1639,7 @@ int cmd_run(int argc, char** argv) {
   base_popts.max_slots = eff_req_slots_run;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_run);
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_run, lora_vram_tp4);
   devices = gtopo.devices;
   const auto& pr = gtopo.pr;
   const auto& hw = gtopo.hw;
@@ -1657,7 +1680,7 @@ int cmd_run(int argc, char** argv) {
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
-  popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
+  popts.tp_keep_full_head_on_rank0 = (devices.size() > 1) && use_dflash && !dflash_tp2_active;
 
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts,
@@ -1668,7 +1691,7 @@ int cmd_run(int argc, char** argv) {
   const int eff_dflash_slots = use_dflash ? std::max(1, srv_topo.dflash_slots) : 0;
   const uint64_t drafter_vram_reserve =
       (use_dflash && draft_mf)
-          ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, dflash_tp2_active ? 2 : 1, eff_dflash_slots)
+          ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, eff_dflash_slots)
           : comp.drafter_vram_reserve;
   popts.max_slots = eff_slots;
   popts.drafter_vram_bytes = drafter_vram_reserve;
@@ -1744,7 +1767,7 @@ int cmd_run(int argc, char** argv) {
                 dflash_eng->block_size(),
                 dflash_eng->max_slots(),
                 dflash_eng->tp_world(),
-                dflash_eng->tp_world() == 2 ? " NVLink" : "",
+                dflash_eng->tp_world() > 1 ? (tp_nvlink ? " NVLink" : " P2P") : "",
                 dflash_eng->spec().mask_token_id,
                 drafter_vram_reserve / 1048576.0,
                 std::chrono::duration<double>(td1 - td0).count());
@@ -2510,8 +2533,8 @@ int cmd_serve(int argc, char** argv) {
       devices = parse_device_list(next(), a);
     } else if (a == "--tp-link") {
       tp_link = std::string(next());
-      if (tp_link != "auto" && tp_link != "p2p" && tp_link != "host") {
-        vx::fail("vxd serve: --tp-link must be auto, p2p, or host (got '{}')", tp_link);
+      if (tp_link != "auto" && tp_link != "p2p" && tp_link != "pcie" && tp_link != "host") {
+        vx::fail("vxd serve: --tp-link must be auto, p2p, pcie, or host (got '{}')", tp_link);
       }
     } else if (a == "--threads") {
       threads = vx::cli::parse_strict_int(next(), "--threads");
@@ -2581,6 +2604,7 @@ int cmd_serve(int argc, char** argv) {
   auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
   const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512, &bound.spec) : 0ull;
   const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512, &bound.spec) : 0ull;
+  const uint64_t lora_vram_tp4 = lora_stack ? lora_stack->estimate_vram_bytes(4, 512, &bound.spec) : 0ull;
 
   if (srv_cfg.model_id.empty()) {
     srv_cfg.model_id = vx::platform::path_to_utf8(vx::platform::utf8_path(model_path).stem());
@@ -2609,7 +2633,7 @@ int cmd_serve(int argc, char** argv) {
   base_popts.max_slots = eff_req_slots_srv;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_srv);
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, eff_req_dflash_slots_srv, lora_vram_tp4);
   devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;
@@ -2633,7 +2657,7 @@ int cmd_serve(int argc, char** argv) {
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
-  popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && use_dflash && !dflash_tp2_active;
+  popts.tp_keep_full_head_on_rank0 = (devices.size() > 1) && use_dflash && !dflash_tp2_active;
 
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts, max_slots_req, dflash_slots_req,
@@ -2642,7 +2666,7 @@ int cmd_serve(int argc, char** argv) {
   const int eff_dflash_slots = use_dflash ? std::max(1, srv_topo.dflash_slots) : 0;
   const uint64_t drafter_vram_reserve =
       (use_dflash && draft_mf)
-          ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, dflash_tp2_active ? 2 : 1, eff_dflash_slots)
+          ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, eff_dflash_slots)
           : comp.drafter_vram_reserve;
   srv_cfg.batch_spec_m_cap = srv_topo.batch_spec_m_cap;
   srv_cfg.enable_batched_spec = (drafter_arg != "none") && (srv_cfg.default_spec_window > 1) && srv_topo.use_batched_spec;
@@ -2696,7 +2720,7 @@ int cmd_serve(int argc, char** argv) {
                 dflash_eng->block_size(),
                 dflash_eng->max_slots(),
                 dflash_eng->tp_world(),
-                dflash_eng->tp_world() == 2 ? " NVLink" : "",
+                dflash_eng->tp_world() > 1 ? (tp_nvlink ? " NVLink" : " P2P") : "",
                 dflash_eng->spec().mask_token_id,
                 drafter_vram_reserve / 1048576.0,
                 std::chrono::duration<double>(td1 - td0).count());
@@ -2832,6 +2856,7 @@ int cmd_chat(int argc, char** argv) {
   auto lora_stack = load_cli_lora_stack(lora_specs, bound.spec);
   const uint64_t lora_vram_tp1 = lora_stack ? lora_stack->estimate_vram_bytes(1, 512, &bound.spec) : 0ull;
   const uint64_t lora_vram_tp2 = lora_stack ? lora_stack->estimate_vram_bytes(2, 512, &bound.spec) : 0ull;
+  const uint64_t lora_vram_tp4 = lora_stack ? lora_stack->estimate_vram_bytes(4, 512, &bound.spec) : 0ull;
 
   axd::plan::PlanOptions base_popts;
   base_popts.max_context = max_ctx;
@@ -2847,7 +2872,7 @@ int cmd_chat(int argc, char** argv) {
   base_popts.max_slots = 1;
 
   const auto gtopo = resolve_gpu_topology_for_model(
-      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2);
+      devices, bound.spec, base_popts, drafter_arg, max_ctx, tp_link_mode, lora_vram_tp2, 1, lora_vram_tp4);
   devices = gtopo.devices;
   const auto& hw = gtopo.hw;
   const bool tp_p2p_active = gtopo.tp_p2p_active;
@@ -2862,7 +2887,7 @@ int cmd_chat(int argc, char** argv) {
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.lora_vram_bytes = lora_stack ? lora_stack->estimate_vram_bytes(popts.tp_world, 512, &bound.spec) : 0ull;
-  popts.tp_keep_full_head_on_rank0 = (devices.size() == 2) && comp.use_dflash && !comp.dflash_tp2_active;
+  popts.tp_keep_full_head_on_rank0 = (devices.size() > 1) && comp.use_dflash && !comp.dflash_tp2_active;
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
   std::printf("[TOPOLOGY] %s\n", gtopo.sel.reason.c_str());
 
@@ -3293,7 +3318,7 @@ int main(int argc, char** argv) {
         }
       }
       const auto link_mode = resolve_tp_link_mode(tp_link, "vxd kcheck");
-      return axd::cli::run_gpu_kcheck(devs[0], devs.size() >= 2 ? devs[1] : -1, link_mode);
+      return axd::cli::run_gpu_kcheck(devs, link_mode);
     }
     if (cmd == "vision-check") return cmd_vision_check(argc, argv);
     if (cmd == "speedbench") return cmd_speedbench(argc, argv);
