@@ -219,33 +219,157 @@ const I18N = {
 
 let lang = localStorage.getItem("vxd_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("vxd_theme") || "dark";
-let chats = [];
-try { chats = JSON.parse(localStorage.getItem("vxd_chats") || "[]"); } catch { chats = []; }
-if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
+const CHAT_INDEX_KEY = "vxd_chat_index";
+const CHAT_KEY_PREFIX = "vxd_chat_";
+const LEGACY_CHATS_KEY = "vxd_chats";
+function makeChatId(){ return "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7); }
+function makeBlankChat(){ const now = Date.now(); return { id: makeChatId(), title: "", messages: [], rev: 1, updatedAt: now }; }
+function readChatIndex(){
+  try {
+    const raw = localStorage.getItem(CHAT_INDEX_KEY);
+    if (raw){
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.ids)){
+        return { ids: parsed.ids.filter(x => typeof x === "string" && x), tombstones: (parsed.tombstones && typeof parsed.tombstones === "object") ? parsed.tombstones : {} };
+      }
+    }
+  } catch {}
+  return { ids: [], tombstones: {} };
+}
+function migrateLegacyChatsIfNeeded(){
+  try {
+    if (localStorage.getItem(CHAT_INDEX_KEY) || !localStorage.getItem(LEGACY_CHATS_KEY)) return;
+    const old = JSON.parse(localStorage.getItem(LEGACY_CHATS_KEY) || "[]");
+    if (!Array.isArray(old)) return;
+    const idx = { ids: [], tombstones: {} };
+    const now = Date.now();
+    for (let i = 0; i < old.length; i++){
+      const c = old[i];
+      if (!c || !c.id) continue;
+      const item = { id: String(c.id), title: c.title || "", messages: Array.isArray(c.messages) ? c.messages : [], rev: c.rev || 1, updatedAt: c.updatedAt || (now - i) };
+      localStorage.setItem(CHAT_KEY_PREFIX + item.id, JSON.stringify(item));
+      if (!idx.ids.includes(item.id)) idx.ids.push(item.id);
+    }
+    localStorage.setItem(CHAT_INDEX_KEY, JSON.stringify(idx));
+    localStorage.removeItem(LEGACY_CHATS_KEY);
+  } catch {}
+}
+function loadChatsFromStorage(){
+  migrateLegacyChatsIfNeeded();
+  const idx = readChatIndex();
+  const out = [];
+  for (const id of idx.ids){
+    if (idx.tombstones[id]) continue;
+    try {
+      const raw = localStorage.getItem(CHAT_KEY_PREFIX + id);
+      if (!raw) continue;
+      const c = JSON.parse(raw);
+      if (c && c.id) out.push({ id: String(c.id), title: c.title || "", messages: Array.isArray(c.messages) ? c.messages : [], rev: c.rev || 1, updatedAt: c.updatedAt || 0 });
+    } catch {}
+  }
+  return out;
+}
+let chats = loadChatsFromStorage();
+if (!chats.length) chats = [makeBlankChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;
 let storageWarned = false;
 let abortCtrl = null;
 let chatGen = 0;
-let serverInfo = { model: "default", vision: false, max_context: 4096 };
+let loadedModelId = "";
+let serverInfo = { model: "default", vision: false, max_context: 4096, loaded: false, router_mode: false };
 
 const $ = id => document.getElementById(id);
 const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function saveChats(){
+function markStorageOk(){
+  if (storageWarned){ storageWarned = false; $("loadBanner").classList.remove("show"); }
+}
+function markStorageFull(){
+  storageWarned = true;
+  const b = $("loadBanner");
+  b.textContent = t("storageFull");
+  b.classList.add("show");
+}
+// P1-15: Per-chat storage keys + merge-on-write index with tombstones so concurrent tabs NEVER wipe each other!
+function saveChat(chat){
+  if (!chat || !chat.id) return;
   try {
-    localStorage.setItem("vxd_chats", JSON.stringify(chats));
-    if (storageWarned){ storageWarned = false; $("loadBanner").classList.remove("show"); }
+    chat.rev = (chat.rev || 0) + 1;
+    chat.updatedAt = Date.now();
+    localStorage.setItem(CHAT_KEY_PREFIX + chat.id, JSON.stringify(chat));
+    const idx = readChatIndex();
+    delete idx.tombstones[chat.id];
+    const nextIds = [chat.id];
+    for (const id of idx.ids){
+      if (id !== chat.id && !idx.tombstones[id]) nextIds.push(id);
+    }
+    idx.ids = nextIds;
+    localStorage.setItem(CHAT_INDEX_KEY, JSON.stringify(idx));
+    markStorageOk();
   } catch {
-    storageWarned = true;
-    const b = $("loadBanner");
-    b.textContent = t("storageFull");
-    b.classList.add("show");
+    markStorageFull();
   }
 }
+function saveChats(){ saveChat(activeChat()); }
+function deleteChatFromStorage(chatId){
+  try {
+    const idx = readChatIndex();
+    idx.ids = idx.ids.filter(id => id !== chatId);
+    const now = Date.now();
+    idx.tombstones[chatId] = now;
+    const cutoff = now - 30 * 86400 * 1000;
+    for (const k of Object.keys(idx.tombstones)){
+      if (idx.tombstones[k] < cutoff) delete idx.tombstones[k];
+    }
+    localStorage.removeItem(CHAT_KEY_PREFIX + chatId);
+    localStorage.setItem(CHAT_INDEX_KEY, JSON.stringify(idx));
+    markStorageOk();
+  } catch {
+    markStorageFull();
+  }
+}
+function syncChatsFromStorage(){
+  const idx = readChatIndex();
+  const remote = loadChatsFromStorage();
+  const byId = new Map();
+  for (const c of chats){
+    const tombTs = idx.tombstones[c.id] || 0;
+    if (tombTs && tombTs >= (c.updatedAt || 0)) continue;
+    byId.set(c.id, c);
+  }
+  for (const rc of remote){
+    const cur = byId.get(rc.id);
+    if (!cur){
+      byId.set(rc.id, rc);
+    } else if (!(abortCtrl && rc.id === activeChatId) && ((rc.updatedAt || 0) > (cur.updatedAt || 0) || ((rc.updatedAt || 0) === (cur.updatedAt || 0) && (rc.rev || 0) > (cur.rev || 0)))){
+      byId.set(rc.id, rc);
+    }
+  }
+  const merged = [];
+  for (const id of idx.ids){
+    if (byId.has(id)){ merged.push(byId.get(id)); byId.delete(id); }
+  }
+  for (const c of byId.values()) merged.push(c);
+  if (!merged.length) merged.push(makeBlankChat());
+  chats = merged;
+  if (!chats.some(c => c.id === activeChatId)){
+    chatGen++;
+    if (abortCtrl){ abortCtrl.abort(); abortCtrl = null; sendBtn.textContent = t("send"); sendBtn.className = ""; }
+    if (editingState) clearEditMode(true);
+    activeChatId = chats[0].id;
+  }
+  renderSidebar();
+  if (!abortCtrl) renderChat();
+}
+window.addEventListener("storage", e => {
+  if (!e || !e.key || e.key === CHAT_INDEX_KEY || e.key.startsWith(CHAT_KEY_PREFIX)){
+    syncChatsFromStorage();
+  }
+});
 function clearEditMode(clearInput){
   editingState = null;
   const eb = $("editBanner");
@@ -416,10 +540,15 @@ function wireCopyButtons(container, blocks){
         if (abortCtrl){ abortCtrl.abort(); abortCtrl = null; sendBtn.textContent = t("send"); sendBtn.className = ""; }
       }
       if (deletingEdited) clearEditMode(true);
+      deleteChatFromStorage(c.id);
       chats = chats.filter(x => x.id !== c.id);
-      if (!chats.length) chats.push({ id: "c_" + Date.now(), title: "", messages: [] });
+      if (!chats.length){
+        const blank = makeBlankChat();
+        chats.push(blank);
+        saveChat(blank);
+      }
       if (activeChatId === c.id) activeChatId = chats[0].id;
-      saveChats(); renderSidebar(); renderChat();
+      renderSidebar(); renderChat();
     };
     item.onclick = () => {
       if (activeChatId !== c.id){
@@ -591,15 +720,26 @@ function authHeaders(){
     const pill = $("statusPill"), txt = $("statusTxt"), banner = $("loadBanner");
     if (r.status === 503 || d.status === "loading"){
       pill.className = "pill warn";
-      txt.textContent = "loading...";
-      banner.textContent = t("loadingModel") + (d.model ? " (" + d.model + ")" : "");
-      banner.classList.add("show");
-      return;
+      txt.textContent = d.status === "unloaded" ? "unloaded" : (d.status === "error" ? "error" : "loading...");
+      loadedModelId = "";
+      if (d.status === "loading"){
+        banner.textContent = t("loadingModel") + (d.model ? " (" + d.model + ")" : "");
+        banner.classList.add("show");
+      } else if (d.error){
+        banner.textContent = d.error;
+        banner.classList.add("show");
+      }
+      // Still refresh `/v1/models` when unloaded so Router/single-model UI can auto-load on send!
+      if (d.status !== "unloaded") return;
+    } else {
+      if (!storageWarned) banner.classList.remove("show");
+      serverInfo = d;
+      loadedModelId = (d.loaded === false) ? "" : (d.model || "");
+      pill.className = "pill ok";
+      txt.textContent = (d.loaded === false && d.router_mode)
+        ? "idle (router)"
+        : ((d.dflash ? "DFlash " : "") + (d.kv_mode || d.kv_format || t("ready")));
     }
-    if (!storageWarned) banner.classList.remove("show");
-    serverInfo = d;
-    pill.className = "pill ok";
-    txt.textContent = (d.dflash ? "DFlash " : "") + (d.kv_mode || d.kv_format || t("ready"));
     if (d.max_context) $("maxTok").max = String(d.max_context);
     if (d.default_max_tokens && !$("maxTok").dataset.touched){
       const cap = d.max_context ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
@@ -612,13 +752,16 @@ function authHeaders(){
       const md = await mr.json();
       const curVal = ms.value || d.model;
       ms.innerHTML = "";
+      let foundLoaded = "";
       for (const m of (md.data || [])){
+        if (m.loaded) foundLoaded = m.id;
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = (m.loaded ? "* " : "") + m.id;
         if (m.id === curVal || (!curVal && m.loaded)) opt.selected = true;
         ms.appendChild(opt);
       }
+      if (foundLoaded) loadedModelId = foundLoaded;
       if (!ms.options.length && d.model){
         const opt = document.createElement("option");
         opt.value = d.model; opt.textContent = d.model; ms.appendChild(opt);
@@ -639,6 +782,21 @@ function authHeaders(){
     $("statusPill").className = "pill err";
     $("statusTxt").textContent = t("offline");
   }
+}
+
+async function ensureSelectedModelLoaded(targetId, signal){
+  if (!targetId || targetId === "default" || loadedModelId === targetId) return;
+  const banner = $("loadBanner");
+  banner.textContent = t("loadingModel") + " (" + targetId + ")";
+  banner.classList.add("show");
+  const lr = await fetch("/v1/models/load", {
+    method: "POST", headers: authHeaders(), body: JSON.stringify({ model: targetId }), signal
+  });
+  if (!lr.ok){
+    throw new Error(`Model load failed (HTTP ${lr.status}): ` + await lr.text());
+  }
+  loadedModelId = targetId;
+  await pollStatus();
 }
 
 async function runAssistantTurn(){
@@ -675,6 +833,11 @@ async function runAssistantTurn(){
   sendBtn.className = "danger";
 
   try {
+    // CX P1 #10: Auto-load the selected model via `POST /v1/models/load` when Router Mode or unloaded single-model server has no resident model!
+    if (!loadedModelId || loadedModelId !== chosenModel){
+      await ensureSelectedModelLoaded(chosenModel, abortCtrl.signal);
+      if (myGen !== chatGen) return;
+    }
     const reqBody = {
       model: chosenModel,
       messages: apiMessages,
@@ -832,9 +995,9 @@ $("newChatBtn").onclick = () => {
   chatGen++;
   if (abortCtrl){ abortCtrl.abort(); abortCtrl = null; sendBtn.textContent = t("send"); sendBtn.className = ""; }
   if (editingState) clearEditMode(true);
-  const nc = { id: "c_" + Date.now(), title: "", messages: [] };
+  const nc = makeBlankChat();
   chats.unshift(nc); activeChatId = nc.id;
-  saveChats(); renderSidebar(); renderChat();
+  saveChat(nc); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
 $("exportMdBtn").onclick = () => {
@@ -860,12 +1023,9 @@ $("menuBtn").onclick = () => $("sidebar").classList.add("open");
 $("closeSideBtn").onclick = () => $("sidebar").classList.remove("open");
 $("modelSelect").onchange = async () => {
   const id = $("modelSelect").value;
-  if (!id || id === serverInfo.model) return;
+  if (!id || id === loadedModelId) return;
   try {
-    $("loadBanner").textContent = t("loadingModel") + " (" + id + ")";
-    $("loadBanner").classList.add("show");
-    await fetch("/v1/models/load", { method: "POST", headers: authHeaders(), body: JSON.stringify({ model: id }) });
-    await pollStatus();
+    await ensureSelectedModelLoaded(id);
   } catch {}
 };
 

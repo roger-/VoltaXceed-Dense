@@ -23,6 +23,7 @@ struct DiscoveredBundle {
   std::string id;                   // Clean model ID (alias / stem / repo name)
   std::string display_name;         // Human-friendly label
   std::filesystem::path main_path;  // Primary GGUF (shard 1 for split GGUF)
+  std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths (size == num_shards)
   std::filesystem::path drafter_path;
   std::filesystem::path mmproj_path;
   uint64_t main_bytes = 0;
@@ -38,7 +39,8 @@ struct HfRepoSpec {
   bool valid = false;
   std::string org;
   std::string repo;
-  std::string filter;  // Optional `:tag` / quant / filename filter (e.g. `VTQ_T3P5` or `Q4_K_M`)
+  std::string revision;  // Optional `@rev` / `@tag` / `@sha` (empty = default branch)
+  std::string filter;    // Optional `:tag` / quant / filename filter (e.g. `VTQ_T3P5` or `Q4_K_M`)
 
   std::string repo_id() const { return org + "/" + repo; }
   std::string cache_slug() const { return org + "__" + repo; }
@@ -55,10 +57,32 @@ struct PullOptions {
 // or `$XDG_CACHE_HOME/vxd/models` / `$HOME/.cache/vxd/models` (POSIX).
 std::filesystem::path default_vxd_cache_dir();
 
-// Parses `hf:org/repo[:filter]`, `hf://org/repo[:filter]`, `https://huggingface.co/org/repo`,
-// or bare `org/repo[:filter]` (when `allow_bare == true` and not an existing local path).
+// Parses `hf:org/repo[@revision][:filter]`, `hf://org/repo[@revision][:filter]`,
+// `https://huggingface.co/org/repo[/tree/<rev>]`, or bare `org/repo[@revision][:filter]`
+// (when `allow_bare == true` and not an existing local path).
 // Validates strict character sets and rejects path traversal (`..`, slashes, leading `-`).
 HfRepoSpec parse_hf_spec(std::string_view raw, bool allow_bare = true);
+
+// Builds the HuggingFace model metadata API URL honoring an optional `@revision` / `@tag` / `@sha`.
+std::string build_hf_metadata_url(const HfRepoSpec& spec);
+
+// Returns true iff every shard (and attached companion) of `bundle` has a provenance sidecar matching
+// `requested_rev` (either exact 40-hex commit SHA or recorded `ref=<requested_rev>`). Always true when
+// `requested_rev` is empty.
+bool cached_bundle_matches_requested_revision(const DiscoveredBundle& bundle,
+                                              std::string_view requested_rev);
+
+// Selects required companion support files (e.g., `tokenizer.json` for FITQ models) from `all_repo_files`
+// so they are downloaded and verified from the exact same pinned revision as the selected model weights.
+std::vector<std::string> select_hf_support_files(const std::vector<std::string>& all_repo_files,
+                                                 const std::vector<std::string>& selected_ggufs);
+
+// Registers the CLI default primary bundle into a Router Mode catalog without ever overwriting another
+// catalog entry's ID: matches by OS canonical path first to reuse its catalog ID, and throws on any
+// ID collision against a different canonical file. Returns the final resolved model ID.
+std::string register_router_default_bundle(std::vector<DiscoveredBundle>& catalog,
+                                           const DiscoveredBundle& primary,
+                                           std::string_view explicit_alias = "");
 
 // Classifies a GGUF file into MainModel / DFlashDrafter / VisionMmproj / LoraAdapter using
 // lightweight GGUF header metadata + filename heuristics.

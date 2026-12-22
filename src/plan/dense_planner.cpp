@@ -438,16 +438,27 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   uint64_t glob_scratch_kv_bytes = 0;
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
-    const int n_h_local = (tp > 1) ? ((ls.n_head + tp - 1) / tp) : ls.n_head;
+    const int n_h_local =
+        (tp > 1) ? (asym_tp ? std::clamp(static_cast<int>(std::lround(ls.n_head * rank_share)), 1, std::max(1, ls.n_head - 1))
+                            : ((ls.n_head + tp - 1) / tp))
+                 : ls.n_head;
     const int gqa = std::max(1, ls.n_head / std::max(1, ls.n_head_kv));
-    const int n_hkv_local =
-        (tp > 1) ? ((ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0))
-                        ? (ls.n_head_kv / tp)
-                        : std::max(1, (n_h_local + gqa - 1) / gqa))
-                 : ls.n_head_kv;
+    int n_hkv_local = ls.n_head_kv;
+    if (tp > 1) {
+      if (asym_tp && ls.n_head_kv >= tp) {
+        n_hkv_local = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * rank_share)), 1, ls.n_head_kv - 1);
+      } else if (ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0)) {
+        n_hkv_local = ls.n_head_kv / tp;
+      } else {
+        n_hkv_local = std::max(1, (n_h_local + gqa - 1) / gqa);
+      }
+    }
     const int kv_dim_local = n_hkv_local * ls.head_dim;
     const int tot_blks = (ls.n_ff + 127) / 128;
-    const int ff_local = (tp > 1) ? (((tot_blks + tp - 1) / tp) * 128) : ls.n_ff;
+    const int ff_local =
+        (tp > 1) ? (asym_tp ? (std::clamp(static_cast<int>(std::lround(tot_blks * rank_share)), 1, std::max(1, tot_blks - 1)) * 128)
+                            : (((tot_blks + tp - 1) / tp) * 128))
+                 : ls.n_ff;
     max_q_local = std::max(max_q_local, n_h_local * ls.head_dim);
     max_kv_local = std::max(max_kv_local, kv_dim_local);
     max_ff_local = std::max(max_ff_local, ff_local);
@@ -469,7 +480,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                max_nb128_local * 128ull * 2ull /* d_x_rot_f16 */ +
                2ull * sizeof(int32_t));
   const int vocab_local =
-      (tp > 1 && !opts.tp_keep_full_head_on_rank0) ? ((m.n_vocab + tp - 1) / tp) : m.n_vocab;
+      (tp > 1 && !opts.tp_keep_full_head_on_rank0)
+          ? (asym_tp ? std::clamp(static_cast<int>(std::lround(m.n_vocab * rank_share)), 1, std::max(1, m.n_vocab - 1))
+                     : ((m.n_vocab + tp - 1) / tp))
+          : m.n_vocab;
   const uint64_t logits_ws_bytes =
       static_cast<uint64_t>(std::max(32, opts.spec_window_m)) * static_cast<uint64_t>(vocab_local) * sizeof(float);
   const uint64_t tp_p2p_ws = (tp >= 4) ? (96ull * 1024 * 1024) : ((tp > 1) ? (64ull * 1024 * 1024) : 0ull);
@@ -1285,15 +1299,17 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   return sel;
 }
 
-ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& model,
-                                                const HardwareEnvelope& hw,
-                                                const PlanOptions& base_opts,
-                                                int requested_max_slots,
-                                                int requested_dflash_slots,
-                                                bool has_dflash,
-                                                uint64_t dflash_base_vram_bytes,
-                                                uint64_t dflash_kv_per_slot_bytes,
-                                                bool tp_p2p_active) {
+ServingTopologyPlan build_serving_topology_plan(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    int requested_max_slots,
+    int requested_dflash_slots,
+    bool has_dflash,
+    uint64_t dflash_base_vram_bytes,
+    uint64_t dflash_kv_per_slot_bytes,
+    bool tp_p2p_active,
+    const std::function<bool(int /*cand_slots*/, int /*cand_dflash_slots*/)>& extra_slot_fit_check) {
   ServingTopologyPlan tp_plan;
   tp_plan.tp_world = std::max(1, base_opts.tp_world);
   tp_plan.tp_p2p = (tp_plan.tp_world > 1) && tp_p2p_active;
@@ -1312,7 +1328,7 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
   //  - CPU/DMA Hybrid offload (PCIe-bound): M_cap = 16 (keeps hybrid step latency tight).
   tp_plan.batch_spec_m_cap = (full_vram && hw.cc_major >= 7) ? 32 : 16;
 
-  // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio`):
+  // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio` AND exact per-GPU TP=2/4 fit!):
   if (requested_max_slots > 0) {
     tp_plan.max_slots = std::clamp(requested_max_slots, 1, 32);
   } else {
@@ -1321,10 +1337,14 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
     tp_plan.max_slots = 1;
     for (int cand : cands) {
       if (cand == 1) { tp_plan.max_slots = 1; break; }
+      const int df_c = has_dflash
+                           ? ((requested_dflash_slots > 0) ? std::clamp(requested_dflash_slots, 1, std::min(cand, 16))
+                                                           : ((requested_dflash_slots < 0) ? 0 : 1))
+                           : 0;
+      if (extra_slot_fit_check && !extra_slot_fit_check(cand, df_c)) continue;
       PlanOptions oc = o1;
       oc.max_slots = cand;
       if (has_dflash && requested_dflash_slots > 0 && dflash_kv_per_slot_bytes > 0) {
-        const int df_c = std::clamp(requested_dflash_slots, 1, std::min(cand, 16));
         oc.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(df_c) * dflash_kv_per_slot_bytes;
       }
       const uint64_t expected_df_vram = (oc.spec_window_m > 1 || oc.drafter_loaded) ? oc.drafter_vram_bytes : 0ull;
@@ -1372,6 +1392,7 @@ ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& mod
     constexpr uint64_t kHeadroomGuardBytes = 256ull * 1024 * 1024;
     if (max_df_cap >= 2 && dflash_kv_per_slot_bytes > 0) {
       for (int cand = max_df_cap; cand >= 2; --cand) {
+        if (extra_slot_fit_check && !extra_slot_fit_check(tp_plan.max_slots, cand)) continue;
         PlanOptions od = base_opts;
         od.max_slots = tp_plan.max_slots;
         od.drafter_loaded = true;
@@ -1451,43 +1472,56 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
   const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
   const uint64_t eff_vram = hw.vram_total_bytes * static_cast<uint64_t>(std::max(1, base_opts.tp_world));
   const int hw_cap = (eff_vram >= (28ull << 30)) ? 65536 : 32768;
-  const int upper = std::min({model_max, std::max(4096, preferred_cap), hw_cap});
+  const int upper = std::min({model_max, std::max(128, preferred_cap), hw_cap});
   const uint64_t safety_headroom = hw.is_wddm ? (512ull << 20) : (384ull << 20);
-  auto fits_ctx = [&](int cand, bool require_full_vram) -> bool {
-    if (extra_fit_check && !extra_fit_check(cand)) return false;
-    PlanOptions po = base_opts;
-    po.max_context = cand;
-    if (drafter_vram_for_ctx) {
-      po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
-    }
+  auto fits_ctx = [&](int cand, bool require_full_vram, bool allow_tight_margin) -> bool {
     try {
+      if (extra_fit_check && !extra_fit_check(cand)) return false;
+      PlanOptions po = base_opts;
+      po.max_context = cand;
+      if (drafter_vram_for_ctx) {
+        po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
+      }
       const SplitPlan sp = build_split_plan(m, hw, po);
-      if (po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) return false;
-      if (require_full_vram && (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0)) return false;
-      return (sp.total_vram_used_bytes + safety_headroom) <= sp.usable_vram_budget;
-    } catch (...) {
+      if ((po.spec_window_m > 1 || po.drafter_loaded) && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) {
+        return false;
+      }
+      if ((require_full_vram || po.tp_world > 1) &&
+          (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0)) {
+        return false;
+      }
+      const uint64_t guard = allow_tight_margin ? 0ull : safety_headroom;
+      return (sp.total_vram_used_bytes + guard) <= sp.usable_vram_budget;
+    } catch (const std::exception&) {
       return false;
     }
   };
   static constexpr int kCtxTiers[] = {262144, 131072, 65536, 32768, 16384, 8192, 4096};
-  // Pass 1: largest 100% Full-VRAM context tier within `upper`.
+  // Pass 1: largest 100% Full-VRAM context tier within `upper` with safety headroom.
   for (int c : kCtxTiers) {
     if (c > upper) continue;
-    if (fits_ctx(c, /*require_full_vram=*/true)) return c;
+    if (fits_ctx(c, /*require_full_vram=*/true, /*allow_tight_margin=*/false)) return c;
   }
   // Pass 2: if model requires hybrid offload (e.g. 12 GB GPU), pick a clean hybrid tier without KV OOM.
   for (int c : {16384, 8192, 4096}) {
     if (c > upper) continue;
-    if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+    if (fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/false)) return c;
   }
-  // Pass 3 (per-GPU constrained modes like heterogeneous TP=2): probe smaller valid context tiers before fallback.
-  if (extra_fit_check) {
-    for (int c : {2048, 1024, 512, 256, 128}) {
-      if (c > model_max) continue;
-      if (fits_ctx(c, /*require_full_vram=*/false)) return c;
-    }
+  // Pass 3 (P1-4 & CX P1 #2): ALWAYS evaluate smaller valid context tiers even without `extra_fit_check`
+  // (e.g. high `--max-slots` with FP16 KV where 4096 throws in `build_split_plan()`).
+  for (int c : {2048, 1024, 512, 256, 128}) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/false)) return c;
   }
-  return std::min(4096, model_max);
+  // Pass 4: tight-fit pass using `usable_vram_budget` directly (WDDM/TCC margin already deducted inside `build_split_plan`).
+  for (int c : {4096, 2048, 1024, 512, 256, 128}) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/true)) return c;
+  }
+  vx::fail("dense_planner: --ctx auto could not find any context length in [128, {}] that fits VRAM on '{}' "
+           "(free={:.2f} GiB, tp={}, slots={}); try --kv-q4, fewer --max-slots, --no-drafter, or --tensor-split auto",
+           upper, hw.gpu_name, hw.vram_free_bytes / 1073741824.0,
+           std::max(1, base_opts.tp_world), std::max(1, base_opts.max_slots));
 }
 
 Tp2KvLayout compute_tp2_kv_layout(const model::DenseModelSpec& m,

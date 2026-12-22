@@ -92,12 +92,6 @@ axd::plan::VisionVramBudget estimate_mmproj_vram_budget(const std::string& mmpro
   return axd::plan::VisionVramBudget{kFallbackAct, 0, 0, kFallbackAct};
 }
 
-const char* getenv_nonempty(const char* name) {
-  if (!name) return nullptr;
-  const char* v = std::getenv(name);
-  return (v && v[0] != '\0') ? v : nullptr;
-}
-
 void fail_unknown_flag(const char* cmd,
                        std::string_view flag,
                        const std::vector<std::string_view>& known) {
@@ -109,6 +103,11 @@ void fail_unknown_flag(const char* cmd,
 }
 
 #if defined(AXD_HAVE_CUDA)
+const char* getenv_nonempty(const char* name) {
+  if (!name) return nullptr;
+  const char* v = std::getenv(name);
+  return (v && v[0] != '\0') ? v : nullptr;
+}
 axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
                                                    std::string& drafter_arg,
                                                    bool explicit_drafter,
@@ -973,10 +972,18 @@ int cmd_plan(int argc, char** argv) {
     }
   }
   (void)tensor_split_auto;
-  if (popts.tp_world == 2 && tensor_split.size() >= 2 && tensor_split[0] > 0.0f && tensor_split[1] > 0.0f) {
-    const double r0 = static_cast<double>(tensor_split[0]) /
-                      (static_cast<double>(tensor_split[0]) + static_cast<double>(tensor_split[1]));
-    popts.tp_rank_share = std::clamp(std::max(r0, 1.0 - r0), 0.50, 0.90);
+  if (!tensor_split.empty()) {
+    if (popts.tp_world == 2) {
+      if (tensor_split.size() != 2) {
+        vx::fail("vxd plan: --tensor-split with --tp 2 requires exactly 2 positive weights (got {})",
+                 tensor_split.size());
+      }
+      const double r0 = static_cast<double>(tensor_split[0]) /
+                        (static_cast<double>(tensor_split[0]) + static_cast<double>(tensor_split[1]));
+      popts.tp_rank_share = std::clamp(std::max(r0, 1.0 - r0), 0.50, 0.90);
+    } else if (popts.tp_world == 4) {
+      vx::fail("vxd plan: asymmetric --tensor-split is supported only with --tp 2 (TP=4 uses uniform 25/25/25/25)");
+    }
   }
 
   axd::model::DenseModelSpec mspec;
@@ -1029,16 +1036,54 @@ int cmd_plan(int argc, char** argv) {
   int feasible_cards = 0;
   for (const auto& hw : cards) {
     axd::plan::PlanOptions card_popts = popts;
-    if (auto_ctx) {
-      card_popts.max_context = axd::plan::recommend_auto_context_length(mspec, hw, card_popts);
-    }
+    const int kv_fmt_plan = card_popts.kv_q4_fwht ? 2 : (card_popts.kv_fp8_or_q8 ? 1 : 0);
+    const uint64_t g0_ex_plan =
+        ((card_popts.spec_window_m > 1 || card_popts.drafter_loaded) ? card_popts.drafter_vram_bytes : 0ull) +
+        card_popts.mmproj_vram_bytes + card_popts.lora_vram_bytes;
+    const uint64_t g1_ex_plan = card_popts.lora_vram_bytes;
+    auto tp2_plan_fits = [&](int cand_ctx) -> bool {
+      if (card_popts.tp_world != 2 || tensor_split.empty()) return true;
+      return axd::plan::resolve_tp2_asymmetric_split(
+                 mspec, cand_ctx, kv_fmt_plan, card_popts.max_slots,
+                 hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
+                 tensor_split, g0_ex_plan, g1_ex_plan, card_popts.kv_pool_tokens,
+                 card_popts.tp_keep_full_head_on_rank0)
+          .fits_both_gpus;
+    };
+    auto validate_plan_tensor_split = [&]() {
+      if (card_popts.tp_world == 2 && !tensor_split.empty()) {
+        const auto dec = axd::plan::resolve_tp2_asymmetric_split(
+            mspec, card_popts.max_context, kv_fmt_plan, card_popts.max_slots,
+            hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
+            tensor_split, g0_ex_plan, g1_ex_plan, card_popts.kv_pool_tokens,
+            card_popts.tp_keep_full_head_on_rank0);
+        if (!dec.fits_both_gpus) {
+          const double g = 1073741824.0;
+          vx::fail("vxd plan: TP=2 --tensor-split ({:.0f}:{:.0f}) at ctx={}, slots={} exceeds per-GPU VRAM "
+                   "(GPU0 est {:.2f} GiB, GPU1 est {:.2f} GiB vs free {:.2f} GiB/GPU)",
+                   dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
+                   card_popts.max_context, card_popts.max_slots,
+                   dec.est_gpu0_bytes / g, dec.est_gpu1_bytes / g, hw.vram_free_bytes / g);
+        }
+      }
+    };
     if (!multi_card) {
+      if (auto_ctx) {
+        card_popts.max_context = axd::plan::recommend_auto_context_length(
+            mspec, hw, card_popts, {}, 131072, tp2_plan_fits);
+      }
+      validate_plan_tensor_split();
       const auto sp = axd::plan::build_split_plan(mspec, hw, card_popts);
       const std::string txt = axd::plan::format_split_plan(mspec, sp);
       std::fwrite(txt.data(), 1, txt.size(), stdout);
       ++feasible_cards;
     } else {
       try {
+        if (auto_ctx) {
+          card_popts.max_context = axd::plan::recommend_auto_context_length(
+              mspec, hw, card_popts, {}, 131072, tp2_plan_fits);
+        }
+        validate_plan_tensor_split();
         const auto sp = axd::plan::build_split_plan(mspec, hw, card_popts);
         const std::string txt = axd::plan::format_split_plan(mspec, sp);
         std::fwrite(txt.data(), 1, txt.size(), stdout);
@@ -2121,11 +2166,25 @@ int cmd_run(int argc, char** argv) {
     }
     std::printf("[CTX] Auto-selected --ctx %d on %s\n", max_ctx, hw.gpu_name.c_str());
   }
+  auto tp_slot_fit_check_run = [&](int cand_slots, int cand_df_slots) -> bool {
+    if (devices.size() != 2 || devices[0] == devices[1]) return true;
+    const uint64_t df_v =
+        (use_dflash && draft_mf && cand_df_slots > 0)
+            ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, cand_df_slots)
+            : comp.drafter_vram_reserve;
+    const uint64_t g0_ex = df_v + std::max(mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve) + popts.lora_vram_bytes;
+    const uint64_t g1_ex = (dflash_tp2_active ? df_v : 0ull) + popts.lora_vram_bytes;
+    return evaluate_tp2_split_for_topology(
+               gtopo, bound.spec, max_ctx, kv_fmt, cand_slots, kv_pool_tokens, tensor_split,
+               g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
+        .fits_both_gpus;
+  };
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts,
       (concurrency > 1 || max_slots_req > 0) ? req_slots_run : 1,
       (concurrency > 1) ? dflash_slots_req : 1,
-      use_dflash, comp.dflash_base_vram_bytes, comp.dflash_kv_per_slot_bytes, tp_p2p_active);
+      use_dflash, comp.dflash_base_vram_bytes, comp.dflash_kv_per_slot_bytes, tp_p2p_active,
+      tp_slot_fit_check_run);
   const int eff_slots = std::max(concurrency, srv_topo.max_slots);
   const int eff_dflash_slots = use_dflash ? std::max(1, srv_topo.dflash_slots) : 0;
   const uint64_t drafter_vram_reserve =
@@ -3060,9 +3119,23 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
                 (lp.kv_fmt == 2) ? "q4_fwht" : ((lp.kv_fmt == 1) ? "int8" : "fp16"));
   }
 
+  auto tp_slot_fit_check_srv = [&](int cand_slots, int cand_df_slots) -> bool {
+    if (devices.size() != 2 || devices[0] == devices[1]) return true;
+    const uint64_t df_v =
+        (use_dflash && draft_mf && cand_df_slots > 0)
+            ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, cand_df_slots)
+            : comp.drafter_vram_reserve;
+    const uint64_t g0_ex = df_v + std::max(mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve) + popts.lora_vram_bytes;
+    const uint64_t g1_ex = (dflash_tp2_active ? df_v : 0ull) + popts.lora_vram_bytes;
+    return evaluate_tp2_split_for_topology(
+               gtopo, bound.spec, max_ctx, lp.kv_fmt, cand_slots, lp.kv_pool_tokens, lp.tensor_split,
+               g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
+        .fits_both_gpus;
+  };
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts, lp.max_slots_req, lp.dflash_slots_req,
-      use_dflash, comp.dflash_base_vram_bytes, comp.dflash_kv_per_slot_bytes, tp_p2p_active);
+      use_dflash, comp.dflash_base_vram_bytes, comp.dflash_kv_per_slot_bytes, tp_p2p_active,
+      tp_slot_fit_check_srv);
   const int eff_slots = srv_topo.max_slots;
   const int eff_dflash_slots = use_dflash ? std::max(1, srv_topo.dflash_slots) : 0;
   const uint64_t drafter_vram_reserve =
@@ -3416,19 +3489,31 @@ int cmd_serve(int argc, char** argv) {
   }
 
   // Resolve primary model bundle (if provided):
+  const std::string explicit_alias = srv_cfg.model_id;
   axd::cli::DiscoveredBundle primary_bundle;
   if (!model_path.empty()) {
     primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
                                              mmproj_path, explicit_mmproj, no_vision, /*avail_vram_bytes=*/0);
-    if (srv_cfg.model_id.empty()) srv_cfg.model_id = primary_bundle.id;
-    primary_bundle.id = srv_cfg.model_id;
+    if (srv_cfg.router_mode) {
+      // P1-8: Match primary model against `--models-dir` catalog by OS canonical path FIRST so we reuse
+      // its catalog ID and NEVER silently overwrite a different catalog model's ID!
+      const std::string resolved_id =
+          axd::cli::register_router_default_bundle(router_bundles, primary_bundle, explicit_alias);
+      srv_cfg.model_id = resolved_id;
+      primary_bundle.id = resolved_id;
+    } else {
+      if (srv_cfg.model_id.empty()) srv_cfg.model_id = primary_bundle.id;
+      primary_bundle.id = srv_cfg.model_id;
+    }
   } else if (!router_bundles.empty() && srv_cfg.model_id.empty()) {
     srv_cfg.model_id = router_bundles[0].id;
   }
 
   axd::server::OpenAIServer server(srv_cfg);
 
-  // Populate Router Mode catalog & dynamic hot-swap loader (preserving explicit primary --drafter / --mmproj!):
+  // Populate Router Mode catalog & dynamic hot-swap loader (preserving explicit primary --drafter / --mmproj!).
+  // In single-model mode (P1-9), ALSO register a reload loader for `srv_cfg.model_id` so `POST /v1/models/unload`
+  // followed by `POST /v1/models/load` cleanly reloads the model instead of bricking the server!
   struct RouterEntry {
     axd::cli::DiscoveredBundle b;
     std::string drafter_arg;
@@ -3438,15 +3523,20 @@ int cmd_serve(int argc, char** argv) {
   if (srv_cfg.router_mode) {
     std::vector<axd::server::ModelCatalogInfo> cat;
     for (const auto& rb : router_bundles) {
+      const bool is_primary = (!model_path.empty() && rb.id == primary_bundle.id);
       axd::cli::DiscoveredBundle adj = rb;
       if (no_drafter) adj.drafter_path.clear();
       if (no_vision) adj.mmproj_path.clear();
       RouterEntry re;
       re.b = adj;
-      re.drafter_arg = no_drafter ? std::string("none")
-                                  : (adj.drafter_path.empty() ? std::string("suffix")
-                                                              : vx::platform::path_to_utf8(adj.drafter_path));
-      re.mmproj_path = no_vision ? std::string() : vx::platform::path_to_utf8(adj.mmproj_path);
+      re.drafter_arg = is_primary
+                           ? drafter_arg
+                           : (no_drafter ? std::string("none")
+                                         : (adj.drafter_path.empty() ? std::string("suffix")
+                                                                     : vx::platform::path_to_utf8(adj.drafter_path)));
+      re.mmproj_path = is_primary
+                           ? mmproj_path
+                           : (no_vision ? std::string() : vx::platform::path_to_utf8(adj.mmproj_path));
       (*bundle_map_sp)[adj.id] = std::move(re);
       axd::server::ModelCatalogInfo mi;
       mi.id = adj.id;
@@ -3455,35 +3545,14 @@ int cmd_serve(int argc, char** argv) {
       mi.size_bytes = adj.main_bytes;
       mi.context_length = lp.auto_ctx ? 32768 : lp.max_ctx;
       mi.loaded = false;
-      mi.has_vision = !adj.mmproj_path.empty();
-      mi.has_drafter = !adj.drafter_path.empty();
-      cat.push_back(std::move(mi));
-    }
-    if (!model_path.empty()) {
-      RouterEntry prim;
-      prim.b = primary_bundle;
-      prim.drafter_arg = drafter_arg;
-      prim.mmproj_path = mmproj_path;
-      const bool existed = (bundle_map_sp->find(primary_bundle.id) != bundle_map_sp->end());
-      (*bundle_map_sp)[primary_bundle.id] = std::move(prim);
-      if (!existed) {
-        axd::server::ModelCatalogInfo mi;
-        mi.id = primary_bundle.id;
-        mi.family = primary_bundle.family;
-        mi.quant = primary_bundle.quant_hint;
-        mi.size_bytes = primary_bundle.main_bytes;
-        mi.context_length = lp.auto_ctx ? 32768 : lp.max_ctx;
-        mi.has_vision = !mmproj_path.empty();
-        mi.has_drafter = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+      mi.has_vision = is_primary ? !mmproj_path.empty() : !adj.mmproj_path.empty();
+      mi.has_drafter = is_primary
+                           ? (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none")
+                           : !adj.drafter_path.empty();
+      if (is_primary) {
         cat.insert(cat.begin(), std::move(mi));
       } else {
-        for (auto& mi : cat) {
-          if (mi.id == primary_bundle.id) {
-            mi.has_vision = !mmproj_path.empty();
-            mi.has_drafter = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-            break;
-          }
-        }
+        cat.push_back(std::move(mi));
       }
     }
     server.set_model_catalog(std::move(cat));
@@ -3493,6 +3562,30 @@ int cmd_serve(int argc, char** argv) {
       const auto& re = it->second;
       const std::string m_path = vx::platform::path_to_utf8(re.b.main_path);
       std::printf("[ROUTER] Loading model '%s' on demand...\n", req_id.c_str());
+      return load_owned_server_bundle(m_path, re.drafter_arg, re.mmproj_path, re.b.id, re.b.quant_hint, re.b.main_bytes, lp);
+    });
+  } else if (!model_path.empty()) {
+    axd::server::ModelCatalogInfo mi;
+    mi.id = primary_bundle.id;
+    mi.family = primary_bundle.family;
+    mi.quant = primary_bundle.quant_hint;
+    mi.size_bytes = primary_bundle.main_bytes;
+    mi.context_length = lp.auto_ctx ? 32768 : lp.max_ctx;
+    mi.loaded = false;
+    mi.has_vision = !mmproj_path.empty();
+    mi.has_drafter = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+    server.set_model_catalog({std::move(mi)});
+    RouterEntry single;
+    single.b = primary_bundle;
+    single.drafter_arg = drafter_arg;
+    single.mmproj_path = mmproj_path;
+    (*bundle_map_sp)[primary_bundle.id] = std::move(single);
+    server.set_model_loader([bundle_map_sp, lp](const std::string& req_id) {
+      auto it = bundle_map_sp->find(req_id);
+      if (it == bundle_map_sp->end()) vx::fail("Unknown model '{}'", req_id);
+      const auto& re = it->second;
+      const std::string m_path = vx::platform::path_to_utf8(re.b.main_path);
+      std::printf("[SERVER] Reloading model '%s'...\n", req_id.c_str());
       return load_owned_server_bundle(m_path, re.drafter_arg, re.mmproj_path, re.b.id, re.b.quant_hint, re.b.main_bytes, lp);
     });
   }

@@ -109,6 +109,7 @@ struct ToolCallPolicy {
   ToolChoiceMode mode = ToolChoiceMode::Auto;
   std::string forced_name;
   std::vector<std::string> allowed_names;
+  bool parallel_tool_calls = true;
 
   bool allows_any_tool() const { return mode != ToolChoiceMode::None && !allowed_names.empty(); }
   bool requires_tool_call() const {
@@ -232,6 +233,7 @@ class MuseStreamParser {
   const std::vector<ToolDef>* tools_ = nullptr;
   const ToolCallPolicy* policy_ = nullptr;
   uint64_t call_seq_ = 0;
+  size_t emitted_tool_calls_ = 0;
 
   tok::StreamDecoder header_dec_;
   tok::StreamDecoder reasoning_dec_;
@@ -416,6 +418,66 @@ inline bool can_admit_with_kv_reservation(int available_blocks,
   return available_blocks >= active_reserved_blocks + candidate_needed_blocks;
 }
 
+// Host-testable Router Mode & Single-Model lifecycle / health state machine mirroring `OpenAIServer`'s
+// exact locking & validation invariants (P1-9 unload guard, P1-10 unknown-model 404 before unload,
+// P1-11 fatal scheduler exception -> /health 503, and CX P1 #7 atomic verify-to-lease lock holding).
+struct RouterHealthSnapshot {
+  int http_status = 200;
+  std::string status;  // "ok", "loading", "error", "unloaded"
+  std::string model;
+  std::string error;
+  bool loaded = false;
+};
+
+class RouterLifecycleController {
+ public:
+  struct Handle {
+    std::string model_id;
+    std::atomic<bool> active{true};
+    mutable std::mutex fatal_mu;
+    std::string fatal_error;
+  };
+  struct Lease {
+    std::shared_lock<std::shared_mutex> lock;
+    std::shared_ptr<Handle> handle;
+  };
+  using LoaderFn = std::function<std::shared_ptr<Handle>(const std::string& model_id)>;
+
+  explicit RouterLifecycleController(bool router_mode = false) : router_mode_(router_mode) {}
+
+  void set_catalog(std::vector<std::string> ids);
+  void set_loader(LoaderFn loader);
+  void install_initial(std::shared_ptr<Handle> h);
+  void report_scheduler_fatal(const std::shared_ptr<Handle>& h, const std::string& err);
+
+  // Refuses (`400`) when no `loader_` is registered (P1-9), preventing bricking single-model servers.
+  bool try_unload(int& out_http, std::string& err_out);
+
+  // Validates catalog BEFORE unloading active model (P1-10 -> `404`), and returns a pinned `Lease`
+  // holding `shared_lock(runtime_mu_)` continuously from verification through inference (CX P1 #7)!
+  bool acquire_lease(const std::string& requested_model,
+                     bool strict_model_match,
+                     Lease& out_lease,
+                     int& out_http,
+                     std::string& err_out);
+
+  RouterHealthSnapshot health() const;
+  std::string active_model_id() const;
+
+ private:
+  bool catalog_contains_unlocked(const std::string& id) const;
+
+  bool router_mode_ = false;
+  mutable std::shared_mutex runtime_mu_;
+  std::mutex swap_mu_;
+  std::shared_ptr<Handle> active_;
+  std::vector<std::string> catalog_;
+  LoaderFn loader_;
+  bool loading_ = false;
+  std::string loading_model_;
+  std::string load_error_;
+};
+
 class ResponseStateStore;
 struct CanonicalChatInput;
 struct CanonicalChatOutcome;
@@ -511,10 +573,23 @@ class OpenAIServer {
     uint64_t last_used_seq = 0;
   };
 
+  struct RuntimeLease {
+    std::shared_lock<std::shared_mutex> lock;
+    std::shared_ptr<ActiveRuntime> rt;
+  };
+
   void reap_finished_workers();
   void join_all_workers();
   void handle_client(uintptr_t sock_handle);
-  bool ensure_model_loaded(const std::string& requested_model, std::string& err_out);
+  bool acquire_runtime_lease(const std::string& requested_model,
+                             bool strict_model_match,
+                             RuntimeLease& out_lease,
+                             int& out_http_status,
+                             std::string& err_out);
+  bool ensure_model_loaded(const std::string& requested_model,
+                           bool strict_model_match,
+                           int& out_http_status,
+                           std::string& err_out);
   std::vector<ModelCatalogInfo> snapshot_catalog_unlocked() const;
 
   struct PreparedCanonicalPrompt {

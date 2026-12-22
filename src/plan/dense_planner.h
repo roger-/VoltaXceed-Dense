@@ -237,15 +237,19 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.
-ServingTopologyPlan build_serving_topology_plan(const model::DenseModelSpec& model,
-                                                const HardwareEnvelope& hw,
-                                                const PlanOptions& base_opts,
-                                                int requested_max_slots,
-                                                int requested_dflash_slots,
-                                                bool has_dflash,
-                                                uint64_t dflash_base_vram_bytes,
-                                                uint64_t dflash_kv_per_slot_bytes,
-                                                bool tp_p2p_active);
+// Optional `extra_slot_fit_check(cand_slots, cand_dflash_slots)` enforces exact per-GPU multi-GPU
+// constraints (e.g. `resolve_tp2_asymmetric_split` / TP=4 per-GPU VRAM check) per slot candidate.
+ServingTopologyPlan build_serving_topology_plan(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    int requested_max_slots,
+    int requested_dflash_slots,
+    bool has_dflash,
+    uint64_t dflash_base_vram_bytes,
+    uint64_t dflash_kv_per_slot_bytes,
+    bool tp_p2p_active,
+    const std::function<bool(int /*cand_slots*/, int /*cand_dflash_slots*/)>& extra_slot_fit_check = {});
 
 // Chooses per-slot speculative chain length `K_b` (`1..block_size`) for active batch size `B >= 2`
 // so aggregate throughput increases monotonically across `B = 1..32` on any topology.

@@ -47,6 +47,14 @@ struct CanonicalChatInput {
   std::string previous_response_id;
 };
 
+struct OrderedOutputItem {
+  enum class Kind : uint8_t { Reasoning = 0, Message = 1, FunctionCall = 2 };
+  Kind kind = Kind::Message;
+  std::string item_id;
+  std::string text;
+  ToolCall tool_call;
+};
+
 struct CanonicalChatOutcome {
   std::string id;
   std::string model;
@@ -54,6 +62,7 @@ struct CanonicalChatOutcome {
   std::string content;
   std::string reasoning;
   std::vector<ToolCall> tool_calls;
+  std::vector<OrderedOutputItem> ordered_items;  // Optional exact interleaved item order (`Text A -> Tool -> Text B`)
   std::string stop_reason;  // "stop", "length", "stop_sequence", "tool_calls"
   std::string matched_stop_seq;
   int prompt_tokens = 0;
@@ -135,7 +144,8 @@ class ResponsesSseFormatter {
   std::string emit_reasoning_delta(std::string_view delta);
   std::string emit_text_delta(std::string_view delta);
   std::string emit_tool_call(const ToolCall& tc);
-  std::string emit_completed(const CanonicalChatOutcome& final_outcome);
+  std::string emit_completed(const CanonicalChatOutcome& final_outcome,
+                             std::string* out_final_response_json = nullptr);
 
  private:
   std::string close_reasoning_if_open();
@@ -146,13 +156,16 @@ class ResponsesSseFormatter {
   int64_t created_unix_ = 0;
   int seq_ = 0;
   int next_output_idx_ = 0;
+  int next_reasoning_idx_ = 0;
+  int next_message_idx_ = 0;
   int next_tool_call_idx_ = 0;
   int reasoning_out_idx_ = -1;
   int message_out_idx_ = -1;
-  std::string reasoning_item_id_;
-  std::string message_item_id_;
-  std::string full_reasoning_;
-  std::string full_text_;
+  std::string current_reasoning_id_;
+  std::string current_message_id_;
+  std::string current_reasoning_;
+  std::string current_text_;
+  std::vector<OrderedOutputItem> closed_items_;
   bool started_ = false;
 };
 
