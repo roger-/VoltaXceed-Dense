@@ -22,6 +22,8 @@
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "multi/collective_policy.h"
+#include "multi/exec_topology.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
@@ -454,6 +456,7 @@ struct HybridDenseEngine::Tp2Impl::State {
   bool p2p_active = false;
   bool keep_r0_full_head = false;
   int common_sm_count = 80;
+  multi::ExecTopologyDesc topo_desc;
   int max_batch = kPrefillChunkSize;
   int bulk_tile_rows = kern::tp2::kTp2BulkTileRows;
   size_t ll16_slot_stride_u4 = 0;
@@ -1182,6 +1185,29 @@ struct HybridDenseEngine::Tp2Impl::State {
     cudaDeviceProp p0{}, p1{};
     (void)cudaGetDeviceProperties(&p0, rk[0].dev);
     (void)cudaGetDeviceProperties(&p1, rk[1].dev);
+    {
+      int perf_rank = 0;
+      const bool nvlink_hint = p2p_active &&
+          (cudaDeviceGetP2PAttribute(&perf_rank, cudaDevP2PAttrPerformanceRank, rk[0].dev, rk[1].dev) == cudaSuccess) &&
+          (perf_rank <= 1);
+      std::vector<multi::TopologyCardSpec> cards(2);
+      cards[0].device = rk[0].dev;
+      cards[0].sm_count = rk[0].sm_count;
+      cards[0].arch_cc = p0.major * 10 + p0.minor;
+      cards[0].nvlink = nvlink_hint;
+      cards[1].device = rk[1].dev;
+      cards[1].sm_count = rk[1].sm_count;
+      cards[1].arch_cc = p1.major * 10 + p1.minor;
+      cards[1].nvlink = nvlink_hint;
+      std::vector<vx::probe::PairTopologyInfo> pairs(1);
+      pairs[0].dev_a = rk[0].dev;
+      pairs[0].dev_b = rk[1].dev;
+      pairs[0].p2p_supported = p2p_active;
+      pairs[0].nvlink_active = nvlink_hint;
+      pairs[0].p2p_bi_gbs = nvlink_hint ? 100.0 : (p2p_active ? 14.0 : 0.0);
+      topo_desc = multi::build_exec_topology_desc(
+          cards, pairs, /*rank=*/0, multi::ParallelMode::TensorParallel);
+    }
     const char* kv_str = (kv_fmt == kern::gpu::kKvFmtQ4Fwht) ? "Q4-FWHT" : (kv_int8 ? "INT8" : "FP16");
     std::printf("[TP=2] dev0=%d (%s) <-> dev1=%d (%s) | link=%s | max_batch=%d | slots=%d | kv=%s (paged pool=%d tok) | head_shard=[%d, %d]%s%s%s\n",
                 rk[0].dev, p0.name, rk[1].dev, p1.name,
@@ -1517,16 +1543,25 @@ struct HybridDenseEngine::Tp2Impl::State {
     auto& pr = rk[1 - r];
     const int total = M * spec.n_embd;
     if (use_ll16) {
-      if (p2p_active) {
+      const auto cplan = multi::plan_dense_collective(
+          topo_desc, std::max(1, M), spec.n_embd, cfg.exact_fp32_fitq,
+          /*require_batch_invariance=*/false, /*verify=*/false);
+      if (p2p_active && (cplan.path == multi::CollectivePath::NvLinkLl16MultiCta ||
+                         cplan.path == multi::CollectivePath::NvLinkLl16DirectPush)) {
         kern::tp2::launch_tp2_ll16_allreduce(
             rs.compute_stream, d_buf, d_res_x_opt, total,
             pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
             &rs.d_step_meta->tp_epoch, sync_id, common_sm_count, rs.d_timeout_flag);
+      } else if (p2p_active && cplan.path == multi::CollectivePath::PcieP2pLl8) {
+        kern::tp2::launch_tp2_ll16_allreduce(
+            rs.compute_stream, d_buf, d_res_x_opt, total,
+            pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4,
+            &rs.d_step_meta->tp_epoch, sync_id, std::min(common_sm_count, std::max(1, cplan.cta_cap)), rs.d_timeout_flag);
       } else {
         kern::tp2::launch_tp2_ll8_host_allreduce(
             rs.compute_stream, d_buf, d_res_x_opt, total,
             rs.d_ll8_host_mapped, ll8_slot_stride_u2, r,
-            &rs.d_step_meta->tp_epoch, sync_id, common_sm_count, rs.d_timeout_flag);
+            &rs.d_step_meta->tp_epoch, sync_id, std::min(common_sm_count, std::max(1, cplan.cta_cap)), rs.d_timeout_flag);
       }
       return;
     }
@@ -1595,9 +1630,13 @@ struct HybridDenseEngine::Tp2Impl::State {
         return e && e[0] == '1';
       }();
       if (!force_ll16_1cta && rs.d_row_bars != nullptr) {
-        const bool use_bf16 = (!cfg.exact_fp32_fitq) && (!force_ll16_fp32);
+        const auto cplan = multi::plan_dense_collective(
+            topo_desc, M, D, cfg.exact_fp32_fitq || force_ll16_fp32,
+            /*require_batch_invariance=*/false, /*verify=*/false);
+        const bool use_bf16 = cplan.use_low_precision_wire && (!cfg.exact_fp32_fitq) && (!force_ll16_fp32);
+        const int eff_sms = std::min(common_sm_count, std::max(1, cplan.cta_cap));
         kern::tp2::launch_tp2_ll16_multi_cta_fused_norm_rot128(
-            rs.compute_stream, use_bf16, d_sub, rs.d_x, M, D, common_sm_count,
+            rs.compute_stream, use_bf16, d_sub, rs.d_x, M, D, eff_sms,
             pr.d_ll16_inbox, rs.d_ll16_inbox, ll16_slot_stride_u4, rs.d_row_bars,
             &rs.d_step_meta->tp_epoch, sync_id, rs.d_timeout_flag,
             post_w, post_eps, layer_scalar,
@@ -1804,12 +1843,26 @@ struct HybridDenseEngine::Tp2Impl::State {
 
     std::atomic<bool> capture_failed{false};
 
-    // Prepare flat Paged KV table ONCE on host before launching both GPU ranks in parallel!
+    // Prepare incremental per-slot Paged KV diff ONCE on host before launching both GPU ranks in parallel!
     const bool need_pt_sync = page_table_dirty && (h_page_tables_pin != nullptr);
     const size_t pt_bytes =
         static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
+    bool pt_full_sync = false;
+    std::vector<std::pair<int, SlotDirtyRange>> pt_dirty_ranges;
     if (need_pt_sync) {
-      kv_pool.fill_flat_page_table(h_page_tables_pin, page_table_stride);
+      if (!kv_pool.has_dirty_pages()) {
+        kv_pool.fill_flat_page_table(h_page_tables_pin, page_table_stride);
+        pt_full_sync = true;
+      } else {
+        for (int s = 0; s < num_slots; ++s) {
+          int32_t* host_row = h_page_tables_pin + static_cast<size_t>(s) * static_cast<size_t>(page_table_stride);
+          const auto dr = kv_pool.fill_dirty_slot_page_table(s, host_row, page_table_stride);
+          if (dr.hi > dr.lo) {
+            pt_dirty_ranges.emplace_back(s, dr);
+            kv_pool.clear_dirty_slot(s);
+          }
+        }
+      }
       page_table_dirty = false;
     }
 
@@ -1818,8 +1871,17 @@ struct HybridDenseEngine::Tp2Impl::State {
       bool gpu_vtq_deq = false;
       stage_embeddings_h2d_only(r, tokens, M, gpu_vtq_deq);
       if (need_pt_sync && rs.d_page_tables != nullptr) {
-        AXD_TP2_CK(cudaMemcpyAsync(rs.d_page_tables, h_page_tables_pin, pt_bytes,
-                                   cudaMemcpyHostToDevice, rs.compute_stream));
+        if (pt_full_sync) {
+          AXD_TP2_CK(cudaMemcpyAsync(rs.d_page_tables, h_page_tables_pin, pt_bytes,
+                                     cudaMemcpyHostToDevice, rs.compute_stream));
+        } else {
+          for (const auto& [s, dr] : pt_dirty_ranges) {
+            const size_t off = static_cast<size_t>(s) * static_cast<size_t>(page_table_stride) + static_cast<size_t>(dr.lo);
+            const size_t bytes = static_cast<size_t>(dr.hi - dr.lo) * sizeof(int32_t);
+            AXD_TP2_CK(cudaMemcpyAsync(rs.d_page_tables + off, h_page_tables_pin + off, bytes,
+                                       cudaMemcpyHostToDevice, rs.compute_stream));
+          }
+        }
       }
 
       const int32_t* eff_d_positions = rs.d_positions;

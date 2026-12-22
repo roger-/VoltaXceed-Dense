@@ -122,9 +122,14 @@ class DFlashDrafter {
   int selector_top_k() const;
   int committed_len() const;
   int committed_len_slot(int slot_id) const;
+  int kv_ring_cap() const;
+  int effective_sliding_window() const;
   double total_draft_ms() const;
   double last_propose_ms() const;
   uint64_t draft_calls() const;
+
+  // Eagerly pre-captures CUDA Graph buckets `{4, 5, 8, 16}` matching AdaptiveDraftKController.
+  void warmup_eager_draft_graphs(int32_t root_token = 0);
 
   void reset_kv();
   void reset_kv_slot(int slot_id);

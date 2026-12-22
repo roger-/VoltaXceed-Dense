@@ -1,0 +1,52 @@
+name: CI (Volta sm_70 + PTXAS Zero-Spill Gate)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux-sm70-ptxas-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 12.9 Compiler & Runtime Dev
+        run: |
+          set -euo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-cccl-12-9
+          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
+
+      - name: Configure & Build Volta sm_70 (-Werror + PTXAS Audit)
+        run: |
+          set -euo pipefail
+          nvcc --version
+          g++ --version | head -n 1
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVXD_CUDA=ON \
+            -DVXD_CUDA_ARCH=70-real \
+            -DVXD_WERROR=ON \
+            -DVXD_PTXAS_AUDIT=ON
+          cmake --build build-cuda --target vxd vxd-host-tests vxd-hyper-w3-policy-fixture -j 2>&1 | tee build-cuda/ptxas_build.log
+
+      - name: Run CTest Suite
+        run: ctest --test-dir build-cuda --output-on-failure
+
+      - name: Enforce PTXAS Zero-Spill Gate
+        run: |
+          python3 scripts/audit_ptxas_spills.py build-cuda/ptxas_build.log \
+            --allowlist scripts/ptxas_spill_allowlist.json \
+            --require-kernels \
+            --summary

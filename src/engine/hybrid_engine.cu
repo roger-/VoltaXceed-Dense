@@ -27,6 +27,7 @@
 #include "quant/fitq_encoder_128.h"
 #include "quant/vtq.h"
 #include "quant/vtq_encoder_sm70.h"
+#include "spec/ple_host_worker.h"
 
 namespace axd::engine {
 
@@ -407,6 +408,8 @@ struct HybridDenseEngine::Impl {
   float* d_ple_gate = nullptr;        // [max_batch, ple_dim]
   float* h_ple_tok_pin = nullptr;     // [kMaxSpecWindow, n_layer * ple_dim]
   std::vector<float> h_ple_tok_stage;
+  spec::HostRamPleWorker ple_worker;
+  uint32_t ple_epoch = 0;
 
   // Runtime GGUF LoRA state:
   bool has_lora = false;
@@ -773,6 +776,7 @@ struct HybridDenseEngine::Impl {
       AXD_CU_CK(cudaMalloc(&d_ple_gate, static_cast<size_t>(max_batch) * static_cast<size_t>(spec.ple_dim) * sizeof(float)));
       AXD_CU_CK(cudaMallocHost(&h_ple_tok_pin, static_cast<size_t>(kMaxSpecWindow) * ple_row * sizeof(float)));
       h_ple_tok_stage.resize(static_cast<size_t>(max_batch) * ple_row);
+      ple_worker.start(gpu_numa_node);
     }
 
     // Runtime GGUF LoRA Adapter workspace (zero VRAM when unused):
@@ -1429,6 +1433,7 @@ struct HybridDenseEngine::Impl {
     }
     cf(d_output_norm); cf(d_output_head);
     cf(d_page_tables); chf(h_page_tables_pin);
+    ple_worker.stop();
     cf(d_ple_model_proj); cf(d_ple_proj_norm); cf(d_ple_tok); cf(d_ple_all); cf(d_ple_gate); chf(h_ple_tok_pin);
     cf(d_lora_tmp);
     for (int i = 0; i < 2; ++i) {
@@ -1474,11 +1479,26 @@ struct HybridDenseEngine::Impl {
 
   void sync_page_tables_h2d() {
     if (!page_table_dirty || !d_page_tables || !h_page_tables_pin) return;
-    kv_pool.fill_flat_page_table(h_page_tables_pin, page_table_stride);
-    const size_t pt_bytes =
-        static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
-    AXD_CU_CK(cudaMemcpyAsync(d_page_tables, h_page_tables_pin, pt_bytes,
-                              cudaMemcpyHostToDevice, compute_stream));
+    if (!kv_pool.has_dirty_pages()) {
+      kv_pool.fill_flat_page_table(h_page_tables_pin, page_table_stride);
+      const size_t pt_bytes =
+          static_cast<size_t>(num_slots) * static_cast<size_t>(page_table_stride) * sizeof(int32_t);
+      AXD_CU_CK(cudaMemcpyAsync(d_page_tables, h_page_tables_pin, pt_bytes,
+                                cudaMemcpyHostToDevice, compute_stream));
+      page_table_dirty = false;
+      return;
+    }
+    for (int s = 0; s < num_slots; ++s) {
+      int32_t* host_row = h_page_tables_pin + static_cast<size_t>(s) * static_cast<size_t>(page_table_stride);
+      const auto dr = kv_pool.fill_dirty_slot_page_table(s, host_row, page_table_stride);
+      if (dr.hi > dr.lo) {
+        const size_t off = static_cast<size_t>(s) * static_cast<size_t>(page_table_stride) + static_cast<size_t>(dr.lo);
+        const size_t bytes = static_cast<size_t>(dr.hi - dr.lo) * sizeof(int32_t);
+        AXD_CU_CK(cudaMemcpyAsync(d_page_tables + off, h_page_tables_pin + off, bytes,
+                                  cudaMemcpyHostToDevice, compute_stream));
+        kv_pool.clear_dirty_slot(s);
+      }
+    }
     page_table_dirty = false;
   }
 
@@ -1538,20 +1558,49 @@ struct HybridDenseEngine::Impl {
   }
 
   void stage_ple_tokens_h2d(const int32_t* tokens, int M) {
-    if (!has_ple) return;
+    if (!has_ple || M <= 0) return;
     const int total_ple = spec.n_layer * spec.ple_dim;
     const float tok_sc = std::sqrt(static_cast<float>(spec.ple_dim));
     const bool use_pinned = (M <= kMaxSpecWindow && h_ple_tok_pin != nullptr);
     float* dst_base = use_pinned ? h_ple_tok_pin : h_ple_tok_stage.data();
-    for (int m = 0; m < M; ++m) {
-      const int32_t tid = tokens[m];
-      float* dst = dst_base + static_cast<size_t>(m) * static_cast<size_t>(total_ple);
-      vx::quant::dequant_row(ple_table_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_table_rb,
-                             total_ple, dst);
-      for (int i = 0; i < total_ple; ++i) dst[i] *= tok_sc;
+    const size_t row_bytes_out = static_cast<size_t>(total_ple) * sizeof(float);
+    const size_t max_bytes = static_cast<size_t>(use_pinned ? kMaxSpecWindow : max_batch) * row_bytes_out;
+
+    if (ple_worker.active() && M <= kMaxSpecWindow) {
+      const int slot = static_cast<int>((++ple_epoch) & 1u);
+      spec::HostRamPleWorker::Job job;
+      job.ids.resize(static_cast<size_t>(M));
+      job.dsts.resize(static_cast<size_t>(M));
+      for (int m = 0; m < M; ++m) {
+        job.ids[static_cast<size_t>(m)] = static_cast<int64_t>(tokens[m]);
+        job.dsts[static_cast<size_t>(m)] =
+            reinterpret_cast<uint8_t*>(dst_base + static_cast<size_t>(m) * static_cast<size_t>(total_ple));
+      }
+      job.ple_tab = h_ple_table.data();
+      job.ple_table_rows = static_cast<int64_t>(spec.n_vocab);
+      job.ple_row_bytes = ple_table_rb;
+      job.epoch = ple_epoch;
+      const uint32_t pt = ple_table_type;
+      job.row_transform = [pt, total_ple, tok_sc](const uint8_t* src_row, uint8_t* dst_row, size_t) {
+        float* dst = reinterpret_cast<float*>(dst_row);
+        vx::quant::dequant_row(pt, src_row, total_ple, dst);
+        for (int i = 0; i < total_ple; ++i) dst[i] *= tok_sc;
+      };
+      (void)ple_worker.submit(slot, std::move(job));
+      const auto res = ple_worker.wait_slot(slot);
+      if (res.err) std::rethrow_exception(res.err);
+    } else {
+      for (int m = 0; m < M; ++m) {
+        const int32_t tid = tokens[m];
+        float* dst = dst_base + static_cast<size_t>(m) * static_cast<size_t>(total_ple);
+        vx::quant::dequant_row(ple_table_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_table_rb,
+                               total_ple, dst);
+        for (int i = 0; i < total_ple; ++i) dst[i] *= tok_sc;
+      }
     }
-    AXD_CU_CK(cudaMemcpyAsync(d_ple_tok, dst_base,
-                              static_cast<size_t>(M) * static_cast<size_t>(total_ple) * sizeof(float),
+    const size_t active_bytes = spec::ple_active_copy_bytes(
+        max_bytes, 0u, /*ple_layer=*/0, /*has_vram_ple=*/false, sizeof(int32_t), row_bytes_out, M);
+    AXD_CU_CK(cudaMemcpyAsync(d_ple_tok, dst_base, active_bytes,
                               cudaMemcpyHostToDevice, compute_stream));
   }
 

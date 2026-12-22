@@ -21,8 +21,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "kern/gpu_fitq_sm86.cuh"
+#include "multi/collective_policy.h"
+#include "multi/exec_topology.h"
+#include "spec/topk_lse_policy.h"
 
 namespace axd::kern::tp2 {
 
@@ -336,8 +340,8 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
 
   // Phase 1A + 1B: Push-All-Then-Poll-All across NVLink for this CTA's slice `[col0, col0 + elems_cta)`.
   float sq_p = 0.0f;
-  unsigned long long t_end = 0ull;
   if constexpr (USE_BF16) {
+    unsigned long long t_end = 0ull;
     const int n_pkts = (elems_cta + 5) / 6;
     for (int p = tid; p < n_pkts; p += kThreads) {
       const int loc = p * 6;
@@ -408,6 +412,7 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
       }
     }
   } else {
+    unsigned long long t_end = 0ull;
     const int n_pkts = (elems_cta + 2) / 3;
     for (int p = tid; p < n_pkts; p += kThreads) {
       const int loc = p * 3;
@@ -475,6 +480,7 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
           tp2_st_u32_vol(&bar.seq_p, seq);
           warp_sums[0] = ip;
         } else {
+          unsigned long long t_end = 0ull;
           uint32_t spins = 0;
           while (tp2_ld_u32_vol(&bar.seq_p) != seq) {
             if ((++spins & 16383u) == 0u) {
@@ -574,6 +580,7 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
         tp2_st_u32_vol(&bar.seq_n, seq);
         warp_sums[0] = in_v;
       } else {
+        unsigned long long t_end = 0ull;
         uint32_t spins = 0;
         while (tp2_ld_u32_vol(&bar.seq_n) != seq) {
           if ((++spins & 16383u) == 0u) {
@@ -1152,9 +1159,15 @@ static __global__ void __launch_bounds__(256) k_tp2_vec_add_f32(
   }
 }
 
+inline int tp2_current_device_slot() {
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  return (dev >= 0 && dev < 32) ? dev : 0;
+}
+
 inline void ensure_tp2_fused_smem_attr(size_t smem_bytes) {
   static std::atomic<uint32_t> attr_mask{0};
-  const uint32_t dev_bit = 1u << gpu::current_device_slot();
+  const uint32_t dev_bit = 1u << tp2_current_device_slot();
   if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     const int max_s = static_cast<int>(std::max<size_t>(smem_bytes, (kTp2MaxFusedSmemDim + 4) * sizeof(float)));
     (void)cudaFuncSetAttribute(k_tp2_ll16_allreduce_fused_norm_rot128<256>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -1353,6 +1366,953 @@ inline void launch_tp2_vec_add_f32(cudaStream_t stream,
   const int n_work = ((total & 3) == 0) ? (total >> 2) : total;
   const int grid = std::min(512, std::max(1, (n_work + 255) / 256));
   k_tp2_vec_add_f32<<<grid, 256, 0, stream>>>(d_local, d_peer, d_res_x_opt, total);
+}
+
+// ============================================================================================================
+// Wave 3B (Pillar 2 & Pillar 3C): Generalized Multi-GPU (world in {2, 3, 4}) Topology-Adaptive Collectives
+//   - NvLinkMesh: 16B LL16-F16/FP32 Multi-CTA Fused Norm+Rot128 + DirectPush Epilogue + Poll-Only Consumer
+//   - PcieP2P:    Tear-free 8B uint2 LL8 AllReduce with CTA cap (<= 8 CTAs, zero root-complex thrash)
+//   - HostMailbox: Generalized world in {2, 3, 4} mapped-host LL8 ring with __nanosleep(32)
+//   - Pillar 3C:  Bounded Top-64 + Exact FP64 Online LSE Shard Push & Merge (~528 B/row vs 15.9 MB gather)
+// ============================================================================================================
+inline constexpr int kTpMaxWorld = 4;
+inline constexpr int kTpMaxPeers = 3;
+
+struct TpPeerPtrs4 {
+  uint4* peer_ll16[kTpMaxPeers] = {nullptr, nullptr, nullptr};
+  const uint4* my_ll16[kTpMaxPeers] = {nullptr, nullptr, nullptr};
+  uint2* peer_ll8[kTpMaxPeers] = {nullptr, nullptr, nullptr};
+  const uint2* my_ll8[kTpMaxPeers] = {nullptr, nullptr, nullptr};
+};
+
+__device__ __forceinline__ bool tp_cand_better(float sa, int32_t ia, float sb, int32_t ib) {
+  if (ia == 0x7FFFFFFF) return false;
+  if (ib == 0x7FFFFFFF) return true;
+  return (sa > sb) || (sa == sb && ia < ib);
+}
+
+// DirectPush LL16 Epilogue (world in {2, 3, 4}): blasts row-parallel GEMV/proj partials directly into
+// peer LL16 inboxes matching k_tp_ll16_poll_only_fused_norm_rot128's per-128-block packet layout.
+template <bool USE_BF16, int N_PEERS>
+static __global__ void __launch_bounds__(128) k_tp_direct_push_ll16_epilogue(
+    const float* __restrict__ d_sub,
+    int D, int C,
+    TpPeerPtrs4 peers,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id) {
+  constexpr int kThreads = 128;
+  constexpr int kPktsPerBlk = USE_BF16 ? kTp2Ll16Bf16PktsPerBlk128 : kTp2Ll16Fp32PktsPerBlk128;
+
+  const int m = static_cast<int>(blockIdx.y);
+  const int cta_id = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const int nb = D >> 7;
+  const int b0 = (cta_id * nb) / C;
+  const int b1 = ((cta_id + 1) * nb) / C;
+  const int n_blk = b1 - b0;
+  if (n_blk <= 0) return;
+
+  const int col0 = b0 << 7;
+  const int elems_cta = n_blk << 7;
+  const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  const size_t pkt_base = (static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b0)) * kPktsPerBlk;
+  const float* sub_cta = d_sub + static_cast<size_t>(m) * D + col0;
+
+  if constexpr (USE_BF16) {
+    const int n_pkts = (elems_cta + 5) / 6;
+    for (int p = tid; p < n_pkts; p += kThreads) {
+      const int loc = p * 6;
+      const float v0 = sub_cta[loc];
+      const float v1 = (loc + 1 < elems_cta) ? sub_cta[loc + 1] : 0.0f;
+      const float v2 = (loc + 2 < elems_cta) ? sub_cta[loc + 2] : 0.0f;
+      const float v3 = (loc + 3 < elems_cta) ? sub_cta[loc + 3] : 0.0f;
+      const float v4 = (loc + 4 < elems_cta) ? sub_cta[loc + 4] : 0.0f;
+      const float v5 = (loc + 5 < elems_cta) ? sub_cta[loc + 5] : 0.0f;
+      const uint4 pkt = make_uint4(
+          tp2_pack_f16x2_sat(v0, v1),
+          tp2_pack_f16x2_sat(v2, v3),
+          tp2_pack_f16x2_sat(v4, v5),
+          seq);
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        tp2_st_u4_vol(peers.peer_ll16[peer] + pkt_base + p, pkt);
+      }
+    }
+  } else {
+    unsigned long long t_end = 0ull;
+    const int n_pkts = (elems_cta + 2) / 3;
+    for (int p = tid; p < n_pkts; p += kThreads) {
+      const int loc = p * 3;
+      const float v0 = sub_cta[loc];
+      const float v1 = (loc + 1 < elems_cta) ? sub_cta[loc + 1] : 0.0f;
+      const float v2 = (loc + 2 < elems_cta) ? sub_cta[loc + 2] : 0.0f;
+      const uint4 pkt = make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq);
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        tp2_st_u4_vol(peers.peer_ll16[peer] + pkt_base + p, pkt);
+      }
+    }
+  }
+}
+
+// Generalized Multi-CTA Fused LL16 AllReduce + PostNorm + Residual + Tap + NextNorm + FWHT-128/2x64
+// for world in {2, 3, 4} (`N_PEERS in {1, 2, 3}`) with optional `POLL_ONLY` (paired with DirectPush epilogue).
+template <bool USE_BF16, int N_PEERS, bool POLL_ONLY = false>
+static __global__ void __launch_bounds__(128, 4) k_tp_ll16_multi_cta_fused_norm_rot128(
+    const float* __restrict__ d_sub,
+    float* __restrict__ d_res,
+    int D, int C,
+    TpPeerPtrs4 peers,
+    Tp2RowBar* __restrict__ d_row_bars,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id,
+    uint32_t* __restrict__ d_timeout_flag,
+    const float* __restrict__ post_w, float post_eps,
+    const float* __restrict__ layer_scalar,
+    bool do_next_rot,
+    const float* __restrict__ next_w, float next_eps,
+    bool add_unit_offset,
+    gpu::FitqAct128* __restrict__ xq,
+    float* __restrict__ x_rot_fp32,
+    float* __restrict__ x_sum_fp32,
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64,
+    uint16_t* __restrict__ d_tap_bf16_opt,
+    int tap_slot,
+    int num_taps) {
+  constexpr int kThreads = 128;
+  constexpr int kWarps = 4;
+  constexpr int kPktsPerBlk = USE_BF16 ? kTp2Ll16Bf16PktsPerBlk128 : kTp2Ll16Fp32PktsPerBlk128;
+  extern __shared__ float s_buf[];
+  __shared__ float warp_sums[kWarps];
+
+  const int m = static_cast<int>(blockIdx.y);
+  const int cta_id = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int nb = D >> 7;
+  const int b0 = (cta_id * nb) / C;
+  const int b1 = ((cta_id + 1) * nb) / C;
+  const int n_blk = b1 - b0;
+  if (n_blk <= 0) return;
+
+  const int col0 = b0 << 7;
+  const int elems_cta = n_blk << 7;
+  const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  const size_t pkt_base = (static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b0)) * kPktsPerBlk;
+  const float* sub_cta = d_sub + static_cast<size_t>(m) * D + col0;
+
+  float sq_p = 0.0f;
+  if constexpr (USE_BF16) {
+    unsigned long long t_end = 0ull;
+    const int n_pkts = (elems_cta + 5) / 6;
+    for (int p = tid; p < n_pkts; p += kThreads) {
+      const int loc = p * 6;
+      const float v0 = sub_cta[loc];
+      const float v1 = (loc + 1 < elems_cta) ? sub_cta[loc + 1] : 0.0f;
+      const float v2 = (loc + 2 < elems_cta) ? sub_cta[loc + 2] : 0.0f;
+      const float v3 = (loc + 3 < elems_cta) ? sub_cta[loc + 3] : 0.0f;
+      const float v4 = (loc + 4 < elems_cta) ? sub_cta[loc + 4] : 0.0f;
+      const float v5 = (loc + 5 < elems_cta) ? sub_cta[loc + 5] : 0.0f;
+      const uint32_t q01 = tp2_pack_f16x2_sat(v0, v1);
+      const uint32_t q23 = tp2_pack_f16x2_sat(v2, v3);
+      const uint32_t q45 = tp2_pack_f16x2_sat(v4, v5);
+      const float2 f01 = tp2_unpack_f16x2(q01);
+      const float2 f23 = tp2_unpack_f16x2(q23);
+      const float2 f45 = tp2_unpack_f16x2(q45);
+      s_buf[loc] = f01.x;
+      if (loc + 1 < elems_cta) s_buf[loc + 1] = f01.y;
+      if (loc + 2 < elems_cta) s_buf[loc + 2] = f23.x;
+      if (loc + 3 < elems_cta) s_buf[loc + 3] = f23.y;
+      if (loc + 4 < elems_cta) s_buf[loc + 4] = f45.x;
+      if (loc + 5 < elems_cta) s_buf[loc + 5] = f45.y;
+      if constexpr (!POLL_ONLY) {
+        const uint4 pkt = make_uint4(q01, q23, q45, seq);
+#pragma unroll
+        for (int peer = 0; peer < N_PEERS; ++peer) {
+          tp2_st_u4_vol(peers.peer_ll16[peer] + pkt_base + p, pkt);
+        }
+      }
+    }
+    for (int p = tid; p < n_pkts; p += kThreads) {
+      const int loc = p * 6;
+      float a0 = s_buf[loc];
+      float a1 = (loc + 1 < elems_cta) ? s_buf[loc + 1] : 0.0f;
+      float a2 = (loc + 2 < elems_cta) ? s_buf[loc + 2] : 0.0f;
+      float a3 = (loc + 3 < elems_cta) ? s_buf[loc + 3] : 0.0f;
+      float a4 = (loc + 4 < elems_cta) ? s_buf[loc + 4] : 0.0f;
+      float a5 = (loc + 5 < elems_cta) ? s_buf[loc + 5] : 0.0f;
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        const uint4* mp = peers.my_ll16[peer] + pkt_base + p;
+        uint4 rv;
+        uint32_t spins = 0;
+        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+          if ((++spins & 16383u) == 0u) {
+            if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+            else if (tp2_gtime() > t_end) {
+              if (d_timeout_flag) *d_timeout_flag = 1u;
+              return;
+            }
+          }
+        }
+        const float2 p01 = tp2_unpack_f16x2(rv.x);
+        const float2 p23 = tp2_unpack_f16x2(rv.y);
+        const float2 p45 = tp2_unpack_f16x2(rv.z);
+        a0 += p01.x; a1 += p01.y; a2 += p23.x; a3 += p23.y; a4 += p45.x; a5 += p45.y;
+      }
+      s_buf[loc] = a0;
+      if (post_w) sq_p += a0 * a0;
+      if (loc + 1 < elems_cta) { s_buf[loc + 1] = a1; if (post_w) sq_p += a1 * a1; }
+      if (loc + 2 < elems_cta) { s_buf[loc + 2] = a2; if (post_w) sq_p += a2 * a2; }
+      if (loc + 3 < elems_cta) { s_buf[loc + 3] = a3; if (post_w) sq_p += a3 * a3; }
+      if (loc + 4 < elems_cta) { s_buf[loc + 4] = a4; if (post_w) sq_p += a4 * a4; }
+      if (loc + 5 < elems_cta) { s_buf[loc + 5] = a5; if (post_w) sq_p += a5 * a5; }
+    }
+  } else {
+    unsigned long long t_end = 0ull;
+    const int n_pkts = (elems_cta + 2) / 3;
+    for (int p = tid; p < n_pkts; p += kThreads) {
+      const int loc = p * 3;
+      const float v0 = sub_cta[loc];
+      const float v1 = (loc + 1 < elems_cta) ? sub_cta[loc + 1] : 0.0f;
+      const float v2 = (loc + 2 < elems_cta) ? sub_cta[loc + 2] : 0.0f;
+      s_buf[loc] = v0;
+      if (loc + 1 < elems_cta) s_buf[loc + 1] = v1;
+      if (loc + 2 < elems_cta) s_buf[loc + 2] = v2;
+      if constexpr (!POLL_ONLY) {
+        const uint4 pkt = make_uint4(__float_as_uint(v0), __float_as_uint(v1), __float_as_uint(v2), seq);
+#pragma unroll
+        for (int peer = 0; peer < N_PEERS; ++peer) {
+          tp2_st_u4_vol(peers.peer_ll16[peer] + pkt_base + p, pkt);
+        }
+      }
+    }
+    for (int p = tid; p < n_pkts; p += kThreads) {
+      const int loc = p * 3;
+      float a0 = s_buf[loc];
+      float a1 = (loc + 1 < elems_cta) ? s_buf[loc + 1] : 0.0f;
+      float a2 = (loc + 2 < elems_cta) ? s_buf[loc + 2] : 0.0f;
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        const uint4* mp = peers.my_ll16[peer] + pkt_base + p;
+        uint4 rv;
+        uint32_t spins = 0;
+        while ((rv = tp2_ld_u4_vol(mp)).w != seq) {
+          if ((++spins & 16383u) == 0u) {
+            if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+            else if (tp2_gtime() > t_end) {
+              if (d_timeout_flag) *d_timeout_flag = 1u;
+              return;
+            }
+          }
+        }
+        a0 += __uint_as_float(rv.x);
+        a1 += __uint_as_float(rv.y);
+        a2 += __uint_as_float(rv.z);
+      }
+      s_buf[loc] = a0;
+      if (post_w) sq_p += a0 * a0;
+      if (loc + 1 < elems_cta) { s_buf[loc + 1] = a1; if (post_w) sq_p += a1 * a1; }
+      if (loc + 2 < elems_cta) { s_buf[loc + 2] = a2; if (post_w) sq_p += a2 * a2; }
+    }
+  }
+
+  Tp2RowBar& bar = d_row_bars[m];
+  float inv_post = 1.0f;
+  if (post_w) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sq_p += __shfl_xor_sync(0xFFFFFFFFu, sq_p, mask);
+    if (lane == 0) warp_sums[warp] = sq_p;
+    __syncthreads();
+    if (tid == 0) {
+      const float cta_tot = warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
+      if (C == 1) {
+        warp_sums[0] = rsqrtf(cta_tot / static_cast<float>(D) + post_eps);
+      } else {
+        bar.partial_p[cta_id] = cta_tot;
+        __threadfence();
+        const uint32_t arrived = atomicAdd(&bar.cnt_p, 1u) + 1u;
+        if (arrived == static_cast<uint32_t>(C)) {
+          float full_tot = 0.0f;
+          for (int c = 0; c < C; ++c) full_tot += tp2_ld_f32_vol(&bar.partial_p[c]);
+          const float ip = rsqrtf(full_tot / static_cast<float>(D) + post_eps);
+          bar.cnt_p = 0u;
+          bar.inv_p = ip;
+          __threadfence();
+          tp2_st_u32_vol(&bar.seq_p, seq);
+          warp_sums[0] = ip;
+        } else {
+          unsigned long long t_end = 0ull;
+          uint32_t spins = 0;
+          while (tp2_ld_u32_vol(&bar.seq_p) != seq) {
+            if ((++spins & 16383u) == 0u) {
+              if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+              else if (tp2_gtime() > t_end) {
+                if (d_timeout_flag) *d_timeout_flag = 1u;
+                break;
+              }
+            }
+          }
+          warp_sums[0] = tp2_ld_f32_vol(&bar.inv_p);
+        }
+      }
+    }
+    __syncthreads();
+    inv_post = warp_sums[0];
+  } else {
+    __syncthreads();
+  }
+
+  float4* r4 = reinterpret_cast<float4*>(d_res + static_cast<size_t>(m) * D + col0);
+  float4* s4 = reinterpret_cast<float4*>(s_buf);
+  const float l_scale = layer_scalar ? layer_scalar[0] : 1.0f;
+  const int e4 = elems_cta >> 2;
+  uint2* tap_u2 = (d_tap_bf16_opt != nullptr && tap_slot >= 0)
+                      ? reinterpret_cast<uint2*>(
+                            d_tap_bf16_opt + (static_cast<size_t>(m) * num_taps + tap_slot) * D + col0)
+                      : nullptr;
+
+  float sq_n = 0.0f;
+  if (post_w) {
+    const float4* pw4 = reinterpret_cast<const float4*>(post_w + col0);
+    for (int i = tid; i < e4; i += kThreads) {
+      const float4 rv = r4[i];
+      const float4 gv = s4[i];
+      const float4 wv = __ldg(pw4 + i);
+      const float nx = add_unit_offset ? (1.0f + wv.x) : wv.x;
+      const float ny = add_unit_offset ? (1.0f + wv.y) : wv.y;
+      const float nz = add_unit_offset ? (1.0f + wv.z) : wv.z;
+      const float nw = add_unit_offset ? (1.0f + wv.w) : wv.w;
+      const float x0 = (rv.x + gv.x * (inv_post * nx)) * l_scale;
+      const float x1 = (rv.y + gv.y * (inv_post * ny)) * l_scale;
+      const float x2 = (rv.z + gv.z * (inv_post * nz)) * l_scale;
+      const float x3 = (rv.w + gv.w * (inv_post * nw)) * l_scale;
+      const float4 xv = make_float4(x0, x1, x2, x3);
+      r4[i] = xv;
+      if (do_next_rot) {
+        s4[i] = xv;
+        sq_n += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+      }
+      if (tap_u2) {
+        tap_u2[i] = make_uint2(tp2_pack_bf16x2(x0, x1), tp2_pack_bf16x2(x2, x3));
+      }
+    }
+  } else {
+    for (int i = tid; i < e4; i += kThreads) {
+      const float4 rv = r4[i];
+      const float4 gv = s4[i];
+      const float x0 = (rv.x + gv.x) * l_scale;
+      const float x1 = (rv.y + gv.y) * l_scale;
+      const float x2 = (rv.z + gv.z) * l_scale;
+      const float x3 = (rv.w + gv.w) * l_scale;
+      const float4 xv = make_float4(x0, x1, x2, x3);
+      r4[i] = xv;
+      if (do_next_rot) {
+        s4[i] = xv;
+        sq_n += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+      }
+      if (tap_u2) {
+        tap_u2[i] = make_uint2(tp2_pack_bf16x2(x0, x1), tp2_pack_bf16x2(x2, x3));
+      }
+    }
+  }
+
+  if (!do_next_rot) return;
+
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) sq_n += __shfl_xor_sync(0xFFFFFFFFu, sq_n, mask);
+  if (lane == 0) warp_sums[warp] = sq_n;
+  __syncthreads();
+  if (tid == 0) {
+    const float cta_tot = warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
+    if (C == 1) {
+      warp_sums[0] = rsqrtf(cta_tot / static_cast<float>(D) + next_eps);
+    } else {
+      bar.partial_n[cta_id] = cta_tot;
+      __threadfence();
+      const uint32_t arrived = atomicAdd(&bar.cnt_n, 1u) + 1u;
+      if (arrived == static_cast<uint32_t>(C)) {
+        float full_tot = 0.0f;
+        for (int c = 0; c < C; ++c) full_tot += tp2_ld_f32_vol(&bar.partial_n[c]);
+        const float in_v = rsqrtf(full_tot / static_cast<float>(D) + next_eps);
+        bar.cnt_n = 0u;
+        bar.inv_n = in_v;
+        __threadfence();
+        tp2_st_u32_vol(&bar.seq_n, seq);
+        warp_sums[0] = in_v;
+      } else {
+        unsigned long long t_end = 0ull;
+        uint32_t spins = 0;
+        while (tp2_ld_u32_vol(&bar.seq_n) != seq) {
+          if ((++spins & 16383u) == 0u) {
+            if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+            else if (tp2_gtime() > t_end) {
+              if (d_timeout_flag) *d_timeout_flag = 1u;
+              break;
+            }
+          }
+        }
+        warp_sums[0] = tp2_ld_f32_vol(&bar.inv_n);
+      }
+    }
+  }
+  __syncthreads();
+
+  const float inv_next = warp_sums[0];
+  for (int bl = warp; bl < n_blk; bl += kWarps) {
+    const int loc_base = bl * 128 + lane * 4;
+    const int glob_b = b0 + bl;
+    const float4 xv = *reinterpret_cast<const float4*>(s_buf + loc_base);
+    float v0, v1, v2, v3;
+    if (next_w) {
+      const float4 wv = __ldg(reinterpret_cast<const float4*>(next_w + col0 + loc_base));
+      v0 = xv.x * (inv_next * (add_unit_offset ? (1.0f + wv.x) : wv.x));
+      v1 = xv.y * (inv_next * (add_unit_offset ? (1.0f + wv.y) : wv.y));
+      v2 = xv.z * (inv_next * (add_unit_offset ? (1.0f + wv.z) : wv.z));
+      v3 = xv.w * (inv_next * (add_unit_offset ? (1.0f + wv.w) : wv.w));
+    } else {
+      v0 = xv.x * inv_next;
+      v1 = xv.y * inv_next;
+      v2 = xv.z * inv_next;
+      v3 = xv.w * inv_next;
+    }
+    gpu::store_rot128_outputs(v0, v1, v2, v3, m, glob_b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+  }
+}
+
+// Tear-Free 8-Byte PCIe P2P LL8 AllReduce (`world in {2, 3, 4}`, `CTA cap <= 8` enforced by launcher).
+template <bool USE_F16, int N_PEERS>
+static __global__ void __launch_bounds__(256) k_tp_ll8_p2p_allreduce(
+    float* __restrict__ d_buf,
+    float* __restrict__ d_res_x_opt,
+    int total,
+    TpPeerPtrs4 peers,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id,
+    uint32_t* __restrict__ d_timeout_flag) {
+  const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  const int tid_g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  const int grid_stride = static_cast<int>(gridDim.x) * 256;
+
+  if constexpr (USE_F16) {
+    const int n_pkts = (total + 1) >> 1;
+    for (int p = tid_g; p < n_pkts; p += grid_stride) {
+      const int base = p << 1;
+      const float v0 = d_buf[base];
+      const float v1 = (base + 1 < total) ? d_buf[base + 1] : 0.0f;
+      const uint2 pkt = make_uint2(tp2_pack_f16x2_sat(v0, v1), seq);
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        tp2_st_u2_vol(peers.peer_ll8[peer] + p, pkt);
+      }
+    }
+    unsigned long long t_end = 0ull;
+    for (int p = tid_g; p < n_pkts; p += grid_stride) {
+      const int base = p << 1;
+      const float v0 = d_buf[base];
+      const float v1 = (base + 1 < total) ? d_buf[base + 1] : 0.0f;
+      float2 acc = tp2_unpack_f16x2(tp2_pack_f16x2_sat(v0, v1));
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        const uint2* mp = peers.my_ll8[peer] + p;
+        uint2 rv;
+        uint32_t spins = 0;
+        while ((rv = tp2_ld_u2_vol(mp)).y != seq) {
+          tp2_nanosleep(16);
+          if ((++spins & 16383u) == 0u) {
+            if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+            else if (tp2_gtime() > t_end) {
+              if (d_timeout_flag) *d_timeout_flag = 1u;
+              return;
+            }
+          }
+        }
+        const float2 pf = tp2_unpack_f16x2(rv.x);
+        acc.x += pf.x;
+        acc.y += pf.y;
+      }
+      if (d_res_x_opt != nullptr) {
+        d_res_x_opt[base] += acc.x;
+        if (base + 1 < total) d_res_x_opt[base + 1] += acc.y;
+      } else {
+        d_buf[base] = acc.x;
+        if (base + 1 < total) d_buf[base + 1] = acc.y;
+      }
+    }
+  } else {
+    for (int idx = tid_g; idx < total; idx += grid_stride) {
+      const uint2 pkt = make_uint2(__float_as_uint(d_buf[idx]), seq);
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        tp2_st_u2_vol(peers.peer_ll8[peer] + idx, pkt);
+      }
+    }
+    unsigned long long t_end = 0ull;
+    for (int idx = tid_g; idx < total; idx += grid_stride) {
+      float sum = d_buf[idx];
+#pragma unroll
+      for (int peer = 0; peer < N_PEERS; ++peer) {
+        const uint2* mp = peers.my_ll8[peer] + idx;
+        uint2 rv;
+        uint32_t spins = 0;
+        while ((rv = tp2_ld_u2_vol(mp)).y != seq) {
+          tp2_nanosleep(16);
+          if ((++spins & 16383u) == 0u) {
+            if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+            else if (tp2_gtime() > t_end) {
+              if (d_timeout_flag) *d_timeout_flag = 1u;
+              return;
+            }
+          }
+        }
+        sum += __uint_as_float(rv.x);
+      }
+      if (d_res_x_opt != nullptr) d_res_x_opt[idx] += sum;
+      else d_buf[idx] = sum;
+    }
+  }
+}
+
+// Generalized Mapped-Host LL8 AllReduce (`world in {2, 3, 4}`, non-P2P / IOMMU / cross-NUMA PCIe).
+template <int N_PEERS>
+static __global__ void __launch_bounds__(256) k_tp_ll8_host_allreduce_f32(
+    float* __restrict__ d_buf,
+    float* __restrict__ d_res_x_opt,
+    int total,
+    uint2* __restrict__ my_tx_slot,
+    TpPeerPtrs4 peer_rx,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id,
+    uint32_t* __restrict__ d_timeout_flag) {
+  const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  const int tid_g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  const int grid_stride = static_cast<int>(gridDim.x) * 256;
+
+  for (int idx = tid_g; idx < total; idx += grid_stride) {
+    tp2_st_u2_vol(my_tx_slot + idx, make_uint2(__float_as_uint(d_buf[idx]), seq));
+  }
+
+  unsigned long long t_end = 0ull;
+  for (int idx = tid_g; idx < total; idx += grid_stride) {
+    float sum = d_buf[idx];
+#pragma unroll
+    for (int peer = 0; peer < N_PEERS; ++peer) {
+      const uint2* mp = peer_rx.my_ll8[peer] + idx;
+      uint2 rv;
+      uint32_t spins = 0;
+      while ((rv = tp2_ld_u2_vol(mp)).y != seq) {
+        tp2_nanosleep(32);
+        if ((++spins & 16383u) == 0u) {
+          if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+          else if (tp2_gtime() > t_end) {
+            if (d_timeout_flag) *d_timeout_flag = 1u;
+            return;
+          }
+        }
+      }
+      sum += __uint_as_float(rv.x);
+    }
+    if (d_res_x_opt != nullptr) d_res_x_opt[idx] += sum;
+    else d_buf[idx] = sum;
+  }
+}
+
+// Pillar 3C: Push Top-64 + Online Exact LSE Shard (`66 * 8 B = 528 B/row`, `8,448 B` for R=16!).
+// Packet layout per row (66 uint2s): [0..63] = {score_bits, global_tok_id}, [64] = {max_bits, sum_exp_bits}, [65] = {seq, n_valid}.
+template <int N_PEERS>
+static __global__ void __launch_bounds__(64) k_tp_push_topk64_lse_shard(
+    const float* __restrict__ d_local_val,
+    const int32_t* __restrict__ d_local_idx,
+    const float* __restrict__ d_local_max,
+    const float* __restrict__ d_local_sum_exp,
+    int vocab_offset,
+    TpPeerPtrs4 peers,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id) {
+  constexpr int kK = axd::spec::ds::kTopK64MaxK;
+  constexpr int kPktStride = axd::spec::ds::kTopK64ShardStrideU64;
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  const size_t row_off = static_cast<size_t>(m) * kPktStride;
+
+  const float sc = d_local_val[static_cast<size_t>(m) * kK + tid];
+  const int32_t raw_id = d_local_idx[static_cast<size_t>(m) * kK + tid];
+  const uint32_t gid = (raw_id >= 0 && raw_id != 0x7FFFFFFF)
+                           ? static_cast<uint32_t>(raw_id + vocab_offset)
+                           : 0x7FFFFFFFu;
+  const uint2 entry = make_uint2(__float_as_uint(sc), gid);
+#pragma unroll
+  for (int peer = 0; peer < N_PEERS; ++peer) {
+    tp2_st_u2_vol(peers.peer_ll8[peer] + row_off + tid, entry);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const uint2 lse_pkt = make_uint2(__float_as_uint(d_local_max[m]), __float_as_uint(d_local_sum_exp[m]));
+#pragma unroll
+    for (int peer = 0; peer < N_PEERS; ++peer) {
+      tp2_st_u2_vol(peers.peer_ll8[peer] + row_off + kK, lse_pkt);
+    }
+    __threadfence_system();
+    const uint2 ready_pkt = make_uint2(seq, static_cast<uint32_t>(kK));
+#pragma unroll
+    for (int peer = 0; peer < N_PEERS; ++peer) {
+      tp2_st_u2_vol(peers.peer_ll8[peer] + row_off + kK + 1, ready_pkt);
+    }
+  }
+}
+
+static __device__ __forceinline__ const uint2* tp_select_my_ll8(const TpPeerPtrs4& peers, int idx) {
+  return (idx == 0) ? peers.my_ll8[0] : ((idx == 1) ? peers.my_ll8[1] : peers.my_ll8[2]);
+}
+
+// Pillar 3C: Exact Online FP64 LSE + Top-64 Shard Merger across world in {2, 3, 4} (`0 B` spill).
+// Emits sorted Top-64 `(val, idx)`, exact global FP64 `lse`, `argmax`, captured probability mass,
+// and O(1) `d_out_mass_ok` flag for exact `top_p`/`min_p` sufficiency vs full-vocab fallback!
+template <int N_PEERS>
+static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
+    const float* __restrict__ d_local_val,
+    const int32_t* __restrict__ d_local_idx,
+    const float* __restrict__ d_local_max,
+    const float* __restrict__ d_local_sum_exp,
+    int vocab_offset,
+    TpPeerPtrs4 peers,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id,
+    float min_required_mass,
+    float min_p_threshold,
+    float* __restrict__ d_out_val,
+    int32_t* __restrict__ d_out_idx,
+    double* __restrict__ d_out_lse,
+    int32_t* __restrict__ d_out_argmax,
+    float* __restrict__ d_out_mass,
+    uint8_t* __restrict__ d_out_mass_ok,
+    uint32_t* __restrict__ d_timeout_flag) {
+  constexpr int kK = axd::spec::ds::kTopK64MaxK;
+  constexpr int kPktStride = axd::spec::ds::kTopK64ShardStrideU64;
+  __shared__ float s_sc[256];
+  __shared__ int32_t s_id[256];
+  __shared__ double sh_s_max[kTpMaxWorld];
+  __shared__ double sh_s_sum[kTpMaxWorld];
+  __shared__ double s_g_lse;
+  __shared__ double s_mass_warp[2];
+  __shared__ uint32_t s_timed_out;
+
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
+  const size_t row_off = static_cast<size_t>(m) * kPktStride;
+
+  if (tid == 0) s_timed_out = 0u;
+  __syncthreads();
+
+  if (tid < N_PEERS) {
+    const uint2* flag_p = tp_select_my_ll8(peers, tid) + row_off + kK + 1;
+    unsigned long long t_end = 0ull;
+    uint32_t spins = 0;
+    while (tp2_ld_u2_vol(flag_p).x != seq) {
+      if ((++spins & 16383u) == 0u) {
+        if (t_end == 0ull) t_end = tp2_gtime() + kTp2WaitNs;
+        else if (tp2_gtime() > t_end) {
+          s_timed_out = 1u;
+          if (d_timeout_flag) *d_timeout_flag = 1u;
+          break;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (s_timed_out != 0u) return;
+
+  const int shard = tid >> 6;  // 0 = local, 1..N_PEERS = peers
+  const int k = tid & 63;
+  if (shard == 0) {
+    const int32_t raw_id = d_local_idx[static_cast<size_t>(m) * kK + k];
+    const bool valid = (raw_id >= 0 && raw_id != 0x7FFFFFFF);
+    s_sc[tid] = valid ? d_local_val[static_cast<size_t>(m) * kK + k] : -1e38f;
+    s_id[tid] = valid ? (raw_id + vocab_offset) : 0x7FFFFFFF;
+  } else if (shard <= N_PEERS) {
+    const uint2 e = tp2_ld_u2_vol(tp_select_my_ll8(peers, shard - 1) + row_off + k);
+    const int32_t gid = static_cast<int32_t>(e.y);
+    const bool valid = (gid >= 0 && gid != 0x7FFFFFFF);
+    s_sc[tid] = valid ? __uint_as_float(e.x) : -1e38f;
+    s_id[tid] = valid ? gid : 0x7FFFFFFF;
+  } else {
+    s_sc[tid] = -1e38f;
+    s_id[tid] = 0x7FFFFFFF;
+  }
+
+  if (tid == 0) {
+    double g_max = static_cast<double>(d_local_max[m]);
+    sh_s_max[0] = g_max;
+    sh_s_sum[0] = static_cast<double>(d_local_sum_exp[m]);
+#pragma unroll
+    for (int peer = 0; peer < N_PEERS; ++peer) {
+      const uint2 lp = tp2_ld_u2_vol(peers.my_ll8[peer] + row_off + kK);
+      const double pm = static_cast<double>(__uint_as_float(lp.x));
+      const double ps = static_cast<double>(__uint_as_float(lp.y));
+      sh_s_max[peer + 1] = pm;
+      sh_s_sum[peer + 1] = ps;
+      if (pm > g_max) g_max = pm;
+    }
+    double g_sum = 0.0;
+#pragma unroll
+    for (int s = 0; s <= N_PEERS; ++s) {
+      if (sh_s_sum[s] > 0.0) {
+        g_sum += sh_s_sum[s] * exp(sh_s_max[s] - g_max);
+      }
+    }
+    s_g_lse = (g_sum > 0.0) ? (g_max + log(g_sum)) : g_max;
+  }
+  __syncthreads();
+
+  // Exact 256-element descending bitonic sort in SMEM (0 register spills!).
+  for (int size = 2; size <= 256; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      const int ixj = tid ^ stride;
+      if (ixj > tid) {
+        const bool desc = ((tid & size) == 0);
+        const float sa = s_sc[tid];
+        const int32_t ia = s_id[tid];
+        const float sb = s_sc[ixj];
+        const int32_t ib = s_id[ixj];
+        const bool a_better = tp_cand_better(sa, ia, sb, ib);
+        if (desc ? (!a_better) : a_better) {
+          s_sc[tid] = sb; s_id[tid] = ib;
+          s_sc[ixj] = sa; s_id[ixj] = ia;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  if (tid < kK) {
+    const float sc = s_sc[tid];
+    const int32_t id = s_id[tid];
+    d_out_val[static_cast<size_t>(m) * kK + tid] = sc;
+    d_out_idx[static_cast<size_t>(m) * kK + tid] = (id == 0x7FFFFFFF) ? -1 : id;
+    double p = (id != 0x7FFFFFFF) ? exp(static_cast<double>(sc) - s_g_lse) : 0.0;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) p += __shfl_xor_sync(0xFFFFFFFFu, p, mask);
+    if ((tid & 31) == 0) s_mass_warp[tid >> 5] = p;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    const double mass = s_mass_warp[0] + s_mass_warp[1];
+    const double tail = (mass < 1.0) ? (1.0 - mass) : 0.0;
+    const double p_top1 = (s_id[0] != 0x7FFFFFFF) ? exp(static_cast<double>(s_sc[0]) - s_g_lse) : 0.0;
+    const bool ok_topp = (mass >= static_cast<double>(min_required_mass));
+    const bool ok_minp = (min_p_threshold <= 0.0f) || (tail <= static_cast<double>(min_p_threshold) * p_top1);
+    if (d_out_lse) d_out_lse[m] = s_g_lse;
+    if (d_out_argmax) d_out_argmax[m] = (s_id[0] == 0x7FFFFFFF) ? 0 : s_id[0];
+    if (d_out_mass) d_out_mass[m] = static_cast<float>(mass);
+    if (d_out_mass_ok) d_out_mass_ok[m] = (ok_topp && ok_minp) ? 1u : 0u;
+  }
+}
+
+inline void ensure_tp_general_smem_attr(size_t smem_bytes) {
+  static std::atomic<uint32_t> attr_mask{0};
+  const uint32_t dev_bit = 1u << tp2_current_device_slot();
+  if ((attr_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
+    const int max_s = static_cast<int>(std::max<size_t>(smem_bytes, (kTp2MaxFusedSmemDim + 4) * sizeof(float)));
+    auto cfg = [&](auto fn) {
+      (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      if (max_s > 48 * 1024) {
+        (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_s);
+      }
+    };
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<true, 1, false>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<false, 1, false>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<true, 2, false>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<false, 2, false>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<true, 3, false>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<false, 3, false>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<true, 1, true>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<false, 1, true>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<true, 2, true>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<false, 2, true>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<true, 3, true>);
+    cfg(k_tp_ll16_multi_cta_fused_norm_rot128<false, 3, true>);
+    attr_mask.fetch_or(dev_bit, std::memory_order_release);
+  }
+}
+
+inline void launch_tp_direct_push_ll16_epilogue(
+    cudaStream_t stream, bool use_bf16, int world,
+    const float* d_sub, int M, int D, int cta_per_row,
+    const TpPeerPtrs4& peers_base, size_t slot_stride_u4,
+    const uint32_t* d_epoch_ptr, int sync_id) {
+  if (M <= 0 || D <= 0 || world < 2 || world > kTpMaxWorld) return;
+  const int C = std::clamp(cta_per_row, 1, kTp2MaxRowCtas);
+  const int slot = sync_id & (kTp2Slots - 1);
+  TpPeerPtrs4 ps = peers_base;
+  for (int p = 0; p < world - 1; ++p) {
+    ps.peer_ll16[p] = peers_base.peer_ll16[p] + static_cast<size_t>(slot) * slot_stride_u4;
+  }
+  const dim3 grid(static_cast<unsigned>(C), static_cast<unsigned>(M));
+  if (world == 2) {
+    if (use_bf16) k_tp_direct_push_ll16_epilogue<true, 1><<<grid, 128, 0, stream>>>(d_sub, D, C, ps, d_epoch_ptr, sync_id);
+    else k_tp_direct_push_ll16_epilogue<false, 1><<<grid, 128, 0, stream>>>(d_sub, D, C, ps, d_epoch_ptr, sync_id);
+  } else if (world == 3) {
+    if (use_bf16) k_tp_direct_push_ll16_epilogue<true, 2><<<grid, 128, 0, stream>>>(d_sub, D, C, ps, d_epoch_ptr, sync_id);
+    else k_tp_direct_push_ll16_epilogue<false, 2><<<grid, 128, 0, stream>>>(d_sub, D, C, ps, d_epoch_ptr, sync_id);
+  } else {
+    if (use_bf16) k_tp_direct_push_ll16_epilogue<true, 3><<<grid, 128, 0, stream>>>(d_sub, D, C, ps, d_epoch_ptr, sync_id);
+    else k_tp_direct_push_ll16_epilogue<false, 3><<<grid, 128, 0, stream>>>(d_sub, D, C, ps, d_epoch_ptr, sync_id);
+  }
+}
+
+// Unified Topology-Driven Collective Dispatcher (world in {1, 2, 3, 4}, NvLinkMesh / PcieP2P / HostMailbox / SingleGpu).
+inline void launch_tp_collective_fused(
+    cudaStream_t stream,
+    const axd::multi::ExecTopologyDesc& topo,
+    bool exact_fp32,
+    bool poll_only_after_direct_push,
+    float* d_sub, float* d_res,
+    int M, int D,
+    const TpPeerPtrs4& peers_base,
+    size_t ll16_slot_stride_u4,
+    uint2* my_host_tx_base,
+    size_t ll8_slot_stride_u2,
+    Tp2RowBar* d_row_bars,
+    const uint32_t* d_epoch_ptr, int sync_id, uint32_t* d_timeout_flag,
+    const float* post_w, float post_eps, const float* layer_scalar,
+    bool do_next_rot, const float* next_w, float next_eps, bool add_unit_offset,
+    gpu::FitqAct128* xq, float* x_rot_fp32, float* x_sum_fp32, __half* x_rot_f16, bool vtq_r64,
+    uint16_t* d_tap_bf16_opt = nullptr, int tap_slot = -1, int num_taps = 0) {
+  if (M <= 0 || D <= 0) return;
+  const auto plan = axd::multi::plan_dense_collective(
+      topo, M, D, exact_fp32, /*require_batch_invariance=*/false, /*verify=*/false,
+      /*env_ll16_on=*/true, /*env_ll16_f16_on=*/!exact_fp32, /*env_direct_push_on=*/poll_only_after_direct_push);
+  if (plan.path == axd::multi::CollectivePath::BypassLocal ||
+      plan.path == axd::multi::CollectivePath::PipelineLink || topo.world <= 1) {
+    return;
+  }
+  const int world = std::clamp(topo.world, 2, kTpMaxWorld);
+  const int slot = sync_id & (kTp2Slots - 1);
+
+  if (plan.path == axd::multi::CollectivePath::NvLinkLl16MultiCta ||
+      plan.path == axd::multi::CollectivePath::NvLinkLl16DirectPush) {
+    const int nb = D >> 7;
+    const int C = std::clamp(plan.row_ctas, 1, std::min(kTp2MaxRowCtas, std::max(1, nb)));
+    const int max_blks_cta = (nb + C - 1) / C;
+    const size_t smem_bytes = static_cast<size_t>(max_blks_cta * 128 + 4) * sizeof(float);
+    if (smem_bytes > 48 * 1024) ensure_tp_general_smem_attr(smem_bytes);
+    TpPeerPtrs4 ps = peers_base;
+    for (int p = 0; p < world - 1; ++p) {
+      ps.peer_ll16[p] = peers_base.peer_ll16[p] + static_cast<size_t>(slot) * ll16_slot_stride_u4;
+      ps.my_ll16[p] = peers_base.my_ll16[p] + static_cast<size_t>(slot) * ll16_slot_stride_u4;
+    }
+    const dim3 grid(static_cast<unsigned>(C), static_cast<unsigned>(M));
+    auto dispatch_ll16 = [&](auto bf16_tag, auto poll_tag) {
+      constexpr bool kBf = decltype(bf16_tag)::value;
+      constexpr bool kPo = decltype(poll_tag)::value;
+      if (world == 2) {
+        k_tp_ll16_multi_cta_fused_norm_rot128<kBf, 1, kPo><<<grid, 128, smem_bytes, stream>>>(
+            d_sub, d_res, D, C, ps, d_row_bars, d_epoch_ptr, sync_id, d_timeout_flag,
+            post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
+            xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
+      } else if (world == 3) {
+        k_tp_ll16_multi_cta_fused_norm_rot128<kBf, 2, kPo><<<grid, 128, smem_bytes, stream>>>(
+            d_sub, d_res, D, C, ps, d_row_bars, d_epoch_ptr, sync_id, d_timeout_flag,
+            post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
+            xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
+      } else {
+        k_tp_ll16_multi_cta_fused_norm_rot128<kBf, 3, kPo><<<grid, 128, smem_bytes, stream>>>(
+            d_sub, d_res, D, C, ps, d_row_bars, d_epoch_ptr, sync_id, d_timeout_flag,
+            post_w, post_eps, layer_scalar, do_next_rot, next_w, next_eps, add_unit_offset,
+            xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, d_tap_bf16_opt, tap_slot, num_taps);
+      }
+    };
+    if (plan.use_low_precision_wire) {
+      if (poll_only_after_direct_push) dispatch_ll16(std::true_type{}, std::true_type{});
+      else dispatch_ll16(std::true_type{}, std::false_type{});
+    } else {
+      if (poll_only_after_direct_push) dispatch_ll16(std::false_type{}, std::true_type{});
+      else dispatch_ll16(std::false_type{}, std::false_type{});
+    }
+    return;
+  }
+
+  const int total = M * D;
+  TpPeerPtrs4 ps = peers_base;
+  for (int p = 0; p < world - 1; ++p) {
+    if (peers_base.peer_ll8[p]) ps.peer_ll8[p] = peers_base.peer_ll8[p] + static_cast<size_t>(slot) * ll8_slot_stride_u2;
+    if (peers_base.my_ll8[p]) ps.my_ll8[p] = peers_base.my_ll8[p] + static_cast<size_t>(slot) * ll8_slot_stride_u2;
+  }
+  const int needed = plan.use_low_precision_wire ? (((total + 1) / 2 + 255) / 256) : ((total + 255) / 256);
+  const int grid = std::max(1, std::min(needed, std::max(1, plan.cta_cap)));
+
+  if (plan.path == axd::multi::CollectivePath::PcieP2pLl8) {
+    if (world == 2) {
+      if (plan.use_low_precision_wire) k_tp_ll8_p2p_allreduce<true, 1><<<grid, 256, 0, stream>>>(d_sub, d_res, total, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+      else k_tp_ll8_p2p_allreduce<false, 1><<<grid, 256, 0, stream>>>(d_sub, d_res, total, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+    } else if (world == 3) {
+      if (plan.use_low_precision_wire) k_tp_ll8_p2p_allreduce<true, 2><<<grid, 256, 0, stream>>>(d_sub, d_res, total, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+      else k_tp_ll8_p2p_allreduce<false, 2><<<grid, 256, 0, stream>>>(d_sub, d_res, total, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+    } else {
+      if (plan.use_low_precision_wire) k_tp_ll8_p2p_allreduce<true, 3><<<grid, 256, 0, stream>>>(d_sub, d_res, total, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+      else k_tp_ll8_p2p_allreduce<false, 3><<<grid, 256, 0, stream>>>(d_sub, d_res, total, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+    }
+    return;
+  }
+
+  // HostMailbox non-P2P LL8 fallback (`world in {2, 3, 4}`).
+  uint2* my_tx = my_host_tx_base + static_cast<size_t>(slot) * ll8_slot_stride_u2;
+  if (world == 2) {
+    k_tp_ll8_host_allreduce_f32<1><<<grid, 256, 0, stream>>>(d_sub, d_res, total, my_tx, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+  } else if (world == 3) {
+    k_tp_ll8_host_allreduce_f32<2><<<grid, 256, 0, stream>>>(d_sub, d_res, total, my_tx, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+  } else {
+    k_tp_ll8_host_allreduce_f32<3><<<grid, 256, 0, stream>>>(d_sub, d_res, total, my_tx, ps, d_epoch_ptr, sync_id, d_timeout_flag);
+  }
+}
+
+inline void launch_tp_push_and_merge_topk64_lse(
+    cudaStream_t stream, int world, int logit_rows, int vocab_offset,
+    const float* d_local_val, const int32_t* d_local_idx,
+    const float* d_local_max, const float* d_local_sum_exp,
+    const TpPeerPtrs4& peers_base, size_t pkt_slot_stride_u2,
+    const uint32_t* d_epoch_ptr, int sync_id,
+    float min_required_mass, float min_p_threshold,
+    float* d_out_val, int32_t* d_out_idx, double* d_out_lse,
+    int32_t* d_out_argmax, float* d_out_mass, uint8_t* d_out_mass_ok,
+    uint32_t* d_timeout_flag) {
+  if (logit_rows <= 0 || world < 2 || world > kTpMaxWorld) return;
+  const int slot = sync_id & (kTp2Slots - 1);
+  TpPeerPtrs4 ps = peers_base;
+  for (int p = 0; p < world - 1; ++p) {
+    ps.peer_ll8[p] = peers_base.peer_ll8[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
+    ps.my_ll8[p] = peers_base.my_ll8[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
+  }
+  const unsigned rows = static_cast<unsigned>(logit_rows);
+  if (world == 2) {
+    k_tp_push_topk64_lse_shard<1><<<rows, 64, 0, stream>>>(
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id);
+    k_tp_merge_topk64_lse_shards<1><<<rows, 256, 0, stream>>>(
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id,
+        min_required_mass, min_p_threshold, d_out_val, d_out_idx, d_out_lse, d_out_argmax,
+        d_out_mass, d_out_mass_ok, d_timeout_flag);
+  } else if (world == 3) {
+    k_tp_push_topk64_lse_shard<2><<<rows, 64, 0, stream>>>(
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id);
+    k_tp_merge_topk64_lse_shards<2><<<rows, 256, 0, stream>>>(
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id,
+        min_required_mass, min_p_threshold, d_out_val, d_out_idx, d_out_lse, d_out_argmax,
+        d_out_mass, d_out_mass_ok, d_timeout_flag);
+  } else {
+    k_tp_push_topk64_lse_shard<3><<<rows, 64, 0, stream>>>(
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id);
+    k_tp_merge_topk64_lse_shards<3><<<rows, 256, 0, stream>>>(
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id,
+        min_required_mass, min_p_threshold, d_out_val, d_out_idx, d_out_lse, d_out_argmax,
+        d_out_mass, d_out_mass_ok, d_timeout_flag);
+  }
 }
 
 }  // namespace axd::kern::tp2

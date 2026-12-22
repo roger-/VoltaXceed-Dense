@@ -23,10 +23,15 @@
 #include "quant/dequant.h"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
+#include "spec/dflash_policy.h"
 
 namespace axd::spec {
 
 namespace {
+
+__host__ __device__ static __forceinline__ int df_ring_wrap(int pos, int ring) {
+  return ((ring & (ring - 1)) == 0) ? (pos & (ring - 1)) : (pos % ring);
+}
 
 #define AXD_DF_CK(call)                                                                          \
   do {                                                                                           \
@@ -534,7 +539,7 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn_d128(
   };
 
   if (hist_begin + warp < hist_end) {
-    int loc = is_sliding ? ((hist_begin + warp) % ring_mod) : (hist_begin + warp);
+    int loc = is_sliding ? df_ring_wrap(hist_begin + warp, ring_mod) : (hist_begin + warp);
     for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
       attend_slot(slot_base + static_cast<size_t>(loc));
       loc += kWarps;
@@ -613,10 +618,8 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn(
 
   const float* q_src = q + (static_cast<size_t>(m) * n_head + h) * head_dim;
   if (tid < head_dim) s_q[tid] = __ldg(q_src + tid);
+  for (int u = 0; u < n_per_lane; ++u) s_out[warp][u * 32 + lane] = 0.0f;
   __syncthreads();
-
-  float q_reg[8];
-  for (int u = 0; u < n_per_lane; ++u) q_reg[u] = s_q[u * 32 + lane];
 
   const int req_slot = batch_slot_ids[m];
   const size_t slot_base = static_cast<size_t>(req_slot) * static_cast<size_t>(slot_kv_stride);
@@ -626,7 +629,6 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn(
   const int hist_begin = max(0, min_pos);
   const int hist_end = min(eff_prefix_len, pos_m + 1);
 
-  float o_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float m_max = -1e30f;
   float l_sum = 0.0f;
 
@@ -635,20 +637,24 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn(
     const __half* kh = k_cache + elem_off;
     const __half* vh = v_cache + elem_off;
     float dot = 0.0f;
-    for (int u = 0; u < n_per_lane; ++u) dot = __fmaf_rn(q_reg[u], __half2float(__ldg(kh + u * 32 + lane)), dot);
+    for (int u = 0; u < n_per_lane; ++u) {
+      const int d = u * 32 + lane;
+      dot = __fmaf_rn(s_q[d], __half2float(__ldg(kh + d)), dot);
+    }
     dot = kern::gpu::warp_reduce_sum(dot) * attn_scale;
     const float m_new = fmaxf(m_max, dot);
     const float alpha = __expf(m_max - m_new);
     const float beta = __expf(dot - m_new);
     l_sum = l_sum * alpha + beta;
     for (int u = 0; u < n_per_lane; ++u) {
-      o_acc[u] = __fmaf_rn(beta, __half2float(__ldg(vh + u * 32 + lane)), o_acc[u] * alpha);
+      const int d = u * 32 + lane;
+      s_out[warp][d] = __fmaf_rn(beta, __half2float(__ldg(vh + d)), s_out[warp][d] * alpha);
     }
     m_max = m_new;
   };
 
   if (hist_begin + warp < hist_end) {
-    int loc = is_sliding ? ((hist_begin + warp) % ring_mod) : (hist_begin + warp);
+    int loc = is_sliding ? df_ring_wrap(hist_begin + warp, ring_mod) : (hist_begin + warp);
     for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
       attend_slot(slot_base + static_cast<size_t>(loc));
       loc += kWarps;
@@ -668,26 +674,29 @@ static __global__ void __launch_bounds__(256) k_df_flash_batch_attn(
     s_max[warp] = m_max;
     s_sum[warp] = l_sum;
   }
-  for (int u = 0; u < n_per_lane; ++u) s_out[warp][u * 32 + lane] = o_acc[u];
   __syncthreads();
 
   if (warp == 0) {
     float g_max = -1e30f;
+#pragma unroll
     for (int w = 0; w < kWarps; ++w) {
       if (s_sum[w] > 0.0f) g_max = fmaxf(g_max, s_max[w]);
     }
     float g_sum = 0.0f;
-    float w_scale[kWarps];
+#pragma unroll
     for (int w = 0; w < kWarps; ++w) {
-      w_scale[w] = (s_sum[w] > 0.0f) ? __expf(s_max[w] - g_max) : 0.0f;
-      g_sum += s_sum[w] * w_scale[w];
+      const float ws = (s_sum[w] > 0.0f) ? __expf(s_max[w] - g_max) : 0.0f;
+      g_sum += s_sum[w] * ws;
+      if (lane == 0) s_max[w] = ws;
     }
+    __syncwarp();
     const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
     float* out_h = attn_out + (static_cast<size_t>(m) * n_head + h) * head_dim;
     for (int u = 0; u < n_per_lane; ++u) {
       const int d = u * 32 + lane;
       float val = 0.0f;
-      for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], w_scale[w], val);
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], s_max[w], val);
       out_h[d] = val * inv_sum;
     }
   }
@@ -1729,7 +1738,7 @@ static __global__ void __launch_bounds__(256) k_ctx_kv_prep_and_cache_write(
     const int hkv = item - m * n_head_kv;
     const int pos = d_pos_opt ? d_pos_opt[m] : (start_pos + m);
     const int req_slot = d_slots_opt ? d_slots_opt[m] : 0;
-    const size_t loc = static_cast<size_t>(is_sliding ? (pos % kv_cap_tokens) : pos);
+    const size_t loc = static_cast<size_t>(is_sliding ? df_ring_wrap(pos, kv_cap_tokens) : pos);
     const size_t phys_slot = static_cast<size_t>(req_slot) * static_cast<size_t>(slot_kv_stride) + loc;
     const size_t elem_off = (phys_slot * static_cast<size_t>(n_head_kv) + static_cast<size_t>(hkv)) * head_dim;
 
@@ -1739,12 +1748,11 @@ static __global__ void __launch_bounds__(256) k_ctx_kv_prep_and_cache_write(
     __half* vh_dst = v_cache + elem_off;
 
     const int n_per_lane = head_dim >> 5;
-    float kvals[8];
     float sq = 0.0f;
     for (int u = 0; u < n_per_lane; ++u) {
       const int d = u * 32 + lane;
       const float kv = kh_in[d];
-      kvals[u] = kv;
+      k_smem[warp][d] = kv;
       sq += kv * kv;
       vh_dst[d] = __float2half_rn(vh_in[d]);
     }
@@ -1752,7 +1760,7 @@ static __global__ void __launch_bounds__(256) k_ctx_kv_prep_and_cache_write(
     const float inv_rms = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
     for (int u = 0; u < n_per_lane; ++u) {
       const int d = u * 32 + lane;
-      k_smem[warp][d] = kvals[u] * (inv_rms * k_norm_w[d]);
+      k_smem[warp][d] *= (inv_rms * k_norm_w[d]);
     }
     __syncwarp();
 
@@ -1803,7 +1811,7 @@ uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int m
   uint64_t kv_b = 0;
   for (int l = 0; l < s.n_layer; ++l) {
     const bool swa = s.layer_is_sliding[static_cast<size_t>(l)] && s.sliding_window > 0;
-    const int cap = swa ? (s.sliding_window + engine::kPrefillChunkSize + engine::kMaxSpecWindow + 8)
+    const int cap = swa ? dflash2::kv_ring_capacity(max_context + engine::kMaxSpecWindow, s.sliding_window)
                         : (max_context + engine::kMaxSpecWindow + 8);
     kv_b += static_cast<uint64_t>(cap) * 2ull * static_cast<uint64_t>(s.kv_dim() / tp) * sizeof(__half);
   }
@@ -2052,8 +2060,10 @@ struct DFlashDrafter::Impl {
       const std::string p = "blk." + std::to_string(l) + ".";
       lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && (spec.sliding_window > 0);
       lg.is_causal = spec.layer_is_causal[static_cast<size_t>(l)];
-      lg.swa_ring_cap = lg.is_sliding ? (spec.sliding_window + engine::kPrefillChunkSize) : 0;
-      lg.kv_cap_tokens = lg.is_sliding ? (lg.swa_ring_cap + engine::kMaxSpecWindow + 8)
+      lg.swa_ring_cap = lg.is_sliding
+                            ? dflash2::kv_ring_capacity(max_context + engine::kMaxSpecWindow, spec.sliding_window)
+                            : 0;
+      lg.kv_cap_tokens = lg.is_sliding ? lg.swa_ring_cap
                                        : (max_context + engine::kMaxSpecWindow + 8);
 
       lg.d_attn_norm = df_upload_f32_tensor(mf, p + "attn_norm.weight", spec.n_embd);
@@ -2474,7 +2484,7 @@ struct DFlashDrafter::Impl {
       for (int j = 0; j < q_len; ++j) {
         const int row = M_total + j;
         h_pos_pin[row] = start + j;
-        h_swa_slots_pin[row] = swa_ring + j;
+        h_swa_slots_pin[row] = df_ring_wrap(start + j, swa_ring);
         h_bidir_pin[row] = user_bidir;
         h_batch_slot_ids_pin[row] = rq.slot_id;
         h_batch_prefix_lens_pin[row] = start;
@@ -2582,10 +2592,14 @@ struct DFlashDrafter::Impl {
             d_batch_slot_ids, lg.kv_cap_tokens);
 
         const uint32_t* layer_mask = lg.is_causal ? reinterpret_cast<const uint32_t*>(d_row_idx) : d_bidir_mask;
+        const int eff_swa_win = lg.is_sliding
+                                    ? dflash2::kv_effective_sliding_window(
+                                          spec.sliding_window, lg.swa_ring_cap, max_context + engine::kMaxSpecWindow)
+                                    : 0;
         launch_df_flash_batch_attn(
             stream, d_q, lg.d_k_cache, lg.d_v_cache,
             M_total, spec.n_head, spec.n_head_kv, spec.head_dim, attn_scale,
-            lg.is_sliding, lg.is_sliding ? spec.sliding_window : 0, ring_or_cap, lg.kv_cap_tokens,
+            lg.is_sliding, eff_swa_win, ring_or_cap, lg.kv_cap_tokens,
             d_positions, d_slots, layer_mask, d_batch_slot_ids, d_batch_prefix_lens, d_attn_out);
 
         linear_proj(lg.wo, d_attn_out, M_total, d_proj_tmp);
@@ -3074,8 +3088,10 @@ struct DFlashDrafter::Tp2Impl {
         const std::string p = "blk." + std::to_string(l) + ".";
         lg.is_sliding = spec.layer_is_sliding[static_cast<size_t>(l)] && (spec.sliding_window > 0);
         lg.is_causal = spec.layer_is_causal[static_cast<size_t>(l)];
-        lg.swa_ring_cap = lg.is_sliding ? (spec.sliding_window + engine::kPrefillChunkSize) : 0;
-        lg.kv_cap_tokens = lg.is_sliding ? (lg.swa_ring_cap + engine::kMaxSpecWindow + 8)
+        lg.swa_ring_cap = lg.is_sliding
+                              ? dflash2::kv_ring_capacity(max_context + engine::kMaxSpecWindow, spec.sliding_window)
+                              : 0;
+        lg.kv_cap_tokens = lg.is_sliding ? lg.swa_ring_cap
                                          : (max_context + engine::kMaxSpecWindow + 8);
         lg.n_head_local = rs.n_head_local;
         lg.n_head_kv_local = rs.n_head_kv_local;
@@ -3741,8 +3757,9 @@ struct DFlashDrafter::Tp2Impl {
           vx::fail("DFlashDrafter(TP=2)::propose_block: context overflow on layer {} (committed_len={} + q_len={} > kv_cap_tokens={})",
                    l, start, q_len, lg.kv_cap_tokens);
         }
-      } else if (lg.swa_ring_cap + q_len > lg.kv_cap_tokens) {
-        vx::fail("DFlashDrafter(TP=2)::propose_block: SWA scratch overflow on layer {}", l);
+      } else if (lg.swa_ring_cap < q_len) {
+        vx::fail("DFlashDrafter(TP=2)::propose_block: SWA ring cap {} < q_len {} on layer {}",
+                 lg.swa_ring_cap, q_len, l);
       }
     }
 
@@ -3806,7 +3823,7 @@ struct DFlashDrafter::Tp2Impl {
 
       for (int m = 0; m < q_len; ++m) {
         rs.h_pos_pin[m] = start + m;
-        rs.h_swa_slots_pin[m] = swa_ring + m;
+        rs.h_swa_slots_pin[m] = df_ring_wrap(start + m, swa_ring);
         rs.h_bidir_pin[m] = full_mask;
       }
       rs.h_step_meta_pin->prefix_len = start;
@@ -3875,12 +3892,17 @@ struct DFlashDrafter::Tp2Impl {
               /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
               rs.d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
+          const int eff_swa_win = lg.is_sliding
+                                      ? dflash2::kv_effective_sliding_window(
+                                            spec.sliding_window, lg.swa_ring_cap, max_context + engine::kMaxSpecWindow,
+                                            std::max(dflash2::kKvRingSpecMargin, q_len))
+                                      : 0;
           kern::gpu::launch_flash_attention<false>(
               rs.stream,
               rs.d_q, lg.d_k_cache, lg.d_v_cache,
               q_len, /*prefix_len=*/0, lg.n_head_local, lg.n_head_kv_local, spec.head_dim,
               attn_scale, /*softcap=*/0.0f,
-              lg.is_sliding, lg.is_sliding ? spec.sliding_window : 0, ring_or_cap,
+              lg.is_sliding, eff_swa_win, ring_or_cap,
               rs.d_positions, d_slots,
               lg.is_causal ? nullptr : rs.d_bidir_mask,
               rs.d_attn_out,
@@ -4201,7 +4223,7 @@ struct DFlashDrafter::Tp2Impl {
       for (int j = 0; j < q_len; ++j) {
         const int row = M_total + j;
         h_pos[row] = start + j;
-        h_swa[row] = swa_ring + j;
+        h_swa[row] = df_ring_wrap(start + j, swa_ring);
         h_bidir[row] = user_bidir;
         h_causal[row] = static_cast<int32_t>((((1u << (j + 1)) - 1u) << M_total));
         h_slots[row] = rq.slot_id;
@@ -4354,10 +4376,14 @@ struct DFlashDrafter::Tp2Impl {
               rs.d_batch_slot_ids, lg.kv_cap_tokens);
 
           const uint32_t* layer_mask = lg.is_causal ? reinterpret_cast<const uint32_t*>(rs.d_row_idx) : rs.d_bidir_mask;
+          const int eff_swa_win = lg.is_sliding
+                                      ? dflash2::kv_effective_sliding_window(
+                                            spec.sliding_window, lg.swa_ring_cap, max_context + engine::kMaxSpecWindow)
+                                      : 0;
           launch_df_flash_batch_attn(
               rs.stream, rs.d_q, lg.d_k_cache, lg.d_v_cache,
               M_total, lg.n_head_local, lg.n_head_kv_local, spec.head_dim, attn_scale,
-              lg.is_sliding, lg.is_sliding ? spec.sliding_window : 0, ring_or_cap, lg.kv_cap_tokens,
+              lg.is_sliding, eff_swa_win, ring_or_cap, lg.kv_cap_tokens,
               rs.d_positions, d_slots, layer_mask, rs.d_batch_slot_ids, rs.d_batch_prefix_lens, rs.d_attn_out);
 
           linear_proj(r, lg.wo, rs.d_attn_out, M_total, rs.d_proj_tmp);
@@ -4686,9 +4712,12 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
     for (int l = 0; l < tp2_impl_->spec.n_layer; ++l) {
       const auto& lg = tp2_impl_->rk[0].layers[static_cast<size_t>(l)];
       if (!lg.is_sliding) continue;
-      const int overwritten_end = std::max(0, tp2_impl_->max_committed_since_reset - lg.swa_ring_cap);
-      const int oldest_needed = std::max(0, prefix_len - tp2_impl_->spec.sliding_window + 1);
-      if (overwritten_end > oldest_needed) return false;
+      const int eff_w = dflash2::kv_effective_sliding_window(
+          tp2_impl_->spec.sliding_window, lg.swa_ring_cap, tp2_impl_->max_context + engine::kMaxSpecWindow);
+      if (!dflash2::kv_ring_covers_bounds(prefix_len, tp2_impl_->max_committed_since_reset,
+                                          eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
+        return false;
+      }
     }
     return true;
   }
@@ -4698,9 +4727,12 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
   for (int l = 0; l < impl_->spec.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
     if (!lg.is_sliding) continue;
-    const int overwritten_end = std::max(0, impl_->max_committed_since_reset - lg.swa_ring_cap);
-    const int oldest_needed = std::max(0, prefix_len - impl_->spec.sliding_window + 1);
-    if (overwritten_end > oldest_needed) return false;
+    const int eff_w = dflash2::kv_effective_sliding_window(
+        impl_->spec.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow);
+    if (!dflash2::kv_ring_covers_bounds(prefix_len, impl_->max_committed_since_reset,
+                                        eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
+      return false;
+    }
   }
   return true;
 }
@@ -4857,9 +4889,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
         vx::fail("DFlashDrafter::propose_block: context overflow on layer {} (committed_len={} + q_len={} > kv_cap_tokens={})",
                  l, start, q_len, lg.kv_cap_tokens);
       }
-    } else if (lg.swa_ring_cap + q_len > lg.kv_cap_tokens) {
-      vx::fail("DFlashDrafter::propose_block: SWA scratch overflow on layer {} (swa_ring_cap={} + q_len={} > kv_cap_tokens={})",
-               l, lg.swa_ring_cap, q_len, lg.kv_cap_tokens);
+    } else if (lg.swa_ring_cap < q_len) {
+      vx::fail("DFlashDrafter::propose_block: SWA ring cap {} < q_len {} on layer {}",
+               lg.swa_ring_cap, q_len, l);
     }
   }
 
@@ -4879,7 +4911,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
   const uint32_t full_mask = (q_len >= 32) ? 0xFFFFFFFFu : ((1u << q_len) - 1u);
   for (int m = 0; m < q_len; ++m) {
     impl_->h_pos_pin[m] = start + m;
-    impl_->h_swa_slots_pin[m] = swa_ring + m;
+    impl_->h_swa_slots_pin[m] = df_ring_wrap(start + m, swa_ring);
     impl_->h_bidir_pin[m] = full_mask;
   }
   impl_->h_step_meta_pin->prefix_len = start;
@@ -4953,12 +4985,17 @@ void DFlashDrafter::propose_block(int32_t root_token,
           /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
           impl_->d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
+      const int eff_swa_win = lg.is_sliding
+                                  ? dflash2::kv_effective_sliding_window(
+                                        s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
+                                        std::max(dflash2::kKvRingSpecMargin, q_len))
+                                  : 0;
       kern::gpu::launch_flash_attention<false>(
           impl_->stream,
           impl_->d_q, lg.d_k_cache, lg.d_v_cache,
           q_len, /*prefix_len=*/0, s.n_head, s.n_head_kv, s.head_dim,
           attn_scale, /*softcap=*/0.0f,
-          lg.is_sliding, lg.is_sliding ? s.sliding_window : 0, ring_or_cap,
+          lg.is_sliding, eff_swa_win, ring_or_cap,
           impl_->d_positions, d_slots,
           lg.is_causal ? nullptr : impl_->d_bidir_mask,
           impl_->d_attn_out,
@@ -5181,6 +5218,64 @@ void DFlashDrafter::propose_block(int32_t root_token,
   impl_->last_prop_ms = ms;
   impl_->total_ms += ms;
   impl_->calls += 1;
+}
+
+int DFlashDrafter::kv_ring_cap() const {
+  if (tp2_impl_) {
+    for (const auto& lg : tp2_impl_->rk[0].layers) {
+      if (lg.is_sliding) return lg.swa_ring_cap;
+    }
+    return 0;
+  }
+  for (const auto& lg : impl_->layers) {
+    if (lg.is_sliding) return lg.swa_ring_cap;
+  }
+  return 0;
+}
+
+int DFlashDrafter::effective_sliding_window() const {
+  const int cap = kv_ring_cap();
+  if (cap <= 0) return 0;
+  if (tp2_impl_) {
+    return dflash2::kv_effective_sliding_window(
+        tp2_impl_->spec.sliding_window, cap, tp2_impl_->max_context + engine::kMaxSpecWindow);
+  }
+  return dflash2::kv_effective_sliding_window(
+      impl_->spec.sliding_window, cap, impl_->max_context + engine::kMaxSpecWindow);
+}
+
+void DFlashDrafter::warmup_eager_draft_graphs(int32_t dummy_root_token) {
+  const int max_b = block_size();
+  if (max_b < 2) return;
+  const bool has_sel = has_candidate_selector();
+  const int n_vocab = tp2_impl_ ? tp2_impl_->target.shared_output_head_shard(0).n_vocab
+                                : impl_->target.shared_output_head().n_vocab;
+  const int32_t tok = std::clamp(dummy_root_token, 0, std::max(0, n_vocab - 1));
+  std::vector<int32_t> tmp_toks(static_cast<size_t>(max_b), 0);
+  DFlashProposal tmp_prop{};
+
+  const double saved_last = tp2_impl_ ? tp2_impl_->last_prop_ms : impl_->last_prop_ms;
+  const double saved_tot = tp2_impl_ ? tp2_impl_->total_ms : impl_->total_ms;
+  const uint64_t saved_calls = tp2_impl_ ? tp2_impl_->calls : impl_->calls;
+
+  for (int b : dflash2::kEagerDraftGraphBuckets) {
+    if (b < 2 || b > max_b) continue;
+    // Two passes per bucket: pass 1 primes `seen = 1`, pass 2 captures & instantiates the CUDA Graph.
+    for (int pass = 0; pass < 2; ++pass) {
+      propose_block(tok, b, tmp_toks.data(), nullptr, 0.0f, 0ULL, nullptr, nullptr,
+                    has_sel ? &tmp_prop : nullptr, 0);
+    }
+  }
+
+  if (tp2_impl_) {
+    tp2_impl_->last_prop_ms = saved_last;
+    tp2_impl_->total_ms = saved_tot;
+    tp2_impl_->calls = saved_calls;
+  } else {
+    impl_->last_prop_ms = saved_last;
+    impl_->total_ms = saved_tot;
+    impl_->calls = saved_calls;
+  }
 }
 
 }  // namespace axd::spec

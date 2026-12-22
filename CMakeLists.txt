@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(VXD_CUDA "Enable CUDA Volta sm_70 / Turing sm_75 / Ampere sm_80-86 GPU execution and FITQ-128 encoder" ON)
 option(VXD_WERROR "Treat compiler warnings as errors" OFF)
+option(VXD_PTXAS_AUDIT "Emit single-threaded -Xptxas=-v register/spill logs for zero-spill CI audit" OFF)
 
 if(DEFINED AXD_CUDA AND NOT DEFINED VXD_CUDA_EXPLICIT)
   set(VXD_CUDA "${AXD_CUDA}")
@@ -36,6 +37,9 @@ else()
   if(VXD_WERROR)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Werror>")
   endif()
+endif()
+if(VXD_PTXAS_AUDIT)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--threads;1;-Xptxas=-v>")
 endif()
 
 set(_VXD_BUILD_ID "0.1.3-sm70")
@@ -93,6 +97,7 @@ add_library(vxdhost STATIC
   src/kern/cpu_fitq_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
+  src/spec/batch_scheduler.cpp
   src/ref/dense_ref.cpp
   src/lora/lora_adapter.cpp
   src/vision/vision_image.cpp
@@ -157,3 +162,17 @@ else()
   target_link_libraries(vxd-host-tests PRIVATE vxdhost)
 endif()
 add_test(NAME vxd-host-tests COMMAND vxd-host-tests)
+
+add_executable(vxd-hyper-w3-policy-fixture tests/hyper_w3_policy_fixture.cpp)
+target_link_libraries(vxd-hyper-w3-policy-fixture PRIVATE vxdhost)
+add_test(NAME vxd-hyper-w3-policy-fixture COMMAND vxd-hyper-w3-policy-fixture)
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(
+    NAME vxd-ptxas-audit-selftest
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_ptxas_spills.py
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
+  )
+endif()
