@@ -4613,11 +4613,9 @@ void OpenAIServer::scheduler_loop() {
       int sum = 0;
       for (const auto& act : active) {
         if (act.finished) continue;
-        sum += compute_remaining_kv_blocks_needed(
-            target_.seq_len_slot(act.slot_id),
-            static_cast<int>(act.prompt_ids.size()),
-            act.max_tokens,
-            engine::kKvPageSize);
+        const int cur_s = target_.seq_len_slot(act.slot_id);
+        const int target_len = static_cast<int>(act.prompt_ids.size()) + act.max_tokens;
+        sum += target_.kv_pool_additional_blocks_needed(act.slot_id, cur_s, std::max(0, target_len - cur_s));
       }
       return sum;
     };
@@ -5027,10 +5025,7 @@ void OpenAIServer::scheduler_loop() {
                                .subspan(static_cast<size_t>(as.prefill_cursor), static_cast<size_t>(take));
       const auto chunk_mm = build_mm_spans_for_range(as.full_mm_spans, as.prefill_cursor, as.prefill_cursor + take);
       const int cur_seq = target_.seq_len_slot(as.slot_id);
-      const int cur_blks = (cur_seq + engine::kKvPageSize - 1) / engine::kKvPageSize;
-      const int end_blks = (cur_seq + take + engine::kKvPageSize - 1) / engine::kKvPageSize;
-      const int chunk_need =
-          std::max(0, end_blks - cur_blks) + ((cur_seq > 0 && (cur_seq % engine::kKvPageSize) != 0) ? 1 : 0);
+      const int chunk_need = target_.kv_pool_additional_blocks_needed(as.slot_id, cur_seq, take);
       if (!evict_idle_slots_for_blocks(chunk_need, -1, -1)) {
         bool other_decoding = false;
         for (const auto& o : active) {
@@ -5393,9 +5388,11 @@ void OpenAIServer::scheduler_loop() {
       return true;
     }
 
-    // Phase-2 exact post-attach verification: if actual attached_lcp < estimate (or small-prefix reset), re-verify budget!
-    const int actual_cand_need = compute_remaining_kv_blocks_needed(
-        static_cast<int>(attached_lcp), static_cast<int>(prompt_ids.size()), max_tokens, engine::kKvPageSize);
+    // Phase-2 exact post-attach verification: query actual PagedKvPool write requirement (exact CoW + new pages)!
+    const int post_rem_toks =
+        std::max(0, static_cast<int>(prompt_ids.size()) + max_tokens - static_cast<int>(attached_lcp));
+    const int actual_cand_need =
+        target_.kv_pool_additional_blocks_needed(best_slot, static_cast<int>(attached_lcp), post_rem_toks);
     if (!evict_idle_slots_for_blocks(active_reserved + actual_cand_need, best_slot, -1)) {
       if (!active.empty()) {
         target_.reset_kv_slot(best_slot);
@@ -5544,11 +5541,12 @@ void OpenAIServer::scheduler_loop() {
           if (dflash_drafter_) dflash_drafter_->reset_kv();
           if (companion_drafter_) companion_drafter_->reset_kv();
         }
-        // Evict LRU idle peer slots for the ENTIRE solo lifetime (prompt + full max_tokens, never capped at 64!)
+        // Evict LRU idle peer slots for the ENTIRE solo lifetime (exact PagedKvPool write requirement)!
+        const int solo_rem_toks =
+            std::max(0, static_cast<int>(prompt_ids.size()) + max_tokens - static_cast<int>(lcp));
         const int solo_need_blks = std::min(
             total_pool_blocks,
-            compute_remaining_kv_blocks_needed(
-                static_cast<int>(lcp), static_cast<int>(prompt_ids.size()), max_tokens, engine::kKvPageSize));
+            target_.kv_pool_additional_blocks_needed(0, static_cast<int>(lcp), solo_rem_toks));
         if (!evict_idle_slots_for_blocks(solo_need_blks, (lcp > 0) ? 0 : -1, -1)) {
           if (lcp > 0) {
             target_.reset_kv_slot(0);
@@ -5561,7 +5559,7 @@ void OpenAIServer::scheduler_loop() {
           }
           const int full_solo_blks = std::min(
               total_pool_blocks,
-              compute_remaining_kv_blocks_needed(0, static_cast<int>(prompt_ids.size()), max_tokens, engine::kKvPageSize));
+              target_.kv_pool_additional_blocks_needed(0, 0, static_cast<int>(prompt_ids.size()) + max_tokens));
           (void)evict_idle_slots_for_blocks(full_solo_blks, -1, -1);
         }
 
@@ -5834,11 +5832,8 @@ void OpenAIServer::scheduler_loop() {
     if (any_spec_slot) {
       int step_needed_blocks = 0;
       for (const auto& sp_item : slot_plans) {
-        const int k_len = static_cast<int>(sp_item.chain.size());
-        const int cur_blks = (sp_item.base_pos + engine::kKvPageSize - 1) / engine::kKvPageSize;
-        const int end_blks = (sp_item.base_pos + k_len + engine::kKvPageSize - 1) / engine::kKvPageSize;
-        step_needed_blocks +=
-            std::max(0, end_blks - cur_blks) + ((sp_item.base_pos > 0 && (sp_item.base_pos % engine::kKvPageSize) != 0) ? 1 : 0);
+        step_needed_blocks += target_.kv_pool_additional_blocks_needed(
+            sp_item.slot_id, sp_item.base_pos, static_cast<int>(sp_item.chain.size()));
       }
       if (!evict_idle_slots_for_blocks(step_needed_blocks, -1, -1)) {
         any_spec_slot = false;  // Not enough KV pages for speculative lookahead; fall back to guarded K=1 decode_batch.
@@ -6044,10 +6039,9 @@ void OpenAIServer::scheduler_loop() {
     int dec_needed_blocks = 0;
     std::vector<int> item_blk_need(static_cast<size_t>(B), 0);
     for (int bi = 0; bi < B; ++bi) {
-      const int cur_s = target_.seq_len_slot(batch_items[static_cast<size_t>(bi)].slot_id);
-      const int cur_b = (cur_s + engine::kKvPageSize - 1) / engine::kKvPageSize;
-      const int nxt_b = (cur_s + 1 + engine::kKvPageSize - 1) / engine::kKvPageSize;
-      const int need = std::max(0, nxt_b - cur_b) + ((cur_s > 0 && (cur_s % engine::kKvPageSize) != 0) ? 1 : 0);
+      const int sid = batch_items[static_cast<size_t>(bi)].slot_id;
+      const int cur_s = target_.seq_len_slot(sid);
+      const int need = target_.kv_pool_additional_blocks_needed(sid, cur_s, 1);
       item_blk_need[static_cast<size_t>(bi)] = need;
       dec_needed_blocks += need;
     }

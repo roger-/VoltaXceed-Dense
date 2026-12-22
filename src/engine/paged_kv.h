@@ -377,6 +377,31 @@ class PagedKvPool {
     return static_cast<int>(slot_blocks_[static_cast<size_t>(slot_id)].size());
   }
 
+  // Returns the EXACT number of physical blocks that `prepare_write_range(slot_id, start_pos, count)`
+  // will allocate (new logical pages + CoW clones for shared/finalized pages, and 0 for private writable pages).
+  int additional_blocks_needed_for_write(int slot_id, int start_pos, int count) const {
+    check_slot(slot_id);
+    if (count <= 0) return 0;
+    const int s0 = std::max(0, start_pos);
+    const int b0 = s0 >> kKvPageShift;
+    const int b1 = (s0 + count - 1) >> kKvPageShift;
+    const auto& sb = slot_blocks_[static_cast<size_t>(slot_id)];
+    const int cur_sz = static_cast<int>(sb.size());
+    int need = 0;
+    if (b1 >= cur_sz) {
+      need += (b1 + 1 - cur_sz);
+    }
+    const int check_hi = std::min(b1, cur_sz - 1);
+    for (int lb = b0; lb <= check_hi; ++lb) {
+      const int32_t pb = sb[static_cast<size_t>(lb)];
+      const auto& blk = blocks_[static_cast<size_t>(pb)];
+      if (blk.ref_count != 1 || blk.finalized) {
+        need += 1;
+      }
+    }
+    return need;
+  }
+
  private:
   struct PhysBlock {
     int ref_count = 0;

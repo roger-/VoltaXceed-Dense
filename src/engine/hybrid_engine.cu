@@ -2678,6 +2678,11 @@ KvPoolStats HybridDenseEngine::kv_pool_stats() const {
 int HybridDenseEngine::kv_pool_available_blocks() const {
   return tp2_impl_ ? tp2_impl_->kv_pool_available_blocks() : impl_->kv_pool.available_blocks();
 }
+int HybridDenseEngine::kv_pool_additional_blocks_needed(int slot_id, int start_pos, int count) const {
+  if (tp2_impl_) return tp2_impl_->kv_pool_additional_blocks_needed(slot_id, start_pos, count);
+  impl_->validate_slot_id(slot_id, "kv_pool_additional_blocks_needed");
+  return impl_->kv_pool.additional_blocks_needed_for_write(slot_id, start_pos, count);
+}
 const model::DenseModelSpec& HybridDenseEngine::spec() const { return tp2_impl_ ? tp2_impl_->spec() : impl_->spec; }
 const plan::SplitPlan& HybridDenseEngine::split_plan() const { return tp2_impl_ ? tp2_impl_->split_plan() : impl_->plan; }
 const EngineStats& HybridDenseEngine::stats() const { return tp2_impl_ ? tp2_impl_->stats() : impl_->stats; }

@@ -2671,6 +2671,10 @@ bool HybridDenseEngine::Tp2Impl::uses_int8_kv() const { return st->kv_int8; }
 int HybridDenseEngine::Tp2Impl::kv_format() const { return st->kv_fmt; }
 KvPoolStats HybridDenseEngine::Tp2Impl::kv_pool_stats() const { return st->kv_pool.stats(); }
 int HybridDenseEngine::Tp2Impl::kv_pool_available_blocks() const { return st->kv_pool.available_blocks(); }
+int HybridDenseEngine::Tp2Impl::kv_pool_additional_blocks_needed(int slot_id, int start_pos, int count) const {
+  st->validate_slot_id(slot_id, "kv_pool_additional_blocks_needed");
+  return st->kv_pool.additional_blocks_needed_for_write(slot_id, start_pos, count);
+}
 const model::DenseModelSpec& HybridDenseEngine::Tp2Impl::spec() const { return st->spec; }
 const plan::SplitPlan& HybridDenseEngine::Tp2Impl::split_plan() const { return st->plan; }
 const EngineStats& HybridDenseEngine::Tp2Impl::stats() const { return st->stats; }

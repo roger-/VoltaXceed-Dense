@@ -153,6 +153,7 @@ class HybridDenseEngine {
   int kv_format() const;        // 0 = FP16, 1 = INT8, 2 = Q4-FWHT
   KvPoolStats kv_pool_stats() const;
   int kv_pool_available_blocks() const;
+  int kv_pool_additional_blocks_needed(int slot_id, int start_pos, int count) const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;

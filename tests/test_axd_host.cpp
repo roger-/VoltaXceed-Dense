@@ -2518,6 +2518,50 @@ void test_pr3_review_regressions() {
       pool.commit_tokens(1, 2016 + t, std::span<const int32_t>(&tk, 1));
     }
     AXD_EXPECT(pool.slot_block_count(1) == 134, "Request 2 completes all 2016+128 tokens cleanly");
+
+    // 2c) Exact 100% pool fill: 2 x (2032 prompt + 16 gen) in 256-page pool (avail=0 on private partial pages!)
+    pool.reset_all();
+    AXD_EXPECT(pool.additional_blocks_needed_for_write(0, 0, 2048) == 128 &&
+                   pool.additional_blocks_needed_for_write(1, 0, 2048) == 128 &&
+                   axd::server::can_admit_with_kv_reservation(pool.available_blocks(), 128, 128),
+               "2 x (2032+16) requests reserve 128+128 == 256 pages and both are admitted");
+    pool.prepare_write_range(0, 0, 2032, cow);
+    pool.commit_tokens(0, 0, std::span<const int32_t>(p1.data(), 2032));
+    pool.prepare_write_range(1, 0, 2032, cow);
+    pool.commit_tokens(1, 0, std::span<const int32_t>(p2.data(), 2032));
+    AXD_EXPECT(pool.available_blocks() == 2, "After 2x 2032 prefill, 2 pages remain for each slot's final page");
+    AXD_EXPECT(pool.additional_blocks_needed_for_write(0, 2032, 1) == 1 &&
+                   pool.additional_blocks_needed_for_write(1, 2032, 1) == 1,
+               "First decode token crosses into page 127 requiring exactly 1 page per slot");
+    for (int t = 0; t < 16; ++t) {
+      const int pos = 2032 + t;
+      const int need0 = pool.additional_blocks_needed_for_write(0, pos, 1);
+      const int need1 = pool.additional_blocks_needed_for_write(1, pos, 1);
+      if (t == 0) {
+        AXD_EXPECT(need0 == 1 && need1 == 1 && (need0 + need1) <= pool.available_blocks(),
+                   "Step 0 needs 2 pages (2 available)");
+      } else {
+        AXD_EXPECT(pool.available_blocks() == 0 && need0 == 0 && need1 == 0,
+                   "Steps 1..15 into private partial page 127 require 0 additional pages even at avail==0");
+        if (t == 1) {
+          AXD_EXPECT(pool.additional_blocks_needed_for_write(0, pos, 4) == 0,
+                     "4-token speculative lookahead within private partial page requires 0 additional pages");
+        }
+      }
+      const int32_t tk0 = 4000 + t;
+      const int32_t tk1 = 5000 + t;
+      pool.prepare_write_range(0, pos, 1, cow);
+      pool.commit_tokens(0, pos, std::span<const int32_t>(&tk0, 1));
+      pool.prepare_write_range(1, pos, 1, cow);
+      pool.commit_tokens(1, pos, std::span<const int32_t>(&tk1, 1));
+    }
+    AXD_EXPECT(pool.slot_seq_len(0) == 2048 && pool.slot_seq_len(1) == 2048 && pool.available_blocks() == 0,
+               "Both slots finish all 16 generated tokens at 256/256 (100%) pool utilization with 0 errors");
+
+    // 2d) Mid-page CoW on a finalized page accurately reports need == 1:
+    pool.truncate_slot(0, 2033);  // Page 127 was finalized at seq_len=2048 -> writing at 2033 requires CoW!
+    AXD_EXPECT(pool.additional_blocks_needed_for_write(0, 2033, 1) == 1,
+               "Truncated finalized mid-page accurately reports 1 CoW block needed");
   }
 
   // 3) P1-3: Short-context SWA KV allocation formula parity between planner and engines
