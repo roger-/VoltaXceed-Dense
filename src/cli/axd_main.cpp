@@ -2029,16 +2029,34 @@ int cmd_run(int argc, char** argv) {
                 }
                 return lcp;
               };
-              int best_donor = -1;
-              int best_lcp = 0;
+              struct DonorCand {
+                int aligned_lcp = 0;
+                int raw_lcp = 0;
+                int donor = -1;
+              };
+              std::vector<DonorCand> donor_cands;
+              donor_cands.reserve(static_cast<size_t>(s));
               for (int d = 0; d < s; ++d) {
                 const int lcp_d = compute_donor_lcp(d);
-                if (lcp_d > best_lcp) {
-                  best_lcp = lcp_d;
-                  best_donor = d;
+                const int aligned = lcp_d & ~axd::engine::kKvPageMask;
+                if (aligned > 0) {
+                  donor_cands.push_back(DonorCand{aligned, lcp_d, d});
                 }
               }
-              shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, best_donor, best_lcp);
+              std::sort(donor_cands.begin(), donor_cands.end(), [](const DonorCand& a, const DonorCand& b) {
+                if (a.aligned_lcp != b.aligned_lcp) return a.aligned_lcp > b.aligned_lcp;
+                if (a.raw_lcp != b.raw_lcp) return a.raw_lcp > b.raw_lcp;
+                return a.donor < b.donor;
+              });
+              // Try donors in descending page-aligned LCP order so an expired SWA donor falls back
+              // to the next valid donor instead of forcing a full prefill / KV pool exhaustion!
+              for (const auto& cand : donor_cands) {
+                shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, cand.donor, cand.raw_lcp);
+                if (shared > 0) break;
+              }
+              if (shared == 0 && donor_cands.empty()) {
+                shared = target_eng.try_attach_shared_prefix_slot(s, p, p_tags, -1, 0);
+              }
               br.total_reused_toks += shared;
               if (shared > 0 && dflash_eng && s < df_max_slots) {
                 const int first_draft_pos = static_cast<int>(p.size());
