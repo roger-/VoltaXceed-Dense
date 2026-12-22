@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cli/bundle_hub.h"
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "engine/paged_kv.h"
@@ -20,6 +21,8 @@
 #include "ref/dense_ref.h"
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
+#include "server/protocol_adapters.h"
+#include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_drafter.h"
 #include "spec/json_grammar.h"
@@ -3477,6 +3480,780 @@ void test_pr6_review_regressions() {
   std::printf(" [PASS] PR #6 Review Regressions (TP=4 RS-AG Buffer, PCIe Flag Ring, DFlash TP=4 Auto-Topology)\n");
 }
 
+void write_min_gguf_for_test(
+    const std::filesystem::path& path,
+    const std::vector<std::pair<std::string, std::string>>& str_kvs,
+    const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {},
+    const std::vector<std::pair<std::string, std::vector<int32_t>>>& i32_arr_kvs = {},
+    const std::vector<std::pair<std::string, std::vector<std::string>>>& str_arr_kvs = {}) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  AXD_EXPECT(out.good(), "write_min_gguf_for_test: open file");
+  auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto put_i32 = [&](int32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+  auto put_str = [&](const std::string& s) {
+    put_u64(static_cast<uint64_t>(s.size()));
+    if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+  put_u32(0x46554747u);  // "GGUF"
+  put_u32(3u);           // version 3
+  put_u64(0ull);         // tensor_count = 0
+  put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size() + i32_arr_kvs.size() + str_arr_kvs.size()));
+  for (const auto& [k, v] : str_kvs) {
+    put_str(k);
+    put_u32(8u);  // GGUF_TYPE_STRING
+    put_str(v);
+  }
+  for (const auto& [k, v] : u32_kvs) {
+    put_str(k);
+    put_u32(4u);  // GGUF_TYPE_UINT32
+    put_u32(v);
+  }
+  for (const auto& [k, arr] : i32_arr_kvs) {
+    put_str(k);
+    put_u32(9u);  // GGUF_TYPE_ARRAY
+    put_u32(5u);  // GGUF_TYPE_INT32
+    put_u64(static_cast<uint64_t>(arr.size()));
+    for (int32_t v : arr) put_i32(v);
+  }
+  for (const auto& [k, arr] : str_arr_kvs) {
+    put_str(k);
+    put_u32(9u);  // GGUF_TYPE_ARRAY
+    put_u32(8u);  // GGUF_TYPE_STRING
+    put_u64(static_cast<uint64_t>(arr.size()));
+    for (const auto& s : arr) put_str(s);
+  }
+  out.flush();
+}
+
+void test_v020_usability_hub_protocols_and_webui() {
+  // 1) JsonWriter::raw helper
+  {
+    vx::JsonWriter jw;
+    jw.begin_object();
+    jw.key("nested").raw(R"({"a":1,"b":[true,null]})");
+    jw.key("ok").value(true);
+    jw.end_object();
+    const auto parsed = axd::server::JsonValue::parse(jw.str());
+    AXD_EXPECT(parsed.is_object() && parsed.find("nested") && parsed.find("nested")->is_object() &&
+                   parsed.find("nested")->find("a")->as_int64() == 1 && parsed.find("ok")->as_bool(),
+               "JsonWriter::raw embeds valid pre-serialized JSON cleanly");
+  }
+
+  // 2) default_vxd_cache_dir & parse_hf_spec
+  {
+    const auto cache_dir = axd::cli::default_vxd_cache_dir();
+    AXD_EXPECT(!cache_dir.empty(), "default_vxd_cache_dir returns non-empty path");
+
+    const auto s1 = axd::cli::parse_hf_spec("hf:wjsghk7664/Muse-30B-VTQ:T4");
+    AXD_EXPECT(s1.valid && s1.org == "wjsghk7664" && s1.repo == "Muse-30B-VTQ" && s1.filter == "T4",
+               "parse_hf_spec parses hf:org/repo:filter");
+    const auto s2 = axd::cli::parse_hf_spec("hf://org-1/repo_2.gguf-pack");
+    AXD_EXPECT(s2.valid && s2.org == "org-1" && s2.repo == "repo_2.gguf-pack" && s2.filter.empty(),
+               "parse_hf_spec parses hf://org/repo");
+    const auto s3 = axd::cli::parse_hf_spec("https://huggingface.co/OrgA/RepoB/tree/main");
+    AXD_EXPECT(s3.valid && s3.org == "OrgA" && s3.repo == "RepoB",
+               "parse_hf_spec parses huggingface.co URL");
+    const auto s4 = axd::cli::parse_hf_spec("OrgA/RepoB:VTQ_T3P5", /*allow_bare=*/true);
+    AXD_EXPECT(s4.valid && s4.org == "OrgA" && s4.repo == "RepoB" && s4.filter == "VTQ_T3P5",
+               "parse_hf_spec accepts bare org/repo:filter when allow_bare=true");
+    AXD_EXPECT(!axd::cli::parse_hf_spec("OrgA/RepoB", /*allow_bare=*/false).valid,
+               "parse_hf_spec rejects bare org/repo when allow_bare=false");
+    AXD_EXPECT(!axd::cli::parse_hf_spec("hf:../evil/repo").valid &&
+                   !axd::cli::parse_hf_spec("hf:-leading/repo").valid &&
+                   !axd::cli::parse_hf_spec("local/model.gguf", /*allow_bare=*/true).valid,
+               "parse_hf_spec rejects traversal, leading dash, and local .gguf files");
+  }
+
+  // 3) Synthetic GGUFv3 role classification, bundle discovery, config loader (JSON & TOML), SHA-256
+  {
+    const auto tmp_root = std::filesystem::temp_directory_path() / "vxd_usability_host_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    std::filesystem::create_directories(tmp_root / "bundle", ec);
+
+    const auto p_shard1 = tmp_root / "bundle" / "Muse-30B-VTQ_T4-00001-of-00002.gguf";
+    const auto p_shard2 = tmp_root / "bundle" / "Muse-30B-VTQ_T4-00002-of-00002.gguf";
+    const auto p_draft = tmp_root / "bundle" / "Muse-30B-DFlash-VTQ_T4.gguf";
+    const auto p_vision = tmp_root / "bundle" / "mmproj-Muse-30B-f16.gguf";
+    const auto p_lora = tmp_root / "bundle" / "adapter-lora-r16.gguf";
+
+    write_min_gguf_for_test(p_shard1, {{"general.architecture", "muse_glimmer"}, {"general.name", "Muse-30B"}},
+                            {{"muse_glimmer.block_count", 52u}, {"muse_glimmer.embedding_length", 6656u}});
+    write_min_gguf_for_test(p_shard2, {{"general.architecture", "muse_glimmer"}});
+    write_min_gguf_for_test(p_draft, {{"general.architecture", "dflash"}, {"general.name", "Muse-30B-DFlash"}},
+                            {{"dflash.block_count", 5u}, {"dflash.embedding_length", 6656u}},
+                            {{"dflash.target_layer_ids", {2, 12, 24, 36, 48}}});
+    write_min_gguf_for_test(p_vision, {{"general.architecture", "muse_glimmer_vision"}, {"clip.has_vision_encoder", "true"}},
+                            {{"muse_glimmer_vision.text_hidden_size", 6656u}});
+    write_min_gguf_for_test(p_lora, {{"general.type", "adapter"}, {"general.architecture", "muse_glimmer"}});
+
+    std::string arch, qhint;
+    AXD_EXPECT(axd::cli::classify_gguf_role(p_shard1, &arch, &qhint) == axd::cli::GgufRole::MainModel &&
+                   arch == "muse_glimmer" && qhint == "VTQ_T4",
+               "classify_gguf_role identifies MainModel + arch + VTQ quant hint");
+    AXD_EXPECT(axd::cli::classify_gguf_role(p_draft) == axd::cli::GgufRole::DFlashDrafter,
+               "classify_gguf_role identifies DFlashDrafter");
+    AXD_EXPECT(axd::cli::classify_gguf_role(p_vision) == axd::cli::GgufRole::VisionMmproj,
+               "classify_gguf_role identifies VisionMmproj");
+    AXD_EXPECT(axd::cli::classify_gguf_role(p_lora) == axd::cli::GgufRole::LoraAdapter,
+               "classify_gguf_role identifies LoraAdapter");
+
+    // Directory discovery groups split shards + picks drafter & vision:
+    const auto db_dir = axd::cli::discover_model_bundle(tmp_root / "bundle");
+    AXD_EXPECT(db_dir.main_path.filename() == p_shard1.filename() && db_dir.num_shards == 2 &&
+                   db_dir.drafter_path.filename() == p_draft.filename() &&
+                   db_dir.mmproj_path.filename() == p_vision.filename(),
+               "discover_model_bundle groups split shards and discovers sibling DFlash + Vision");
+
+    // Single-file discovery respects auto_drafter=false / auto_vision=false:
+    const auto db_no_extras = axd::cli::discover_model_bundle(
+        p_shard1, 0, "", /*auto_drafter=*/false, /*auto_vision=*/false);
+    AXD_EXPECT(db_no_extras.drafter_path.empty() && db_no_extras.mmproj_path.empty(),
+               "discover_model_bundle honors auto_drafter=false and auto_vision=false");
+
+    // Config loader: JSON & TOML ([vxd]/[serve]/[server] sections)
+    const auto p_json = tmp_root / "vxd.json";
+    {
+      std::ofstream out(p_json, std::ios::binary);
+      out << R"({"vxd":{"port":9090,"cors-origin":"*","ctx":"auto","no-vision":true}})";
+    }
+    const auto jkv = axd::cli::load_vxd_config_file(p_json);
+    AXD_EXPECT(jkv.at("port") == "9090" && jkv.at("cors_origin") == "*" &&
+                   jkv.at("ctx") == "auto" && jkv.at("no_vision") == "true",
+               "load_vxd_config_file parses JSON [vxd] section with normalized keys");
+
+    const auto p_toml = tmp_root / "vxd.toml";
+    {
+      std::ofstream out(p_toml, std::ios::binary);
+      out << "# comment\n[serve]\nhost = \"0.0.0.0\"\nport = 8123 # inline\n"
+             "tensor-split = \"75,25\"\nno-drafter = true\n";
+    }
+    const auto tkv = axd::cli::load_vxd_config_file(p_toml);
+    AXD_EXPECT(tkv.at("host") == "0.0.0.0" && tkv.at("port") == "8123" &&
+                   tkv.at("tensor_split") == "75,25" && tkv.at("no_drafter") == "true",
+               "load_vxd_config_file parses TOML [serve] section with comments and hyphen normalization");
+
+    // SHA-256 FIPS 180-4 test vector ("abc")
+    const auto p_abc = tmp_root / "abc.bin";
+    {
+      std::ofstream out(p_abc, std::ios::binary);
+      out.write("abc", 3);
+    }
+    AXD_EXPECT(axd::cli::sha256_file_hex(p_abc) ==
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "sha256_file_hex matches FIPS 180-4 vector for 'abc'");
+
+    std::filesystem::remove_all(tmp_root, ec);
+  }
+
+  // 4) Strict flag parsers (`--ctx`, `--tensor-split` with `,` and `:`, Levenshtein typo suggestions)
+  {
+    bool is_auto = false;
+    AXD_EXPECT(axd::cli::parse_ctx_flag("auto", "--ctx", is_auto) == 32768 && is_auto,
+               "parse_ctx_flag('auto') returns 32768 and sets out_auto=true");
+    AXD_EXPECT(axd::cli::parse_ctx_flag("128", "--ctx", is_auto) == 128 && !is_auto,
+               "parse_ctx_flag('128') accepts minimum valid context 128");
+    AXD_EXPECT(axd::cli::parse_ctx_flag("16384", "--ctx", is_auto) == 16384 && !is_auto,
+               "parse_ctx_flag('16384') returns 16384 with out_auto=false");
+    bool bad_ctx = false;
+    try { (void)axd::cli::parse_ctx_flag("64", "--ctx", is_auto); } catch (const std::exception&) { bad_ctx = true; }
+    AXD_EXPECT(bad_ctx, "parse_ctx_flag rejects < 128");
+
+    bool ts_auto = false;
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("auto", ts_auto).empty() && ts_auto,
+               "parse_tensor_split_flag('auto') returns empty with out_auto=true");
+    const auto ts_comma = axd::cli::parse_tensor_split_flag("75,25", ts_auto);
+    AXD_EXPECT(!ts_auto && ts_comma.size() == 2 && std::abs(ts_comma[0] - 75.0f) < 1e-4f &&
+                   std::abs(ts_comma[1] - 25.0f) < 1e-4f,
+               "parse_tensor_split_flag accepts comma delimiter '75,25'");
+    const auto ts_colon = axd::cli::parse_tensor_split_flag("67:33", ts_auto);
+    AXD_EXPECT(!ts_auto && ts_colon.size() == 2 && std::abs(ts_colon[0] - 67.0f) < 1e-4f &&
+                   std::abs(ts_colon[1] - 33.0f) < 1e-4f,
+               "parse_tensor_split_flag accepts colon delimiter '67:33'");
+    bool bad_ts = false;
+    try { (void)axd::cli::parse_tensor_split_flag("75,0", ts_auto); } catch (const std::exception&) { bad_ts = true; }
+    AXD_EXPECT(bad_ts, "parse_tensor_split_flag rejects non-positive weight");
+
+    const std::vector<std::string_view> known = {"--model", "--tensor-split", "--cors-origin", "--models-dir"};
+    AXD_EXPECT(axd::cli::suggest_closest_flag("--modle", known) == "--model" &&
+                   axd::cli::suggest_closest_flag("--tensor-splt", known) == "--tensor-split" &&
+                   axd::cli::suggest_closest_flag("--completely-unrelated-xyz", known).empty(),
+               "suggest_closest_flag finds close Levenshtein matches and ignores distant strings");
+  }
+
+  // 5) Planner: recommend_auto_context_length & asymmetric tp_rank_share
+  {
+    const auto mspec = axd::model::make_preset_spec(
+        "gemma4-12b",
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+    const auto v100_16 = axd::plan::make_preset_card("v100-16g");
+    const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+    axd::plan::PlanOptions po;
+    po.drafter_vram_bytes = 0;
+    const int ctx_16 = axd::plan::recommend_auto_context_length(mspec, v100_16, po, {}, 32768);
+    const int ctx_32 = axd::plan::recommend_auto_context_length(mspec, v100_32, po, {}, 32768);
+    AXD_EXPECT(ctx_16 >= 4096 && ctx_32 >= ctx_16 && ctx_32 <= 32768,
+               "recommend_auto_context_length scales cleanly from V100 16GB to V100 32GB");
+
+    axd::plan::PlanOptions po_sym = po;
+    po_sym.tp_world = 2;
+    po_sym.tp_rank_share = 0.0;
+    axd::plan::PlanOptions po_asym = po_sym;
+    po_asym.tp_rank_share = 0.75;
+    const auto sp_sym = axd::plan::build_split_plan(mspec, v100_16, po_sym);
+    const auto sp_asym = axd::plan::build_split_plan(mspec, v100_16, po_asym);
+    AXD_EXPECT(sp_asym.static_ffn_vram_bytes > sp_sym.static_ffn_vram_bytes,
+               "tp_rank_share=0.75 accounts for heavier rank VRAM weight allocation vs symmetric 0.50");
+  }
+
+  // 6) Server auth (`x-api-key`) & 3-arg CORS & exempt endpoints
+  {
+    AXD_EXPECT(axd::server::verify_x_api_key_auth("secret123", "POST", "/v1/messages", "secret123") &&
+                   !axd::server::verify_x_api_key_auth("secret123", "POST", "/v1/messages", "wrong") &&
+                   axd::server::verify_x_api_key_auth("secret123", "GET", "/ui", "") &&
+                   axd::server::verify_x_api_key_auth("secret123", "GET", "/api/version", "") &&
+                   axd::server::verify_x_api_key_auth("secret123", "HEAD", "/v1/health", ""),
+               "verify_x_api_key_auth validates Anthropic x-api-key and exempts /ui, /api/version, /v1/health");
+    AXD_EXPECT(axd::server::resolve_cors_origin("https://app.example.com", false, "*") == "*" &&
+                   axd::server::resolve_cors_origin("https://app.example.com", false, "https://trusted.io") == "https://trusted.io" &&
+                   axd::server::resolve_cors_origin("https://evil.com", false, "").empty(),
+               "3-arg resolve_cors_origin respects explicit --cors-origin override and falls back cleanly");
+  }
+
+  // 7) Anthropic Messages API (`/v1/messages` parse, format, SSE)
+  {
+    const auto body = axd::server::JsonValue::parse(R"({
+      "model": "muse-30b",
+      "max_tokens": 256,
+      "system": "Be concise.",
+      "thinking": {"type": "enabled", "budget_tokens": 1024},
+      "tools": [{"name": "get_weather", "description": "Fetch weather", "input_schema": {"type": "object"}}],
+      "tool_choice": {"type": "tool", "name": "get_weather"},
+      "messages": [
+        {"role": "user", "content": "Weather in Seoul?"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "get_weather", "input": {"city": "Seoul"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "Sunny 22C"}]}
+      ]
+    })");
+    axd::server::CanonicalChatInput in;
+    std::string err;
+    AXD_EXPECT(axd::server::parse_anthropic_messages_request(body, 4096, in, err),
+               "parse_anthropic_messages_request parses system, tools, tool_choice, tool_use/tool_result, thinking");
+    AXD_EXPECT(in.requested_model == "muse-30b" && in.max_tokens == 256 &&
+                   in.tools.size() == 1 && in.tools[0].name == "get_weather" &&
+                   in.tool_choice == axd::server::ToolChoiceMode::Specific &&
+                   in.forced_tool_name == "get_weather" &&
+                   in.has_explicit_thinking && in.explicit_thinking &&
+                   in.messages.size() == 4 && in.messages[0].role == "system" &&
+                   in.messages[3].role == "tool",
+               "parse_anthropic_messages_request maps fields accurately");
+
+    axd::server::CanonicalChatOutcome o;
+    o.id = "msg_123";
+    o.model = "muse-30b";
+    o.reasoning = "checking weather";
+    o.content = "It is sunny.";
+    o.tool_calls.push_back({"call_1", "get_weather", R"({"city":"Seoul"})"});
+    o.stop_reason = "tool_calls";
+    o.prompt_tokens = 20;
+    o.cached_prompt_tokens = 8;
+    o.completion_tokens = 12;
+    const auto resp_j = axd::server::JsonValue::parse(axd::server::format_anthropic_message_response(o));
+    AXD_EXPECT(resp_j.find("type")->as_string() == "message" &&
+                   resp_j.find("stop_reason")->as_string() == "tool_use" &&
+                   resp_j.find("content")->arr.size() == 3,
+               "format_anthropic_message_response emits thinking, text, and tool_use blocks");
+
+    axd::server::AnthropicSseFormatter sse("msg_123", "muse-30b", 20, 8);
+    const std::string s_all = sse.emit_start() + sse.emit_thinking_delta("hmm") +
+                              sse.emit_text_delta("hi") + sse.emit_tool_call(o.tool_calls[0]) +
+                              sse.emit_finish("tool_calls", 12);
+    AXD_EXPECT(s_all.find("event: message_start") != std::string::npos &&
+                   s_all.find("thinking_delta") != std::string::npos &&
+                   s_all.find("text_delta") != std::string::npos &&
+                   s_all.find("input_json_delta") != std::string::npos &&
+                   s_all.find("event: message_stop") != std::string::npos,
+               "AnthropicSseFormatter emits complete SSE lifecycle");
+  }
+
+  // 8) OpenAI Responses API (`/v1/responses` + ResponseStateStore chaining, erase, LRU bound)
+  {
+    axd::server::ResponseStateStore store;
+    axd::server::StoredResponseRecord r1;
+    r1.response_id = "resp_1";
+    r1.model = "muse-30b";
+    r1.conversation.push_back({"user", "Hello", "", {}});
+    r1.conversation.push_back({"assistant", "Hi there!", "", {}});
+    r1.response_json = R"({"id":"resp_1"})";
+    store.put(r1);
+
+    const auto body2 = axd::server::JsonValue::parse(R"({
+      "model": "muse-30b",
+      "previous_response_id": "resp_1",
+      "input": "Follow up question",
+      "max_output_tokens": 128,
+      "stream": true
+    })");
+    axd::server::CanonicalChatInput in2;
+    int http_code = 0;
+    std::string err2;
+    AXD_EXPECT(axd::server::parse_openai_responses_request(body2, store, 4096, in2, http_code, err2) &&
+                   in2.messages.size() == 3 && in2.messages[0].content == "Hello" &&
+                   in2.messages[1].content == "Hi there!" && in2.messages[2].content == "Follow up question" &&
+                   in2.max_tokens == 128 && in2.stream,
+               "parse_openai_responses_request chains previous_response_id conversation");
+
+    // Erase removes cleanly and subsequent lookup fails with 404:
+    AXD_EXPECT(store.erase("resp_1") && !store.erase("resp_1"),
+               "ResponseStateStore::erase returns true once then false");
+    axd::server::CanonicalChatInput in_missing;
+    AXD_EXPECT(!axd::server::parse_openai_responses_request(body2, store, 4096, in_missing, http_code, err2) &&
+                   http_code == 404,
+               "Deleted previous_response_id yields 404");
+
+    // Bounded LRU eviction above kMaxEntries:
+    for (size_t i = 0; i < axd::server::ResponseStateStore::kMaxEntries + 10; ++i) {
+      axd::server::StoredResponseRecord rec;
+      rec.response_id = "r_" + std::to_string(i);
+      rec.response_json = "{}";
+      store.put(std::move(rec));
+    }
+    axd::server::StoredResponseRecord tmp_rec;
+    AXD_EXPECT(!store.get("r_0", tmp_rec) &&
+                   store.get("r_" + std::to_string(axd::server::ResponseStateStore::kMaxEntries + 9), tmp_rec),
+               "ResponseStateStore enforces bounded kMaxEntries FIFO/LRU eviction");
+
+    axd::server::CanonicalChatOutcome ro;
+    ro.id = "resp_2";
+    ro.model = "muse-30b";
+    ro.created_unix = 1700000000;
+    ro.reasoning = "plan";
+    ro.content = "done";
+    ro.stop_reason = "stop";
+    ro.prompt_tokens = 10;
+    ro.completion_tokens = 5;
+    const auto rjson = axd::server::JsonValue::parse(axd::server::format_openai_response_object(ro));
+    AXD_EXPECT(rjson.find("object")->as_string() == "response" &&
+                   rjson.find("status")->as_string() == "completed" &&
+                   rjson.find("output_text")->as_string() == "done",
+               "format_openai_response_object emits valid response JSON");
+
+    axd::server::ResponsesSseFormatter rsse("resp_2", "muse-30b", 1700000000);
+    const std::string rs = rsse.emit_start() + rsse.emit_reasoning_delta("plan") +
+                           rsse.emit_text_delta("done") + rsse.emit_completed(ro);
+    AXD_EXPECT(rs.find("response.created") != std::string::npos &&
+                   rs.find("response.output_text.delta") != std::string::npos &&
+                   rs.find("response.completed") != std::string::npos,
+               "ResponsesSseFormatter emits Responses SSE lifecycle");
+  }
+
+  // 9) Ollama Compatibility API (`/api/chat`, `/api/generate`, `/api/tags`, `/api/ps`, `/api/show`)
+  {
+    const auto chat_body = axd::server::JsonValue::parse(R"({
+      "model": "muse-30b",
+      "messages": [{"role": "user", "content": "Hi"}],
+      "options": {"num_predict": 64, "temperature": 0.5, "repeat_penalty": 1.1},
+      "format": "json",
+      "think": true
+    })");
+    axd::server::CanonicalChatInput oin;
+    std::string oerr;
+    AXD_EXPECT(axd::server::parse_ollama_chat_request(chat_body, 4096, oin, oerr) &&
+                   oin.stream && oin.max_tokens == 64 && std::abs(oin.temperature - 0.5f) < 1e-4f &&
+                   std::abs(oin.repetition_penalty - 1.1f) < 1e-4f &&
+                   !oin.response_schema_json.empty() && oin.has_explicit_thinking && oin.explicit_thinking,
+               "parse_ollama_chat_request defaults stream=true and parses options, format, think");
+
+    const auto gen_body = axd::server::JsonValue::parse(R"({"model":"muse-30b","prompt":"Hello","stream":false})");
+    axd::server::CanonicalChatInput gin;
+    AXD_EXPECT(axd::server::parse_ollama_generate_request(gen_body, 4096, gin, oerr) &&
+                   !gin.stream && gin.messages.size() == 1 && gin.messages[0].content == "Hello",
+               "parse_ollama_generate_request parses prompt & stream=false");
+
+    const std::string c_nd = axd::server::format_ollama_chat_chunk_ndjson("muse-30b", "hi", "", {}, false);
+    const std::string g_nd = axd::server::format_ollama_generate_chunk_ndjson("muse-30b", "hi", "", true);
+    AXD_EXPECT(!c_nd.empty() && c_nd.back() == '\n' && c_nd.find(R"("done":false)") != std::string::npos &&
+                   !g_nd.empty() && g_nd.back() == '\n' && g_nd.find(R"("done":true)") != std::string::npos,
+               "Ollama chat/generate NDJSON formatters emit newline-delimited JSON");
+
+    axd::server::ModelCatalogInfo cat_item;
+    cat_item.id = "muse-30b";
+    cat_item.family = "muse_glimmer";
+    cat_item.quant = "";  // empty -> must default to "VTQ"
+    cat_item.size_bytes = 16ull << 30;
+    cat_item.vram_bytes = 14ull << 30;
+    cat_item.context_length = 16384;
+    cat_item.loaded = true;
+    const std::string tags = axd::server::format_ollama_tags_json({cat_item});
+    const std::string ps = axd::server::format_ollama_ps_json({cat_item});
+    const std::string show = axd::server::format_ollama_show_json(cat_item);
+    AXD_EXPECT(tags.find(R"("quantization_level":"VTQ")") != std::string::npos &&
+                   ps.find(R"("size_vram":)") != std::string::npos &&
+                   show.find(R"("quantization_level":"VTQ")") != std::string::npos,
+               "Ollama tags/ps/show use 'VTQ' default quantization fallback and emit valid JSON");
+  }
+
+  // 10) Zero-CDN Bilingual KO/EN WebUI HTML
+  {
+    const std::string_view html = axd::server::webui_playground_html();
+    AXD_EXPECT(html == axd::server::playground_html_view() &&
+                   html.find("VoltaXceed-Dense WebUI") != std::string_view::npos &&
+                   html.find("vxd_lang") != std::string_view::npos &&
+                   html.find("/v1/models/load") != std::string_view::npos &&
+                   html.find("/slots") != std::string_view::npos &&
+                   html.find("http://cdn") == std::string_view::npos &&
+                   html.find("https://cdn") == std::string_view::npos &&
+                   html.find("let editingState = null;") != std::string_view::npos &&
+                   html.find("id=\"editBanner\"") != std::string_view::npos &&
+                   html.find("showEditMode(") != std::string_view::npos &&
+                   html.find("clearEditMode(") != std::string_view::npos &&
+                   html.find("storageFull") != std::string_view::npos &&
+                   html.find(".slice(0, 40)") == std::string_view::npos,
+               "webui_playground_html is zero-CDN, KO/EN bilingual, non-destructive edit, storage-full banner");
+  }
+
+  // 11) Codex R1-R12 Hardening Regressions: Pull Integrity, Atomic Commit, Split/Mixed Discovery, `rm` Disambiguation,
+  //     Responses `fc_` Seq Alignment, Ollama Tool Name Resolution, and TP=2 Asymmetric Planner
+  {
+    namespace fs = std::filesystem;
+    const auto r12_root = fs::temp_directory_path() / "vxd_codex_r12_host_test";
+    std::error_code ec;
+    fs::remove_all(r12_root, ec);
+    fs::create_directories(r12_root, ec);
+
+    // 11a) Split shard expansion & completeness validation (keeps `(base_stem, shard_total)` groups independent)
+    {
+      const std::vector<std::string> repo_files = {
+          "m-00001-of-00002.gguf", "m-00002-of-00002.gguf",
+          "m-00001-of-00003.gguf", "m-00002-of-00003.gguf",
+          "extra.gguf"};
+      const auto exp2 = axd::cli::expand_and_validate_split_selection(repo_files, {"m-00001-of-00002.gguf"});
+      AXD_EXPECT(exp2.size() == 2 && exp2[0] == "m-00001-of-00002.gguf" && exp2[1] == "m-00002-of-00002.gguf",
+                 "expand_and_validate_split_selection expands complete 2-shard group without touching 3-shard group");
+      bool threw_inc = false;
+      try {
+        (void)axd::cli::expand_and_validate_split_selection(repo_files, {"m-00001-of-00003.gguf"});
+      } catch (const std::exception&) {
+        threw_inc = true;
+      }
+      AXD_EXPECT(threw_inc, "expand_and_validate_split_selection rejects incomplete 3-shard group missing shard 3/3");
+    }
+
+    // 11b) SHA provenance conflict & verifiable pull identity enforcement
+    {
+      const std::string sha_a(64, 'a');
+      const std::string sha_b(64, 'b');
+      AXD_EXPECT(axd::cli::resolve_verified_expected_sha(sha_a, sha_a, true, "m.gguf") == sha_a &&
+                     axd::cli::resolve_verified_expected_sha("", sha_b, true, "m.gguf") == sha_b &&
+                     axd::cli::resolve_verified_expected_sha(sha_a, sha_b, false, "m.gguf").empty(),
+                 "resolve_verified_expected_sha resolves LFS OID / SHA256SUMS agreement and respects verify=false");
+      bool conflict_threw = false;
+      try {
+        (void)axd::cli::resolve_verified_expected_sha(sha_a, sha_b, true, "m.gguf");
+      } catch (const std::exception&) {
+        conflict_threw = true;
+      }
+      AXD_EXPECT(conflict_threw, "resolve_verified_expected_sha throws on SHA256SUMS vs LFS OID conflict");
+
+      axd::cli::require_verifiable_pull_identity(sha_a, "", "m.gguf");
+      axd::cli::require_verifiable_pull_identity("", "abc123|oid|1024", "m.gguf");
+      bool unverified_threw = false;
+      try {
+        axd::cli::require_verifiable_pull_identity("", "", "m.gguf");
+      } catch (const std::exception&) {
+        unverified_threw = true;
+      }
+      AXD_EXPECT(unverified_threw, "require_verifiable_pull_identity rejects missing SHA-256 and missing provenance");
+    }
+
+    // 11c) Atomic multi-file commit + `.vxd_rev` invalidation + rollback on failure
+    {
+      const auto commit_dir = r12_root / "commit";
+      fs::create_directories(commit_dir, ec);
+      auto write_txt = [](const fs::path& p, std::string_view s) {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      auto read_txt = [](const fs::path& p) {
+        std::ifstream i(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+      };
+      const auto dst1 = commit_dir / "s1.gguf";
+      const auto dst2 = commit_dir / "s2.gguf";
+      const auto rev1 = commit_dir / "s1.gguf.vxd_rev";
+      const auto tmp1 = commit_dir / "s1.gguf.vxd_dl";
+      const auto tmp2 = commit_dir / "s2.gguf.vxd_dl";
+      write_txt(dst1, "old1");
+      write_txt(dst2, "old2");
+      write_txt(rev1, "old_rev");
+      write_txt(tmp1, "new1");
+      write_txt(tmp2, "new2");
+
+      axd::cli::commit_staged_files_atomic({{tmp1, dst1}, {tmp2, dst2}}, {rev1});
+      AXD_EXPECT(read_txt(dst1) == "new1" && read_txt(dst2) == "new2" && !fs::exists(rev1, ec),
+                 "commit_staged_files_atomic atomically commits shards and invalidates obsolete .vxd_rev");
+
+      // Rollback verification when a staged file is missing:
+      write_txt(tmp1, "newer1");
+      write_txt(rev1, "keep_rev");
+      bool rb_threw = false;
+      try {
+        axd::cli::commit_staged_files_atomic({{tmp1, dst1}, {commit_dir / "missing.vxd_dl", dst2}}, {rev1});
+      } catch (const std::exception&) {
+        rb_threw = true;
+      }
+      AXD_EXPECT(rb_threw && read_txt(dst1) == "new1" && read_txt(dst2) == "new2" && read_txt(rev1) == "keep_rev",
+                 "commit_staged_files_atomic preserves original targets and .vxd_rev when pre-commit fails");
+    }
+
+    // 11d) Staged `.vxd_dl` role check (merged LoRA filename vs true GGUF adapter header)
+    {
+      const auto merged_dl = r12_root / "Muse-30B-lora-merged.gguf.vxd_dl";
+      write_min_gguf_for_test(merged_dl, {{"general.architecture", "muse_glimmer"}},
+                              {{"muse_glimmer.block_count", 52u}});
+      AXD_EXPECT(axd::cli::classify_gguf_role(merged_dl) == axd::cli::GgufRole::MainModel,
+                 "classify_gguf_role strips .vxd_dl and classifies merged-LoRA main model by GGUF header");
+    }
+
+    // 11e) Mixed-dir companion compatibility + incomplete split ignore + exact split filter
+    {
+      const auto mix_dir = r12_root / "mixed";
+      fs::create_directories(mix_dir, ec);
+      const auto g4_m = mix_dir / "Gemma4-31B-VTQ_T4.gguf";
+      const auto llama_m = mix_dir / "Llama3-8B-VTQ_T4.gguf";
+      const auto g4_df = mix_dir / "Gemma4-DFlash-VTQ_T4.gguf";
+      const auto muse_vis = mix_dir / "mmproj-Muse-30B-f16.gguf";
+      const auto inc_s1 = mix_dir / "Broken-00001-of-00002.gguf";
+      const auto sp_s1 = mix_dir / "Tiny-Q4-00001-of-00002.gguf";
+      const auto sp_s2 = mix_dir / "Tiny-Q4-00002-of-00002.gguf";
+      const auto sp_big = mix_dir / "Tiny-Q4_K_M.gguf";
+
+      write_min_gguf_for_test(g4_m, {{"general.architecture", "gemma4"}},
+                              {{"gemma4.block_count", 42u}, {"gemma4.embedding_length", 5376u}});
+      write_min_gguf_for_test(llama_m, {{"general.architecture", "llama"}},
+                              {{"llama.block_count", 32u}, {"llama.embedding_length", 4096u}});
+      write_min_gguf_for_test(g4_df, {{"general.architecture", "dflash"}, {"general.name", "Gemma4-DFlash"}},
+                              {{"dflash.block_count", 5u}, {"dflash.embedding_length", 5376u}},
+                              {{"dflash.target_layer_ids", {2, 10, 20, 30, 40}}});
+      write_min_gguf_for_test(muse_vis, {{"general.architecture", "muse_glimmer_vision"}},
+                              {{"muse_glimmer_vision.text_hidden_size", 6656u}});
+      write_min_gguf_for_test(inc_s1, {{"general.architecture", "llama"}}, {{"llama.block_count", 8u}});
+      write_min_gguf_for_test(sp_s1, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 16u}});
+      write_min_gguf_for_test(sp_s2, {{"general.architecture", "qwen3"}});
+      write_min_gguf_for_test(sp_big, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 16u}});
+
+      const auto b_g4 = axd::cli::discover_model_bundle(g4_m);
+      const auto b_ll = axd::cli::discover_model_bundle(llama_m);
+      AXD_EXPECT(b_g4.drafter_path.filename() == g4_df.filename() && b_g4.mmproj_path.empty(),
+                 "Mixed dir pairs Gemma4 with Gemma4 DFlash and rejects incompatible Muse vision mmproj");
+      AXD_EXPECT(b_ll.drafter_path.empty() && b_ll.mmproj_path.empty(),
+                 "Mixed dir attaches neither Gemma4 DFlash nor Muse Vision to Llama3");
+
+      const auto all_mix = axd::cli::discover_all_models_in_dirs({mix_dir});
+      bool saw_broken = false;
+      for (const auto& b : all_mix) {
+        if (b.id.find("Broken") != std::string::npos) saw_broken = true;
+      }
+      AXD_EXPECT(!saw_broken, "discover_all_models_in_dirs ignores incomplete local split GGUF sets");
+
+      const auto b_exact_split = axd::cli::discover_model_bundle(mix_dir, 0, "Tiny-Q4-00001-of-00002.gguf");
+      AXD_EXPECT(b_exact_split.main_path.filename() == sp_s1.filename() && b_exact_split.num_shards == 2,
+                 "Exact split filter selects exact split set rather than larger single Tiny-Q4_K_M.gguf");
+    }
+
+    // 11f) Two-pass `list`/`rm` disambiguation, repo-conflict guard, trailing slash & CI collision safety
+    {
+      const auto cache_dir = r12_root / "cache";
+      fs::create_directories(cache_dir / "org__demo", ec);
+      fs::create_directories(cache_dir / "org__m", ec);
+      fs::create_directories(cache_dir / "org", ec);
+      fs::create_directories(cache_dir / "dirA", ec);
+      fs::create_directories(cache_dir / "dirB", ec);
+
+      write_min_gguf_for_test(cache_dir / "org__demo.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "org__demo" / "inside.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "org__m" / "x.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "org" / "m.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "dirA" / "Gemma4.gguf", {{"general.architecture", "gemma4"}}, {{"gemma4.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "dirB" / "gemma4.gguf", {{"general.architecture", "gemma4"}}, {{"gemma4.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "s-00001-of-00002.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "s-00002-of-00002.gguf", {{"general.architecture", "qwen3"}});
+      write_min_gguf_for_test(cache_dir / "s-00001-of-00003.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(cache_dir / "s-00002-of-00003.gguf", {{"general.architecture", "qwen3"}});
+      write_min_gguf_for_test(cache_dir / "s-00003-of-00003.gguf", {{"general.architecture", "qwen3"}});
+
+      // Repo-vs-model conflict guard on `org__demo` and `org/m`:
+      bool repo_conf = false;
+      try { (void)axd::cli::remove_cached_bundle("org__demo", cache_dir); } catch (const std::exception&) { repo_conf = true; }
+      AXD_EXPECT(repo_conf && fs::exists(cache_dir / "org__demo" / "inside.gguf", ec),
+                 "rm('org__demo') refuses repo deletion when colliding root model 'org__demo.gguf' exists");
+
+      bool slash_conf = false;
+      try { (void)axd::cli::remove_cached_bundle("org/m", cache_dir); } catch (const std::exception&) { slash_conf = true; }
+      AXD_EXPECT(slash_conf && fs::exists(cache_dir / "org__m" / "x.gguf", ec),
+                 "rm('org/m') refuses deletion when both repo 'org__m' and model 'org/m' exist");
+
+      // Case-insensitive ambiguity across subdirs:
+      bool ci_amb = false;
+      try { (void)axd::cli::remove_cached_bundle("GEMMA4", cache_dir); } catch (const std::exception&) { ci_amb = true; }
+      AXD_EXPECT(ci_amb, "rm('GEMMA4') rejects ambiguous case-insensitive match across dirA/Gemma4 & dirB/gemma4");
+
+      // Qualified removal with trailing slash on cache_dir removes ONLY the targeted subdir model:
+      const fs::path cache_with_slash = vx::platform::utf8_path(vx::platform::path_to_utf8(cache_dir) + "/");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("dirB/gemma4", cache_with_slash) &&
+                     !fs::exists(cache_dir / "dirB" / "gemma4.gguf", ec) &&
+                     fs::exists(cache_dir / "dirA" / "Gemma4.gguf", ec),
+                 "Qualified rm('dirB/gemma4') with trailing-slash cache_dir removes only dirB/gemma4");
+
+      // Invariant shard-1 stem ID removes ONLY the 2-shard set while keeping the 3-shard set intact:
+      AXD_EXPECT(axd::cli::remove_cached_bundle("s-00001-of-00002", cache_dir) &&
+                     !fs::exists(cache_dir / "s-00001-of-00002.gguf", ec) &&
+                     !fs::exists(cache_dir / "s-00002-of-00002.gguf", ec) &&
+                     fs::exists(cache_dir / "s-00001-of-00003.gguf", ec) &&
+                     fs::exists(cache_dir / "s-00003-of-00003.gguf", ec),
+                 "rm('s-00001-of-00002') removes only 2-shard set without harming coexisting 3-shard set");
+
+      // Explicit `hf:` prefix unambiguously removes the repo directory:
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", cache_dir) &&
+                     !fs::exists(cache_dir / "org__demo", ec) &&
+                     fs::exists(cache_dir / "org__demo.gguf", ec),
+                 "rm('hf:org/demo') unambiguously removes repo dir while preserving root org__demo.gguf");
+
+      // Windows-CI-safe symlink canonicalization test:
+      const auto sym_link = r12_root / "cache_link";
+      std::error_code sym_ec;
+      fs::create_directory_symlink(cache_dir, sym_link, sym_ec);
+      if (!sym_ec) {
+        const auto listed_via_sym = axd::cli::list_cached_bundles(sym_link);
+        AXD_EXPECT(!listed_via_sym.empty(), "list_cached_bundles resolves symlinked cache_dir cleanly");
+        fs::remove(sym_link, sym_ec);
+      }
+
+#if !defined(_WIN32)
+      // Linux case-sensitive extension disambiguation (`dup.gguf` vs `dup.GGUF`):
+      const auto dup_sub = cache_dir / "dup_repo";
+      fs::create_directories(dup_sub, ec);
+      write_min_gguf_for_test(dup_sub / "dup.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      write_min_gguf_for_test(dup_sub / "dup.GGUF", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+      const auto dup_list = axd::cli::discover_all_models_in_dirs({cache_dir});
+      bool saw_lo = false, saw_hi = false;
+      for (const auto& b : dup_list) {
+        if (b.id == "dup_repo/dup.gguf") saw_lo = true;
+        if (b.id == "dup_repo/dup.GGUF") saw_hi = true;
+      }
+      AXD_EXPECT(saw_lo && saw_hi, "Case-sensitive subdir singles receive <dir>/<filename> IDs");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("dup_repo/dup.GGUF", cache_dir) &&
+                     !fs::exists(dup_sub / "dup.GGUF", ec) &&
+                     fs::exists(dup_sub / "dup.gguf", ec),
+                 "rm('dup_repo/dup.GGUF') removes only uppercase sibling on case-sensitive FS");
+#endif
+    }
+
+    // 11g) ResponsesSseFormatter `fc_<resp_id>_<tc_seq>` matches `format_openai_response_object()`
+    {
+      axd::server::CanonicalChatOutcome ro;
+      ro.id = "resp_tc";
+      ro.model = "muse-30b";
+      ro.created_unix = 1700000000;
+      ro.reasoning = "think";
+      ro.content = "calling";
+      ro.tool_calls.push_back({"call_a", "get_weather", R"({"city":"Seoul"})"});
+      ro.tool_calls.push_back({"call_b", "get_time", R"({"tz":"Asia/Seoul"})"});
+      ro.stop_reason = "tool_calls";
+      const std::string obj_json = axd::server::format_openai_response_object(ro);
+      axd::server::ResponsesSseFormatter rsse("resp_tc", "muse-30b", 1700000000);
+      const std::string sse_str = rsse.emit_start() + rsse.emit_reasoning_delta("think") +
+                                  rsse.emit_text_delta("calling") + rsse.emit_tool_call(ro.tool_calls[0]) +
+                                  rsse.emit_tool_call(ro.tool_calls[1]) + rsse.emit_completed(ro);
+      AXD_EXPECT(obj_json.find(R"("id":"fc_resp_tc_0")") != std::string::npos &&
+                     obj_json.find(R"("id":"fc_resp_tc_1")") != std::string::npos &&
+                     sse_str.find(R"("id":"fc_resp_tc_0")") != std::string::npos &&
+                     sse_str.find(R"("id":"fc_resp_tc_1")") != std::string::npos,
+                 "ResponsesSseFormatter tool item IDs fc_<resp>_0/1 match format_openai_response_object");
+    }
+
+    // 11h) Ollama `parse_ollama_chat_request` preserves `tool_name` / `tool_call_id` and resolves missing name
+    {
+      const auto ob = axd::server::JsonValue::parse(R"({
+        "model": "muse-30b",
+        "messages": [
+          {"role": "user", "content": "Weather?"},
+          {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "function": {"name": "get_weather", "arguments": {"city": "Seoul"}}},
+            {"id": "c2", "function": {"name": "get_time", "arguments": {"tz": "UTC"}}}
+          ]},
+          {"role": "tool", "tool_name": "get_weather", "tool_call_id": "c1", "content": "22C"},
+          {"role": "tool", "tool_call_id": "c2", "content": "12:00"}
+        ]
+      })");
+      axd::server::CanonicalChatInput oin;
+      std::string oerr;
+      AXD_EXPECT(axd::server::parse_ollama_chat_request(ob, 4096, oin, oerr) &&
+                     oin.messages.size() == 4 &&
+                     oin.messages[2].name == "get_weather" && oin.messages[2].tool_call_id == "c1" &&
+                     oin.messages[3].name == "get_time" && oin.messages[3].tool_call_id == "c2",
+                 "parse_ollama_chat_request extracts tool_name/tool_call_id and resolves missing name from assistant");
+    }
+
+    // 11i) TP=2 KV layout, asymmetric split solver, and `recommend_auto_context_length` Pass-3 `extra_fit_check`
+    {
+      const auto m30 = axd::model::make_preset_spec(
+          "muse-glimmer-30b",
+          static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+          static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+          static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+      const auto ly1 = axd::plan::compute_tp2_kv_layout(m30, 8192, 1);
+      const auto ly4 = axd::plan::compute_tp2_kv_layout(m30, 8192, 4);
+      AXD_EXPECT(ly1.page_size == 16 && ly1.total_global_blocks == 512 &&
+                     ly4.total_global_blocks == 2048 && ly4.max_swa_kv_cap_tokens == ly1.max_swa_kv_cap_tokens * 4,
+                 "compute_tp2_kv_layout scales paged global blocks and per-slot SWA rings cleanly");
+
+      // Asymmetric 24 GiB (900 GB/s) + 12 GiB (360 GB/s) auto-split shifts majority onto GPU0 and fits both GPUs:
+      const auto dec_asym = axd::plan::resolve_tp2_asymmetric_split(
+          m30, 8192, /*kv_fmt=*/1, /*max_slots=*/1,
+          23ull << 30, 900.0, 11ull << 30, 360.0);
+      AXD_EXPECT(dec_asym.fits_both_gpus && dec_asym.ratio0 > 0.55f && dec_asym.ratio0 < 0.86f,
+                 "resolve_tp2_asymmetric_split finds feasible heterogeneous split on 24GB+12GB GPUs");
+
+      // KV format VRAM ordering: Q4-FWHT < INT8 < FP16
+      const auto dec_q4 = axd::plan::resolve_tp2_asymmetric_split(m30, 16384, 2, 1, 23ull << 30, 900.0, 23ull << 30, 900.0);
+      const auto dec_q8 = axd::plan::resolve_tp2_asymmetric_split(m30, 16384, 1, 1, 23ull << 30, 900.0, 23ull << 30, 900.0);
+      const auto dec_f16 = axd::plan::resolve_tp2_asymmetric_split(m30, 16384, 0, 1, 23ull << 30, 900.0, 23ull << 30, 900.0);
+      AXD_EXPECT((dec_q4.est_gpu0_bytes + dec_q4.est_gpu1_bytes) < (dec_q8.est_gpu0_bytes + dec_q8.est_gpu1_bytes) &&
+                     (dec_q8.est_gpu0_bytes + dec_q8.est_gpu1_bytes) < (dec_f16.est_gpu0_bytes + dec_f16.est_gpu1_bytes),
+                 "resolve_tp2_asymmetric_split reflects Q4-FWHT < INT8 < FP16 KV footprint");
+
+      // `keep_r0_full_head=true` increases GPU0 estimate vs sharded head:
+      const auto dec_full_h = axd::plan::resolve_tp2_asymmetric_split(
+          m30, 8192, 1, 1, 23ull << 30, 900.0, 23ull << 30, 900.0, {50.0f, 50.0f}, 0, 0, 0, /*keep_r0_full_head=*/true);
+      const auto dec_shard_h = axd::plan::resolve_tp2_asymmetric_split(
+          m30, 8192, 1, 1, 23ull << 30, 900.0, 23ull << 30, 900.0, {50.0f, 50.0f}, 0, 0, 0, /*keep_r0_full_head=*/false);
+      AXD_EXPECT(dec_full_h.est_gpu0_bytes > dec_shard_h.est_gpu0_bytes,
+                 "resolve_tp2_asymmetric_split accounts for keep_r0_full_head on GPU0");
+
+      // Tight explicit split that overflows GPU0 reports fits_both_gpus == false:
+      const auto dec_oom = axd::plan::resolve_tp2_asymmetric_split(
+          m30, 8192, 1, 1, 6ull << 30, 900.0, 23ull << 30, 900.0, {90.0f, 10.0f});
+      AXD_EXPECT(!dec_oom.fits_both_gpus, "resolve_tp2_asymmetric_split detects explicit split OOM on GPU0");
+
+      // `recommend_auto_context_length` Pass-3 honors `extra_fit_check` down to 1024:
+      const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+      axd::plan::PlanOptions po3;
+      po3.drafter_vram_bytes = 0;
+      const int ctx_p3 = axd::plan::recommend_auto_context_length(
+          m30, v100_32, po3, {}, 32768, [](int cand) { return cand <= 1024; });
+      AXD_EXPECT(ctx_p3 == 1024, "recommend_auto_context_length Pass-3 selects 1024 when extra_fit_check caps <= 1024");
+    }
+
+    fs::remove_all(r12_root, ec);
+  }
+
+  std::printf(" [PASS] v0.2.0 Usability Suite + Codex R1-R12 Hardening (Hub, Auto-Ctx, TP2-Split, Protocols, WebUI)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3496,6 +4273,7 @@ int main() {
     test_pr3_review_regressions();
     test_vtq_splitk_wave_policy();
     test_pr6_review_regressions();
+    test_v020_usability_hub_protocols_and_webui();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

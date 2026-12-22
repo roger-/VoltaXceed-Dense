@@ -18,6 +18,8 @@
 
 #include "core/error.h"
 #include "core/json.h"
+#include "server/protocol_adapters.h"
+#include "server/webui_html.h"
 #include "vision/vision_image.h"
 
 #if defined(AXD_HAVE_CUDA)
@@ -1769,10 +1771,24 @@ MuseStreamParser::StepOutput MuseStreamParser::flush(bool truncated) {
   return out;
 }
 
+int resolve_default_max_tokens() {
+  if (const char* env = std::getenv("VXD_DEFAULT_MAX_TOKENS"); env && *env) {
+    char* endp = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(env, &endp, 10);
+    if (errno == 0 && endp && endp != env && *endp == '\0' && v >= 16) {
+      return static_cast<int>(std::clamp<long long>(v, 16, 1048576));
+    }
+  }
+  return 4096;
+}
+
 bool is_auth_exempt_endpoint(std::string_view method, std::string_view path) {
   if (method == "OPTIONS") return true;
-  if (method == "GET" && path == "/") return true;
-  if ((method == "GET" || method == "HEAD") && path == "/health") return true;
+  if (method == "GET" && (path == "/" || path == "/index.html" || path == "/ui" || path == "/api/version")) {
+    return true;
+  }
+  if ((method == "GET" || method == "HEAD") && (path == "/health" || path == "/v1/health")) return true;
   return false;
 }
 
@@ -1793,12 +1809,36 @@ bool verify_bearer_auth(std::string_view api_key,
   return diff == 0;
 }
 
+bool verify_x_api_key_auth(std::string_view api_key,
+                           std::string_view method,
+                           std::string_view path,
+                           std::string_view x_api_key_header) {
+  if (api_key.empty() || is_auth_exempt_endpoint(method, path)) return true;
+  const std::string_view provided = trim_sv(x_api_key_header);
+  if (provided.size() != api_key.size()) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < api_key.size(); ++i) {
+    diff |= static_cast<uint8_t>(provided[i] ^ api_key[i]);
+  }
+  return diff == 0;
+}
+
 std::string resolve_cors_origin(std::string_view req_origin, bool has_api_key) {
   (void)has_api_key;
   const std::string_view trimmed = trim_sv(req_origin);
   if (trimmed.empty()) return {};
   if (is_local_http_origin(trimmed)) return std::string(trimmed);
   return {};
+}
+
+std::string resolve_cors_origin(std::string_view req_origin,
+                                bool has_api_key,
+                                std::string_view configured_cors_origin) {
+  const std::string_view cfg = trim_sv(configured_cors_origin);
+  if (!cfg.empty()) {
+    return std::string(cfg);
+  }
+  return resolve_cors_origin(req_origin, has_api_key);
 }
 
 bool parse_strict_content_length(std::string_view sv, size_t max_bytes, size_t& out_len, bool& out_too_large) {
@@ -2072,7 +2112,9 @@ bool parse_sampling_params_from_json(const JsonValue& body,
     out.min_p = static_cast<float>(d);
   }
 
-  if (const JsonValue* rv = body.find("repetition_penalty"); rv && !rv->is_null()) {
+  const JsonValue* rv = body.find("repetition_penalty");
+  if (!rv || rv->is_null()) rv = body.find("repeat_penalty");
+  if (rv && !rv->is_null()) {
     if (!rv->is_number()) { err_out = "'repetition_penalty' must be a number"; return false; }
     const double d = rv->as_double(1.0);
     if (!std::isfinite(d) || d <= 0.0 || d > 100.0) {
@@ -2137,6 +2179,8 @@ bool parse_sampling_params_from_json(const JsonValue& body,
       return false;
     }
     out.max_tokens = static_cast<int>(std::clamp<int64_t>(mt64, 1, static_cast<int64_t>(max_context)));
+  } else {
+    out.max_tokens = std::min(resolve_default_max_tokens(), std::max(1, max_context));
   }
 
   if (const JsonValue* sv = body.find("seed"); sv && !sv->is_null()) {
@@ -2152,320 +2196,7 @@ bool parse_sampling_params_from_json(const JsonValue& body,
 }
 
 std::string_view playground_html_view() {
-  static const std::string html = []() {
-    static constexpr std::string_view kPart1 = R"HTML(<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>VoltaXceed-Dense (vxd serve)</title>
-<style>
-:root{--bg:#0b0f17;--panel:#131a27;--border:#233047;--txt:#e6edf7;--muted:#8b9bb4;--acc:#38bdf8;--ok:#22c55e;--err:#f87171;--code:#090d14;}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;height:100vh}
-header{padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.brand{font-weight:700;font-size:15px;display:flex;align-items:center;gap:10px}
-.badge{font-size:12px;padding:2px 9px;border-radius:999px;background:#17253a;border:1px solid var(--border);color:var(--acc);font-family:ui-monospace,Consolas,monospace}
-.badge.ok{color:var(--ok);border-color:#1e4d32;background:#0f291c}
-.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
-select,input[type=number],input[type=password]{background:#0d131f;color:var(--txt);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px}
-button{background:#1d4ed8;color:#fff;border:none;border-radius:7px;padding:7px 14px;font-weight:600;cursor:pointer;font-size:13px}
-button.sec{background:#1e293b;color:var(--txt);border:1px solid var(--border)}
-button.stop{background:#991b1b;color:#fff}
-button:disabled{opacity:.5;cursor:not-allowed}
-#chat{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:14px;max-width:960px;width:100%;margin:0 auto}
-.msg{padding:12px 16px;border-radius:12px;border:1px solid var(--border);background:var(--panel);white-space:pre-wrap;word-break:break-word}
-.msg.user{align-self:flex-end;background:#172554;border-color:#1e3a8a;max-width:82%}
-.msg.assistant{align-self:flex-start;width:100%}
-.thought{font-size:12px;color:var(--muted);border-left:2px solid var(--border);padding-left:10px;margin-bottom:8px}
-.toolcall{font-size:12px;color:#fbbf24;background:#1c1917;border:1px solid #44403c;border-radius:6px;padding:6px 10px;margin-top:6px;font-family:ui-monospace,Consolas,monospace}
-.meta{margin-top:8px;padding-top:7px;border-top:1px dashed var(--border);font-size:11.5px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;display:flex;gap:14px;flex-wrap:wrap}
-.meta .hit{color:var(--ok);font-weight:600}
-footer{background:var(--panel);border-top:1px solid var(--border);padding:12px 20px}
-.composer{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:8px}
-.row{display:flex;gap:10px}
-textarea{flex:1;background:#0d131f;color:var(--txt);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font:inherit;resize:vertical;min-height:52px;max-height:180px}
-details{font-size:12px;color:var(--muted)}
-details textarea{width:100%;min-height:64px;font-family:ui-monospace,Consolas,monospace;font-size:12px;margin-top:6px}
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">
-    <span>VoltaXceed-Dense</span>
-    <span class="badge" id="modelBadge">connecting...</span>
-    <span class="badge ok">VoltaXceed-Dense (sm_70 VTQ + DFlash-2)</span>
-  </div>
-  <div class="controls">
-    <label>API Key <input id="apiKey" type="password" placeholder="optional" style="width:110px"/></label>
-    <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" style="width:58px"/></label>
-    <label>MaxTok <input id="maxTok" type="number" step="64" min="1" value="512" style="width:76px"/></label>
-    <label>Thinking
-      <select id="effort">
-        <option value="auto" selected>auto</option>
-        <option value="low">low</option>
-        <option value="medium">medium</option>
-        <option value="high">high</option>
-        <option value="xhigh">xhigh</option>
-        <option value="none">none</option>
-      </select>
-    </label>
-    <button class="sec" id="clearBtn">New Chat</button>
-  </div>
-</header>
-<main id="chat"></main>
-<footer>
-  <div class="composer">
-    <details>
-      <summary>Optional JSON Schema (Structured Outputs / Grammar-Guided)</summary>
-      <textarea id="schemaBox" placeholder='{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}'></textarea>
-    </details>
-    <div class="row">
-      <input id="imgFile" type="file" accept="image/*" style="max-width:170px;align-self:center;color:var(--muted);font-size:11px"/>
-      <textarea id="promptBox" placeholder="Send a message... (Enter to send, Shift+Enter for newline)"></textarea>
-      <button id="sendBtn">Send</button>
-      <button class="stop" id="stopBtn" disabled>Stop</button>
-    </div>
-  </div>
-</footer>
-)HTML";
-
-    static constexpr std::string_view kPart2 = R"HTML(<script>
-let history = [];
-let chatGen = 0;
-let modelId = "voltaxceed-dense";
-let activeAbort = null;
-const chatEl = document.getElementById("chat");
-const promptEl = document.getElementById("promptBox");
-const sendBtn = document.getElementById("sendBtn");
-const stopBtn = document.getElementById("stopBtn");
-const apiKeyEl = document.getElementById("apiKey");
-const effortEl = document.getElementById("effort");
-
-function authHeaders(extra){
-  const h = Object.assign({}, extra || {});
-  const k = (apiKeyEl.value || "").trim();
-  if(k) h["Authorization"] = "Bearer " + k;
-  return h;
-}
-
-function loadModels(){
-  fetch("/v1/models", {headers: authHeaders()}).then(r=>{
-    if(!r.ok) throw new Error("HTTP " + r.status);
-    return r.json();
-  }).then(d=>{
-    if(d.data && d.data.length){ modelId = d.data[0].id; document.getElementById("modelBadge").textContent = modelId; }
-  }).catch(()=>{ document.getElementById("modelBadge").textContent = apiKeyEl.value ? "auth error" : "auth / offline"; });
-}
-loadModels();
-apiKeyEl.addEventListener("change", loadModels);
-
-function addMsg(role, text){
-  const d = document.createElement("div");
-  d.className = "msg " + role;
-  const body = document.createElement("div");
-  body.textContent = text;
-  d.appendChild(body);
-  chatEl.appendChild(d);
-  chatEl.scrollTop = chatEl.scrollHeight;
-  return {wrap: d, body};
-}
-
-document.getElementById("clearBtn").onclick = () => {
-  chatGen++;
-  if(activeAbort){ activeAbort.abort(); activeAbort = null; }
-  history = [];
-  chatEl.innerHTML = "";
-  sendBtn.disabled = false;
-  stopBtn.disabled = true;
-  promptEl.focus();
-};
-stopBtn.onclick = () => { if(activeAbort) activeAbort.abort(); };
-promptEl.addEventListener("keydown", e => {
-  if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); sendBtn.click(); }
-});
-)HTML";
-
-    static constexpr std::string_view kPart3 = R"HTML(
-sendBtn.onclick = async () => {
-  const text = promptEl.value.trim();
-  const imgInput = document.getElementById("imgFile");
-  const imgFile = imgInput && imgInput.files && imgInput.files[0] ? imgInput.files[0] : null;
-  if((!text && !imgFile) || sendBtn.disabled) return;
-  const myGen = chatGen;
-  promptEl.value = "";
-  if(imgInput) imgInput.value = "";
-  sendBtn.disabled = true;
-  stopBtn.disabled = false;
-  if(imgFile){
-    let dataUrl = "";
-    try {
-      dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload=()=>res(r.result); r.onerror=rej; r.readAsDataURL(imgFile); });
-    } catch(_err) {
-      if(myGen === chatGen){ sendBtn.disabled = false; stopBtn.disabled = true; }
-      return;
-    }
-    if(myGen !== chatGen) return;
-    const parts = [{type:"image_url", image_url:{url:dataUrl}}];
-    if(text) parts.push({type:"text", text});
-    history.push({role:"user", content:parts});
-    addMsg("user", "[Image: " + imgFile.name + "]\n" + text);
-  } else {
-    history.push({role:"user", content:text});
-    addMsg("user", text);
-  }
-
-  const cur = addMsg("assistant", "");
-  let thoughtEl = null;
-  let fullContent = "", fullThought = "";
-  const effort = effortEl.value || "auto";
-  const reqBody = {
-    model: modelId,
-    messages: history,
-    stream: true,
-    stream_options: { include_usage: true },
-    temperature: parseFloat(document.getElementById("temp").value || "0"),
-    max_tokens: parseInt(document.getElementById("maxTok").value || "512", 10),
-    reasoning_effort: effort
-  };
-  if(effort === "none"){
-    reqBody.chat_template_kwargs = { enable_thinking: false };
-  } else if(effort !== "auto"){
-    reqBody.chat_template_kwargs = { enable_thinking: true };
-  }
-  const rawSchema = document.getElementById("schemaBox").value.trim();
-  if(rawSchema){
-    try {
-      reqBody.response_format = { type:"json_schema", json_schema:{ name:"custom", strict:true, schema: JSON.parse(rawSchema) } };
-    } catch(err){
-      cur.body.textContent = "Invalid JSON Schema: " + err.message;
-      history.pop();
-      sendBtn.disabled = false;
-      stopBtn.disabled = true;
-      return;
-    }
-  }
-
-  const controller = new AbortController();
-  activeAbort = controller;
-  let streamCompleted = false;
-  try {
-    const resp = await fetch("/v1/chat/completions", {
-      method:"POST",
-      headers: authHeaders({"Content-Type":"application/json"}),
-      body: JSON.stringify(reqBody),
-      signal: controller.signal
-    });
-    if(myGen !== chatGen) return;
-    if(!resp.ok){
-      const errTxt = await resp.text();
-      if(myGen !== chatGen) return;
-      cur.body.textContent = "HTTP " + resp.status + ": " + errTxt;
-      history.pop();
-      return;
-    }
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "", finalMeta = null, finalUsage = null;
-    while(true){
-      const {value, done} = await reader.read();
-      if(myGen !== chatGen) return;
-      if(done) break;
-      buf += dec.decode(value, {stream:true});
-      let idx;
-      while((idx = buf.indexOf("\n\n")) !== -1){
-        const frame = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 2);
-        for(const line of frame.split("\n")){
-          if(!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if(payload === "[DONE]") continue;
-          const ev = JSON.parse(payload);
-          if(ev.error){ throw new Error(ev.error.message || "server error"); }
-          if(ev.choices && ev.choices.length){
-            const delta = ev.choices[0].delta || {};
-            if(delta.reasoning_content){
-              if(!thoughtEl){
-                thoughtEl = document.createElement("div");
-                thoughtEl.className = "thought";
-                cur.wrap.insertBefore(thoughtEl, cur.body);
-              }
-              fullThought += delta.reasoning_content;
-              thoughtEl.textContent = fullThought;
-            }
-            if(delta.content){
-              fullContent += delta.content;
-              cur.body.textContent = fullContent;
-            }
-            if(delta.tool_calls){
-              for(const tc of delta.tool_calls){
-                const box = document.createElement("div");
-                box.className = "toolcall";
-                box.textContent = "ToolCall: " + (tc.function ? tc.function.name + "(" + tc.function.arguments + ")" : JSON.stringify(tc));
-                cur.wrap.appendChild(box);
-              }
-            }
-            chatEl.scrollTop = chatEl.scrollHeight;
-          }
-          if(ev.meta_info) finalMeta = ev.meta_info;
-          if(ev.usage) finalUsage = ev.usage;
-        }
-      }
-    }
-    if(myGen !== chatGen) return;
-    const msgEntry = {role:"assistant", content: fullContent};
-    if(fullThought) msgEntry.reasoning_content = fullThought;
-    history.push(msgEntry);
-    streamCompleted = true;
-    if(finalMeta && finalUsage){
-      const m = document.createElement("div");
-      m.className = "meta";
-      const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
-      m.innerHTML =
-        `<span><b>${finalMeta.decode_tok_per_s.toFixed(2)} tok/s</b></span>` +
-        `<span>E[&tau;] = <b>${finalMeta.spec_accept_length.toFixed(2)}</b> (${finalMeta.spec_verify_ct} rounds)</span>` +
-        `<span>TTFT = <b>${finalMeta.prefill_ms.toFixed(1)} ms</b></span>` +
-        `<span class="${cached>0?'hit':''}">KV Cache: <b>${cached}/${finalUsage.prompt_tokens}</b> tok reused</span>`;
-      cur.wrap.appendChild(m);
-    }
-  } catch(e){
-    if(myGen !== chatGen) return;
-    if(e.name === "AbortError"){
-      cur.body.textContent += "\n[Stopped]";
-    } else {
-      cur.body.textContent += "\n[Stream error: " + e.message + "]";
-    }
-    if(!streamCompleted){
-      if(fullContent || fullThought){
-        const partial = {role:"assistant", content: fullContent};
-        if(fullThought) partial.reasoning_content = fullThought;
-        history.push(partial);
-      } else {
-        history.pop();
-      }
-    }
-  } finally {
-    if(myGen === chatGen){
-      if(activeAbort === controller) activeAbort = null;
-      sendBtn.disabled = false;
-      stopBtn.disabled = true;
-      promptEl.focus();
-    }
-  }
-};
-</script>
-</body>
-</html>
-)HTML";
-
-    std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart3.size());
-    combined.append(kPart1);
-    combined.append(kPart2);
-    combined.append(kPart3);
-    return combined;
-  }();
-  return html;
+  return webui_playground_html();
 }
 
 StopSequenceFilter::StopSequenceFilter(std::vector<std::string> stops) {
@@ -2926,8 +2657,8 @@ void append_cors_headers(std::string& hdr, std::string_view cors_origin) {
   if (!cors_origin.empty()) {
     hdr += "Access-Control-Allow-Origin: " + std::string(cors_origin) + "\r\n";
     hdr += "Vary: Origin\r\n";
-    hdr += "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
-    hdr += "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n";
+    hdr += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n";
+    hdr += "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n";
   }
 }
 
@@ -3395,6 +3126,20 @@ struct OpenAIServer::BatchRequest {
   std::unordered_map<std::string, std::shared_ptr<spec::JsonSchemaGrammar>> tool_grammars;
   bool any_strict_tool = false;
 
+  // Optional canonical-adapter mode (used by Anthropic / Responses / Ollama handlers):
+  struct CanonicalEvent {
+    enum class Kind : uint8_t { Content = 0, Reasoning = 1, Tool = 2 };
+    Kind kind = Kind::Content;
+    std::string text;
+    ToolCall tool;
+  };
+  bool canonical_mode = false;
+  std::deque<CanonicalEvent> canonical_events;
+  std::string canonical_content;
+  std::string canonical_reasoning;
+  std::vector<ToolCall> canonical_tool_calls;
+  std::string canonical_stop_reason;
+
   // Scheduler -> HTTP worker thread outbound queue (keeps socket I/O off GPU thread!):
   std::mutex mu;
   std::condition_variable cv;
@@ -3830,10 +3575,28 @@ struct RequestStreamState {
     return !is_cancelled();
   }
 
+  void push_canonical_event(OpenAIServer::BatchRequest::CanonicalEvent ev) {
+    if (is_cancelled()) return;
+    {
+      std::lock_guard<std::mutex> lk(req->mu);
+      req->canonical_events.push_back(std::move(ev));
+    }
+    req->cv.notify_one();
+  }
+
   bool emit_muse_step(const MuseStreamParser::StepOutput& step, const TokenLogprobEntry* lp_opt = nullptr) {
     if (!step.reasoning_delta.empty()) {
       acc_reasoning += step.reasoning_delta;
-      if (req->stream && !send_chat_sse_delta("reasoning_content", step.reasoning_delta)) return false;
+      if (req->canonical_mode) {
+        if (req->stream) {
+          OpenAIServer::BatchRequest::CanonicalEvent ev;
+          ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
+          ev.text = step.reasoning_delta;
+          push_canonical_event(std::move(ev));
+        }
+      } else if (req->stream && !send_chat_sse_delta("reasoning_content", step.reasoning_delta)) {
+        return false;
+      }
     }
     if (req->want_logprobs && lp_opt && step.is_content_token) {
       content_pipe.push_token_logprob(*lp_opt);
@@ -3847,7 +3610,16 @@ struct RequestStreamState {
       }
       if (!emit_chunk.empty()) {
         acc_content += emit_chunk;
-        if (req->stream && !send_chat_sse_delta("content", emit_chunk, released_lps)) return false;
+        if (req->canonical_mode) {
+          if (req->stream) {
+            OpenAIServer::BatchRequest::CanonicalEvent ev;
+            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
+            ev.text = emit_chunk;
+            push_canonical_event(std::move(ev));
+          }
+        } else if (req->stream && !send_chat_sse_delta("content", emit_chunk, released_lps)) {
+          return false;
+        }
       }
       if (matched_stop) return false;
     }
@@ -3855,13 +3627,22 @@ struct RequestStreamState {
       if (!req->tool_policy.is_tool_allowed(tc.name)) continue;
       const size_t tc_idx = all_tool_calls.size();
       all_tool_calls.push_back(tc);
-      if (req->stream && !send_chat_sse_tool_call(tc_idx, tc)) return false;
+      if (req->canonical_mode) {
+        if (req->stream) {
+          OpenAIServer::BatchRequest::CanonicalEvent ev;
+          ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Tool;
+          ev.tool = tc;
+          push_canonical_event(std::move(ev));
+        }
+      } else if (req->stream && !send_chat_sse_tool_call(tc_idx, tc)) {
+        return false;
+      }
     }
     if (step.hit_foreign_turn_header) {
       hit_foreign_turn = true;
       return false;
     }
-    return true;
+    return !is_cancelled();
   }
 
   bool emit_echo_if_needed() {
@@ -3902,17 +3683,35 @@ struct RequestStreamState {
         const std::string tail = reasoning_dec.flush();
         if (!tail.empty()) {
           acc_reasoning += tail;
-          if (req->stream && !send_chat_sse_delta("reasoning_content", tail)) return false;
+          if (req->canonical_mode) {
+            if (req->stream) {
+              OpenAIServer::BatchRequest::CanonicalEvent ev;
+              ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
+              ev.text = tail;
+              push_canonical_event(std::move(ev));
+            }
+          } else if (req->stream && !send_chat_sse_delta("reasoning_content", tail)) {
+            return false;
+          }
         }
         in_thinking = false;
-        return true;
+        return !is_cancelled();
       }
       const std::string piece = reasoning_dec.push(tok_id, /*skip_special=*/true);
       if (!piece.empty()) {
         acc_reasoning += piece;
-        if (req->stream && !send_chat_sse_delta("reasoning_content", piece)) return false;
+        if (req->canonical_mode) {
+          if (req->stream) {
+            OpenAIServer::BatchRequest::CanonicalEvent ev;
+            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
+            ev.text = piece;
+            push_canonical_event(std::move(ev));
+          }
+        } else if (req->stream && !send_chat_sse_delta("reasoning_content", piece)) {
+          return false;
+        }
       }
-      return true;
+      return !is_cancelled();
     }
 
     if (req->want_logprobs && lp_opt && !tok.is_special(tok_id)) {
@@ -3928,9 +3727,18 @@ struct RequestStreamState {
     }
     if (!emit_chunk.empty()) {
       acc_content += emit_chunk;
-      if (req->stream && !send_chat_sse_delta("content", emit_chunk, released_lps)) return false;
+      if (req->canonical_mode) {
+        if (req->stream) {
+          OpenAIServer::BatchRequest::CanonicalEvent ev;
+          ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
+          ev.text = emit_chunk;
+          push_canonical_event(std::move(ev));
+        }
+      } else if (req->stream && !send_chat_sse_delta("content", emit_chunk, released_lps)) {
+        return false;
+      }
     }
-    return !matched_stop;
+    return !matched_stop && !is_cancelled();
   }
 
   void finalize(const spec::SpecResult& res, int prompt_len, bool batched_mode, int slot_id) {
@@ -4045,13 +3853,31 @@ struct RequestStreamState {
       }
       if (!held_tail.empty()) {
         acc_content += held_tail;
-        if (req->stream) (void)send_chat_sse_delta("content", held_tail, tail_lps);
+        if (req->canonical_mode) {
+          if (req->stream) {
+            OpenAIServer::BatchRequest::CanonicalEvent ev;
+            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
+            ev.text = held_tail;
+            push_canonical_event(std::move(ev));
+          }
+        } else if (req->stream) {
+          (void)send_chat_sse_delta("content", held_tail, tail_lps);
+        }
       }
     } else if (in_thinking) {
       const std::string rtail = reasoning_dec.flush();
       if (!rtail.empty()) {
         acc_reasoning += rtail;
-        if (req->stream) (void)send_chat_sse_delta("reasoning_content", rtail);
+        if (req->canonical_mode) {
+          if (req->stream) {
+            OpenAIServer::BatchRequest::CanonicalEvent ev;
+            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Reasoning;
+            ev.text = rtail;
+            push_canonical_event(std::move(ev));
+          }
+        } else if (req->stream) {
+          (void)send_chat_sse_delta("reasoning_content", rtail);
+        }
       }
     } else {
       const std::string ctail = content_dec.flush();
@@ -4063,7 +3889,16 @@ struct RequestStreamState {
       }
       if (!final_tail.empty()) {
         acc_content += final_tail;
-        if (req->stream) (void)send_chat_sse_delta("content", final_tail, tail_lps);
+        if (req->canonical_mode) {
+          if (req->stream) {
+            OpenAIServer::BatchRequest::CanonicalEvent ev;
+            ev.kind = OpenAIServer::BatchRequest::CanonicalEvent::Kind::Content;
+            ev.text = final_tail;
+            push_canonical_event(std::move(ev));
+          }
+        } else if (req->stream) {
+          (void)send_chat_sse_delta("content", final_tail, tail_lps);
+        }
       }
     }
 
@@ -4081,7 +3916,41 @@ struct RequestStreamState {
     const std::string_view finish_reason =
         hit_length
             ? "length"
-            : (!all_tool_calls.empty() ? "tool_calls" : "stop");
+            : (!all_tool_calls.empty() ? "tool_calls" : (content_pipe.hit_stop() ? "stop_sequence" : "stop"));
+
+    if (req->canonical_mode) {
+      std::printf("[REQ #%llu slot=%d%s] prompt=%d (reused=%d, prefill=%d in %.1f ms) | gen=%d tok in %.1f ms (%.2f tok/s, E[tau]=%.2f) | stream=%s [canonical]%s%s\n",
+                  static_cast<unsigned long long>(req->req_num),
+                  slot_id,
+                  batched_mode ? " batch" : " solo",
+                  prompt_len,
+                  res.reused_prefix_tokens,
+                  res.prefilled_tokens,
+                  res.prefill_ms,
+                  reported_completion_tokens,
+                  res.gen_ms,
+                  res.tok_per_sec(),
+                  res.mean_tau(),
+                  req->stream ? "yes" : "no",
+                  req->grammar ? " | json_schema" : "",
+                  !all_tool_calls.empty() ? " | tool_calls" : "");
+      {
+        std::lock_guard<std::mutex> lk(req->mu);
+        req->canonical_content = std::move(acc_content);
+        req->canonical_reasoning = std::move(acc_reasoning);
+        req->canonical_tool_calls = std::move(all_tool_calls);
+        req->canonical_stop_reason = std::string(finish_reason);
+        req->reported_prompt_tokens = prompt_len;
+        req->reported_completion_tokens = reported_completion_tokens;
+        req->final_res = res;
+        req->finished = true;
+      }
+      req->cv.notify_one();
+      return;
+    }
+
+    const std::string_view oai_finish_reason =
+        (finish_reason == "stop_sequence") ? "stop" : finish_reason;
 
     std::printf("[REQ #%llu slot=%d%s] prompt=%d (reused=%d, prefill=%d in %.1f ms) | gen=%d tok in %.1f ms (%.2f tok/s, E[tau]=%.2f) | stream=%s%s%s\n",
                 static_cast<unsigned long long>(req->req_num),
@@ -4111,7 +3980,7 @@ struct RequestStreamState {
         jw.begin_object();
         jw.key("index").value(req->choice_index);
         jw.key("delta").begin_object().end_object();
-        jw.key("finish_reason").value(finish_reason);
+        jw.key("finish_reason").value(oai_finish_reason);
         jw.end_object();
         jw.end_array();
         jw.end_object();
@@ -4158,7 +4027,7 @@ struct RequestStreamState {
       } else {
         cjw.key("logprobs").null();
       }
-      cjw.key("finish_reason").value(finish_reason);
+      cjw.key("finish_reason").value(oai_finish_reason);
       cjw.end_object();
     };
 
@@ -4238,7 +4107,189 @@ const char* kv_format_name(int fmt) {
   return "fp16";
 }
 
+std::string build_ndjson_http_headers(std::string_view cors_origin) {
+  std::string hdr =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: application/x-ndjson; charset=utf-8\r\n"
+      "Cache-Control: no-cache\r\n"
+      "Connection: close\r\n"
+      "X-Accel-Buffering: no\r\n";
+  append_cors_headers(hdr, cors_origin);
+  hdr += "\r\n";
+  return hdr;
+}
+
 }  // namespace
+
+struct OpenAIServer::ActiveRuntime {
+  // Declared FIRST so `~ActiveRuntime()` joins `scheduler_thread_` BEFORE `rt.owner_keepalive` destroys GPU engines!
+  LoadedModelRuntime rt;
+  engine::HybridDenseEngine& target_;
+  engine::HybridDenseEngine* companion_drafter_ = nullptr;
+  spec::DFlashDrafter* dflash_drafter_ = nullptr;
+  vision::VisionEncoder* vision_encoder_ = nullptr;
+  const tok::Tokenizer& tok_;
+  ServerConfig cfg_;
+
+  std::atomic<uint64_t>& completed_requests_;
+  std::atomic<uint64_t>& failed_requests_;
+  std::atomic<uint64_t>& total_prompt_tokens_;
+  std::atomic<uint64_t>& total_cached_prompt_tokens_;
+  std::atomic<uint64_t>& total_generated_tokens_;
+
+  std::vector<int32_t> extra_eos_ids_;
+  std::vector<int32_t> all_end_toks_;
+  int32_t muse_start_tok_id_ = -1;
+  int32_t muse_eot_tok_id_ = -1;
+  int32_t thought_end_tok_id_ = -1;
+  int32_t content_start_tok_id_ = -1;
+
+  std::mutex vocab_trie_mu_;
+  std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
+
+  std::vector<SlotKvCache> slot_caches_;
+  bool slot0_drafters_synced_ = false;
+  bool multislot_taps_armed_ = false;
+
+  std::mutex sched_mu_;
+  std::condition_variable sched_cv_;
+  std::deque<std::shared_ptr<BatchRequest>> pending_queue_;
+  std::deque<std::shared_ptr<EmbeddingRequest>> pending_embed_queue_;
+  bool scheduler_stopped_ = false;
+  std::atomic<int> active_slot_count_{0};
+  std::atomic<int> pending_req_count_{0};
+  std::atomic<bool> stop_requested_{false};
+
+  mutable std::mutex slots_snap_mu_;
+  std::vector<SlotSnapshot> slots_snap_;
+  engine::KvPoolStats kv_pool_snap_;
+
+  std::thread scheduler_thread_;
+
+  ActiveRuntime(LoadedModelRuntime loaded,
+                const ServerConfig& server_cfg,
+                std::atomic<uint64_t>& completed_requests,
+                std::atomic<uint64_t>& failed_requests,
+                std::atomic<uint64_t>& total_prompt_tokens,
+                std::atomic<uint64_t>& total_cached_prompt_tokens,
+                std::atomic<uint64_t>& total_generated_tokens)
+      : rt(std::move(loaded)),
+        target_(*rt.target),
+        companion_drafter_(rt.companion_drafter),
+        dflash_drafter_(rt.dflash_drafter),
+        vision_encoder_(rt.vision_encoder),
+        tok_(*rt.tokenizer),
+        cfg_(server_cfg),
+        completed_requests_(completed_requests),
+        failed_requests_(failed_requests),
+        total_prompt_tokens_(total_prompt_tokens),
+        total_cached_prompt_tokens_(total_cached_prompt_tokens),
+        total_generated_tokens_(total_generated_tokens) {
+    if (!rt.model_id.empty()) cfg_.model_id = rt.model_id;
+    if (rt.max_context > 0) cfg_.max_context = rt.max_context;
+    if (rt.default_spec_window > 0) cfg_.default_spec_window = rt.default_spec_window;
+    if (rt.batch_spec_m_cap > 0) cfg_.batch_spec_m_cap = rt.batch_spec_m_cap;
+    if (rt.enable_batched_spec >= 0) cfg_.enable_batched_spec = (rt.enable_batched_spec != 0);
+
+    const auto fam = target_.spec().family;
+    if (fam == model::Family::MuseGlimmer) {
+      muse_start_tok_id_ = tok_.find_special_token_id("<|start|>");
+      muse_eot_tok_id_ = tok_.find_special_token_id("<|eot|>");
+      thought_end_tok_id_ = tok_.find_special_token_id("<|eom|>");
+      content_start_tok_id_ = tok_.find_special_token_id("<|message|>");
+      if (muse_eot_tok_id_ >= 0) extra_eos_ids_.push_back(muse_eot_tok_id_);
+    } else if (fam == model::Family::Gemma4) {
+      const int32_t turn_end = tok_.find_special_token_id("<turn|>");
+      if (turn_end >= 0) extra_eos_ids_.push_back(turn_end);
+      thought_end_tok_id_ = tok_.find_special_token_id("<channel|>");
+    } else if (fam == model::Family::Gemma2 || fam == model::Family::Gemma3) {
+      const int32_t eot = tok_.find_special_token_id("<end_of_turn>");
+      if (eot >= 0) extra_eos_ids_.push_back(eot);
+    } else if (fam == model::Family::Qwen) {
+      const int32_t ime = tok_.find_special_token_id("<|im_end|>");
+      if (ime >= 0) extra_eos_ids_.push_back(ime);
+    } else if (fam == model::Family::Llama) {
+      const int32_t eot = tok_.find_special_token_id("<|eot_id|>");
+      if (eot >= 0) extra_eos_ids_.push_back(eot);
+    }
+
+    all_end_toks_ = extra_eos_ids_;
+    if (tok_.eos_id() >= 0 &&
+        std::find(all_end_toks_.begin(), all_end_toks_.end(), tok_.eos_id()) == all_end_toks_.end()) {
+      all_end_toks_.push_back(tok_.eos_id());
+    }
+
+    const int ns = std::max(1, target_.max_slots());
+    slot_caches_.resize(static_cast<size_t>(ns));
+    slots_snap_.resize(static_cast<size_t>(ns));
+    for (int s = 0; s < ns; ++s) {
+      slots_snap_[static_cast<size_t>(s)].id = s;
+      slots_snap_[static_cast<size_t>(s)].state = "idle";
+    }
+    kv_pool_snap_ = target_.kv_pool_stats();
+
+    // Validate & arm multi-slot DFlash taps synchronously BEFORE spawning scheduler thread.
+    if (dflash_drafter_ && dflash_drafter_->max_slots() > 1) {
+      if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        vx::fail("OpenAIServer: CUDA device selection failed (device={}): {}",
+                 target_.device_id(), cudaGetErrorString(dev_err));
+      }
+      arm_multislot_taps();
+    }
+    scheduler_thread_ = std::thread([this]() { this->scheduler_loop(); });
+  }
+
+  ~ActiveRuntime() { stop_scheduler(); }
+
+  void stop_scheduler() {
+    stop_requested_.store(true, std::memory_order_release);
+    sched_cv_.notify_all();
+    if (scheduler_thread_.joinable()) {
+      scheduler_thread_.join();
+    }
+  }
+
+  bool is_stop_tok(int32_t tok_id) const {
+    if (tok_.eos_id() >= 0 && tok_id == tok_.eos_id()) return true;
+    for (int32_t e : extra_eos_ids_) {
+      if (e >= 0 && tok_id == e) return true;
+    }
+    return false;
+  }
+
+  std::shared_ptr<const spec::VocabByteTrie> get_or_build_vocab_trie() {
+    std::lock_guard<std::mutex> lk(vocab_trie_mu_);
+    if (!vocab_trie_) {
+      vocab_trie_ = spec::VocabByteTrie::build(tok_);
+    }
+    return vocab_trie_;
+  }
+
+  void arm_multislot_taps() {
+    if (!dflash_drafter_ || dflash_drafter_->max_slots() <= 0) return;
+    if (multislot_taps_armed_) return;
+    target_.configure_target_taps_multi_slot(
+        dflash_drafter_->spec().target_layer_ids,
+        [this](int sid, const uint16_t* d_taps, int start_pos, int n_tok) {
+          if (dflash_drafter_ && sid >= 0 && sid < dflash_drafter_->max_slots()) {
+            dflash_drafter_->ingest_contiguous_taps_slot(sid, d_taps, start_pos, n_tok);
+          }
+        });
+    multislot_taps_armed_ = true;
+  }
+
+  size_t compute_slot_prefix_lcp(int slot_id,
+                                 std::span<const int32_t> prompt_ids,
+                                 std::span<const uint64_t> req_img_hashes,
+                                 std::span<const engine::MultimodalEmbedSpan> mm_spans) const;
+  void scheduler_loop();
+};
+
+OpenAIServer::OpenAIServer(ServerConfig cfg)
+    : cfg_(std::move(cfg)),
+      server_start_unix_(static_cast<int64_t>(std::time(nullptr))),
+      response_store_(std::make_unique<ResponseStateStore>()) {}
 
 OpenAIServer::OpenAIServer(engine::HybridDenseEngine& target,
                            engine::HybridDenseEngine* companion_drafter,
@@ -4246,82 +4297,290 @@ OpenAIServer::OpenAIServer(engine::HybridDenseEngine& target,
                            const tok::Tokenizer& tokenizer,
                            ServerConfig cfg,
                            vision::VisionEncoder* vision_encoder)
-    : target_(target),
-      companion_drafter_(companion_drafter),
-      dflash_drafter_(dflash_drafter),
-      vision_encoder_(vision_encoder),
-      tok_(tokenizer),
-      cfg_(std::move(cfg)) {
-  const auto fam = target_.spec().family;
-  if (fam == model::Family::MuseGlimmer) {
-    muse_start_tok_id_ = tok_.find_special_token_id("<|start|>");
-    muse_eot_tok_id_ = tok_.find_special_token_id("<|eot|>");
-    thought_end_tok_id_ = tok_.find_special_token_id("<|eom|>");
-    content_start_tok_id_ = tok_.find_special_token_id("<|message|>");
-    if (muse_eot_tok_id_ >= 0) extra_eos_ids_.push_back(muse_eot_tok_id_);
-  } else if (fam == model::Family::Gemma4) {
-    const int32_t turn_end = tok_.find_special_token_id("<turn|>");
-    if (turn_end >= 0) extra_eos_ids_.push_back(turn_end);
-    thought_end_tok_id_ = tok_.find_special_token_id("<channel|>");
-  } else if (fam == model::Family::Gemma2 || fam == model::Family::Gemma3) {
-    const int32_t eot = tok_.find_special_token_id("<end_of_turn>");
-    if (eot >= 0) extra_eos_ids_.push_back(eot);
-  } else if (fam == model::Family::Qwen) {
-    const int32_t ime = tok_.find_special_token_id("<|im_end|>");
-    if (ime >= 0) extra_eos_ids_.push_back(ime);
-  } else if (fam == model::Family::Llama) {
-    const int32_t eot = tok_.find_special_token_id("<|eot_id|>");
-    if (eot >= 0) extra_eos_ids_.push_back(eot);
-  }
-
-  all_end_toks_ = extra_eos_ids_;
-  if (tok_.eos_id() >= 0 &&
-      std::find(all_end_toks_.begin(), all_end_toks_.end(), tok_.eos_id()) == all_end_toks_.end()) {
-    all_end_toks_.push_back(tok_.eos_id());
-  }
-
-  const int ns = std::max(1, target_.max_slots());
-  slot_caches_.resize(static_cast<size_t>(ns));
-  slots_snap_.resize(static_cast<size_t>(ns));
-  for (int s = 0; s < ns; ++s) {
-    slots_snap_[static_cast<size_t>(s)].id = s;
-    slots_snap_[static_cast<size_t>(s)].state = "idle";
-  }
-  kv_pool_snap_ = target_.kv_pool_stats();
+    : OpenAIServer(std::move(cfg)) {
+  LoadedModelRuntime rt;
+  rt.model_id = cfg_.model_id;
+  rt.target = &target;
+  rt.companion_drafter = companion_drafter;
+  rt.dflash_drafter = dflash_drafter;
+  rt.vision_encoder = vision_encoder;
+  rt.tokenizer = &tokenizer;
+  rt.max_context = cfg_.max_context;
+  rt.default_spec_window = cfg_.default_spec_window;
+  rt.size_bytes = target.spec().total_model_bytes();
+  rt.vram_bytes = target.split_plan().total_vram_used_bytes;
+  install_runtime(std::move(rt));
 }
 
 OpenAIServer::~OpenAIServer() {
   request_stop();
-  stop_scheduler();
+  {
+    std::lock_guard<std::mutex> llk(listen_mu_);
+    if (listen_sock_valid_) {
+      close_native_sock(static_cast<NativeSock>(listen_sock_));
+      listen_sock_ = static_cast<uintptr_t>(kInvalidSock);
+      listen_sock_valid_ = false;
+    }
+  }
+  // Wake & stop any active scheduler first so blocked workers unblock before joining!
+  {
+    std::shared_ptr<ActiveRuntime> ar;
+    {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      ar = active_rt_;
+    }
+    if (ar) ar->stop_scheduler();
+  }
   join_all_workers();
+  unload_runtime();
 }
 
 void OpenAIServer::request_stop() {
   stop_requested_.store(true, std::memory_order_release);
 }
 
-void OpenAIServer::stop_scheduler() {
-  stop_requested_.store(true, std::memory_order_release);
-  sched_cv_.notify_all();
-  if (scheduler_thread_.joinable()) {
-    scheduler_thread_.join();
+void OpenAIServer::set_model_catalog(std::vector<ModelCatalogInfo> catalog) {
+  std::unique_lock<std::shared_mutex> lk(runtime_mu_);
+  catalog_ = std::move(catalog);
+  if (active_rt_) {
+    const std::string& aid = active_rt_->rt.model_id;
+    for (auto& m : catalog_) {
+      m.loaded = (m.id == aid);
+    }
   }
 }
 
-bool OpenAIServer::is_stop_tok(int32_t tok_id) const {
-  if (tok_.eos_id() >= 0 && tok_id == tok_.eos_id()) return true;
-  for (int32_t e : extra_eos_ids_) {
-    if (e >= 0 && tok_id == e) return true;
-  }
-  return false;
+void OpenAIServer::set_model_loader(RouterModelLoader loader) {
+  std::lock_guard<std::mutex> slk(swap_mu_);
+  model_loader_ = std::move(loader);
 }
 
-std::shared_ptr<const spec::VocabByteTrie> OpenAIServer::get_or_build_vocab_trie() {
-  std::lock_guard<std::mutex> lk(vocab_trie_mu_);
-  if (!vocab_trie_) {
-    vocab_trie_ = spec::VocabByteTrie::build(tok_);
+void OpenAIServer::set_loading_state(bool loading, std::string model_label, std::string error_msg) {
+  std::unique_lock<std::shared_mutex> lk(runtime_mu_);
+  loading_ = loading;
+  loading_model_ = std::move(model_label);
+  load_error_ = std::move(error_msg);
+}
+
+bool OpenAIServer::load_initial_runtime(const std::string& model_id,
+                                        std::function<LoadedModelRuntime()> loader,
+                                        std::string& err_out) {
+  err_out.clear();
+  std::lock_guard<std::mutex> slk(swap_mu_);
+  if (stop_requested_.load(std::memory_order_acquire)) {
+    set_loading_state(false, {}, {});
+    err_out = "Server stopping";
+    return false;
   }
-  return vocab_trie_;
+  set_loading_state(true, model_id, {});
+  try {
+    LoadedModelRuntime loaded = loader();
+    if (stop_requested_.load(std::memory_order_acquire)) {
+      set_loading_state(false, {}, {});
+      err_out = "Server stopping";
+      return false;
+    }
+    install_runtime(std::move(loaded));
+    return true;
+  } catch (const std::exception& e) {
+    err_out = e.what();
+    set_loading_state(false, {}, err_out);
+    return false;
+  }
+}
+
+void OpenAIServer::install_runtime(LoadedModelRuntime rt) {
+  if (!rt.target || !rt.tokenizer) {
+    vx::fail("OpenAIServer::install_runtime: target engine and tokenizer must be non-null");
+  }
+  if (rt.model_id.empty()) rt.model_id = cfg_.model_id;
+  if (rt.max_context <= 0) rt.max_context = cfg_.max_context;
+  if (rt.size_bytes == 0) rt.size_bytes = rt.target->spec().total_model_bytes();
+  if (rt.vram_bytes == 0) rt.vram_bytes = rt.target->split_plan().total_vram_used_bytes;
+
+  auto new_rt = std::make_shared<ActiveRuntime>(
+      std::move(rt), cfg_,
+      completed_requests_, failed_requests_,
+      total_prompt_tokens_, total_cached_prompt_tokens_, total_generated_tokens_);
+
+  std::shared_ptr<ActiveRuntime> old_rt;
+  {
+    std::unique_lock<std::shared_mutex> lk(runtime_mu_);
+    old_rt = std::move(active_rt_);
+    active_rt_ = std::move(new_rt);
+    loading_ = false;
+    loading_model_.clear();
+    load_error_.clear();
+
+    const std::string& mid = active_rt_->rt.model_id;
+    bool found_in_cat = false;
+    for (auto& m : catalog_) {
+      if (m.id == mid) {
+        m.loaded = true;
+        m.context_length = active_rt_->cfg_.max_context;
+        m.has_vision = (active_rt_->vision_encoder_ != nullptr);
+        m.has_drafter = (active_rt_->dflash_drafter_ != nullptr || active_rt_->companion_drafter_ != nullptr);
+        m.has_tools = (active_rt_->target_.spec().family == model::Family::MuseGlimmer);
+        m.has_thinking = (active_rt_->target_.spec().family == model::Family::MuseGlimmer ||
+                          active_rt_->target_.spec().family == model::Family::Gemma4 ||
+                          active_rt_->target_.spec().family == model::Family::Qwen);
+        if (m.family.empty()) m.family = model::family_name(active_rt_->target_.spec().family);
+        if (m.quant.empty() && !active_rt_->rt.quant_hint.empty()) m.quant = active_rt_->rt.quant_hint;
+        if (m.size_bytes == 0) m.size_bytes = active_rt_->rt.size_bytes;
+        m.vram_bytes = active_rt_->rt.vram_bytes;
+        found_in_cat = true;
+      } else {
+        m.loaded = false;
+      }
+    }
+    if (!found_in_cat) {
+      ModelCatalogInfo info;
+      info.id = mid;
+      info.family = model::family_name(active_rt_->target_.spec().family);
+      info.quant = !active_rt_->rt.quant_hint.empty()
+                       ? active_rt_->rt.quant_hint
+                       : std::string(vx::ggml_type_name(active_rt_->target_.spec().ffn_type));
+      info.size_bytes = active_rt_->rt.size_bytes;
+      info.vram_bytes = active_rt_->rt.vram_bytes;
+      info.context_length = active_rt_->cfg_.max_context;
+      info.loaded = true;
+      info.has_vision = (active_rt_->vision_encoder_ != nullptr);
+      info.has_drafter = (active_rt_->dflash_drafter_ != nullptr || active_rt_->companion_drafter_ != nullptr);
+      info.has_tools = (active_rt_->target_.spec().family == model::Family::MuseGlimmer);
+      info.has_thinking = (active_rt_->target_.spec().family == model::Family::MuseGlimmer ||
+                           active_rt_->target_.spec().family == model::Family::Gemma4 ||
+                           active_rt_->target_.spec().family == model::Family::Qwen);
+      catalog_.push_back(std::move(info));
+    }
+  }
+  if (old_rt) {
+    old_rt->stop_scheduler();
+    old_rt.reset();
+  }
+}
+
+void OpenAIServer::unload_runtime() {
+  std::shared_ptr<ActiveRuntime> old_rt;
+  {
+    std::unique_lock<std::shared_mutex> lk(runtime_mu_);
+    old_rt = std::move(active_rt_);
+    for (auto& m : catalog_) m.loaded = false;
+  }
+  if (old_rt) {
+    old_rt->stop_scheduler();
+    old_rt.reset();
+  }
+}
+
+std::vector<ModelCatalogInfo> OpenAIServer::snapshot_catalog_unlocked() const {
+  if (!catalog_.empty()) return catalog_;
+  std::vector<ModelCatalogInfo> out;
+  if (active_rt_) {
+    ModelCatalogInfo info;
+    info.id = active_rt_->rt.model_id;
+    info.family = model::family_name(active_rt_->target_.spec().family);
+    info.quant = !active_rt_->rt.quant_hint.empty()
+                     ? active_rt_->rt.quant_hint
+                     : std::string(vx::ggml_type_name(active_rt_->target_.spec().ffn_type));
+    info.size_bytes = active_rt_->rt.size_bytes;
+    info.vram_bytes = active_rt_->rt.vram_bytes;
+    info.context_length = active_rt_->cfg_.max_context;
+    info.loaded = true;
+    info.has_vision = (active_rt_->vision_encoder_ != nullptr);
+    info.has_drafter = (active_rt_->dflash_drafter_ != nullptr || active_rt_->companion_drafter_ != nullptr);
+    info.has_tools = (active_rt_->target_.spec().family == model::Family::MuseGlimmer);
+    info.has_thinking = (active_rt_->target_.spec().family == model::Family::MuseGlimmer ||
+                         active_rt_->target_.spec().family == model::Family::Gemma4 ||
+                         active_rt_->target_.spec().family == model::Family::Qwen);
+    out.push_back(std::move(info));
+  } else if (loading_ && !loading_model_.empty()) {
+    ModelCatalogInfo info;
+    info.id = loading_model_;
+    info.context_length = cfg_.max_context;
+    info.loaded = false;
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+bool OpenAIServer::ensure_model_loaded(const std::string& requested_model, std::string& err_out) {
+  while (true) {
+    if (stop_requested_.load(std::memory_order_acquire)) {
+      err_out = "Server shutting down";
+      return false;
+    }
+    bool wait_for_active_load = false;
+    {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      if (active_rt_) {
+        if (requested_model.empty() || requested_model == active_rt_->rt.model_id || !cfg_.router_mode) {
+          return true;
+        }
+      }
+      if (loading_) {
+        if (!cfg_.router_mode) {
+          err_out = "Model '" + loading_model_ + "' is still loading into GPU VRAM; retry shortly";
+          return false;
+        }
+        wait_for_active_load = true;
+      }
+    }
+    if (wait_for_active_load) {
+      // Serialize behind active initial load / Router swap instead of racing GPU VRAM or returning spurious 503!
+      std::lock_guard<std::mutex> slk(swap_mu_);
+      continue;
+    }
+
+    std::lock_guard<std::mutex> slk(swap_mu_);
+    if (stop_requested_.load(std::memory_order_acquire)) {
+      err_out = "Server shutting down";
+      return false;
+    }
+    {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      if (active_rt_) {
+        if (requested_model.empty() || requested_model == active_rt_->rt.model_id || !model_loader_) {
+          return true;
+        }
+      }
+      if (!model_loader_) {
+        if (!load_error_.empty()) {
+          err_out = "Model failed to load: " + load_error_;
+        } else {
+          err_out = "No model is currently loaded";
+        }
+        return false;
+      }
+    }
+
+    std::string target_id = requested_model;
+    if (target_id.empty()) {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      if (!catalog_.empty()) target_id = catalog_.front().id;
+    }
+    if (target_id.empty()) {
+      err_out = "No model specified and model catalog is empty";
+      return false;
+    }
+
+    // Unload previous model FIRST so 100% of GPU VRAM is freed before loading the next model!
+    unload_runtime();
+    set_loading_state(true, target_id, {});
+    try {
+      LoadedModelRuntime loaded = model_loader_(target_id);
+      if (stop_requested_.load(std::memory_order_acquire)) {
+        set_loading_state(false, {}, {});
+        err_out = "Server shutting down";
+        return false;
+      }
+      install_runtime(std::move(loaded));
+      return true;
+    } catch (const std::exception& e) {
+      set_loading_state(false, {}, e.what());
+      err_out = std::string("Failed loading model '") + target_id + "': " + e.what();
+      return false;
+    }
+  }
 }
 
 void OpenAIServer::reap_finished_workers() {
@@ -4348,36 +4607,10 @@ void OpenAIServer::join_all_workers() {
   }
 }
 
-void OpenAIServer::arm_multislot_taps() {
-  if (!dflash_drafter_ || dflash_drafter_->max_slots() <= 0) return;
-  if (multislot_taps_armed_) return;
-  target_.configure_target_taps_multi_slot(
-      dflash_drafter_->spec().target_layer_ids,
-      [this](int sid, const uint16_t* d_taps, int start_pos, int n_tok) {
-        if (dflash_drafter_ && sid >= 0 && sid < dflash_drafter_->max_slots()) {
-          dflash_drafter_->ingest_contiguous_taps_slot(sid, d_taps, start_pos, n_tok);
-        }
-      });
-  multislot_taps_armed_ = true;
-}
-
-void OpenAIServer::serve_forever() {
+void OpenAIServer::bind_listening_socket() {
   ensure_sockets_init();
-  stop_requested_.store(false, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> lk(sched_mu_);
-    scheduler_stopped_ = false;
-  }
-
-  // Validate & arm multi-slot DFlash taps synchronously BEFORE binding socket / spawning scheduler thread.
-  if (dflash_drafter_ && dflash_drafter_->max_slots() > 1) {
-    if (const cudaError_t dev_err = cudaSetDevice(target_.device_id()); dev_err != cudaSuccess) {
-      (void)cudaGetLastError();
-      vx::fail("OpenAIServer: CUDA device selection failed (device={}): {}",
-               target_.device_id(), cudaGetErrorString(dev_err));
-    }
-    arm_multislot_taps();
-  }
+  std::lock_guard<std::mutex> llk(listen_mu_);
+  if (listen_sock_valid_) return;
 
   const std::string port_str = std::to_string(cfg_.port);
   const bool wildcard = (cfg_.host.empty() || cfg_.host == "*");
@@ -4423,31 +4656,47 @@ void OpenAIServer::serve_forever() {
   if (lsock == kInvalidSock) {
     vx::fail("OpenAIServer: bind/listen({}:{}) failed (port already in use?)", cfg_.host, cfg_.port);
   }
+  listen_sock_ = static_cast<uintptr_t>(lsock);
+  listen_sock_valid_ = true;
+}
 
-  // Launch dedicated GPU continuous-batching scheduler thread.
-  scheduler_thread_ = std::thread([this]() { this->scheduler_loop(); });
+void OpenAIServer::serve_forever() {
+  bind_listening_socket();
+  stop_requested_.store(false, std::memory_order_release);
 
-  const auto pool_st = target_.kv_pool_stats();
-  std::printf("[SERVER] VoltaXceed-Dense OpenAI HTTP/1.1 Keep-Alive + SSE Server listening on http://%s:%u\n",
+  NativeSock lsock = kInvalidSock;
+  {
+    std::lock_guard<std::mutex> llk(listen_mu_);
+    lsock = static_cast<NativeSock>(listen_sock_);
+  }
+
+  std::printf("[SERVER] VoltaXceed-Dense HTTP/1.1 Keep-Alive + Multi-Protocol Server listening on http://%s:%u\n",
               cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-  std::printf("[SERVER]   * Continuous Batching: %d KV slot(s) x %d ctx | KV=%s (Paged %d blks / %d tok, chunk=%d)\n",
-              target_.max_slots(),
-              cfg_.max_context,
-              kv_format_name(target_.kv_format()),
-              pool_st.total_blocks,
-              pool_st.total_token_capacity,
-              std::max(64, cfg_.chunked_prefill_size));
-  std::printf("[SERVER]   * Playground UI  : http://%s:%u/\n",
+  {
+    std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+    if (active_rt_) {
+      const auto pool_st = active_rt_->target_.kv_pool_stats();
+      std::printf("[SERVER]   * Continuous Batching: %d KV slot(s) x %d ctx | KV=%s (Paged %d blks / %d tok, chunk=%d)\n",
+                  active_rt_->target_.max_slots(),
+                  active_rt_->cfg_.max_context,
+                  kv_format_name(active_rt_->target_.kv_format()),
+                  pool_st.total_blocks,
+                  pool_st.total_token_capacity,
+                  std::max(64, active_rt_->cfg_.chunked_prefill_size));
+    } else if (loading_) {
+      std::printf("[SERVER]   * Startup Mode   : Async loading (%s) — /health returns 503 until ready\n",
+                  loading_model_.c_str());
+    } else if (cfg_.router_mode) {
+      std::printf("[SERVER]   * Router Mode    : %zu model(s) cataloged (on-demand load/unload)\n",
+                  catalog_.size());
+    }
+  }
+  std::printf("[SERVER]   * WebUI          : http://%s:%u/  (or /ui)\n",
               cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-  std::printf("[SERVER]   * Models API     : http://%s:%u/v1/models\n",
-              cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-  std::printf("[SERVER]   * Chat API       : http://%s:%u/v1/chat/completions\n",
-              cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-  std::printf("[SERVER]   * Completions API: http://%s:%u/v1/completions\n",
-              cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-  std::printf("[SERVER]   * Embeddings API : http://%s:%u/v1/embeddings\n",
-              cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
-  std::printf("[SERVER]   * Ops & Utility  : /tokenize  /detokenize  /slots  /metrics  /health\n");
+  std::printf("[SERVER]   * OpenAI API     : /v1/models  /v1/chat/completions  /v1/completions  /v1/responses  /v1/embeddings\n");
+  std::printf("[SERVER]   * Anthropic API  : /v1/messages  /v1/messages/count_tokens\n");
+  std::printf("[SERVER]   * Ollama API     : /api/tags  /api/ps  /api/show  /api/chat  /api/generate  /api/version\n");
+  std::printf("[SERVER]   * Ops & Utility  : /health  /props  /slots  /metrics  /tokenize  /detokenize  /v1/models/load|unload\n");
 
   const int max_conns = std::max(1, cfg_.max_connections);
 
@@ -4497,7 +4746,7 @@ void OpenAIServer::serve_forever() {
       std::lock_guard<std::mutex> lk(workers_mu_);
       if (static_cast<int>(workers_.size()) >= max_conns) {
         send_json_error(csock, 503, "Service Unavailable",
-                        "Server busy: maximum concurrent connection limit reached");
+                        "Server busy: maximum concurrent connection limit reached", cfg_.cors_origin);
         close_native_sock(csock);
         continue;
       }
@@ -4520,15 +4769,303 @@ void OpenAIServer::serve_forever() {
     }
   }
 
-  close_native_sock(lsock);
-  stop_scheduler();
+  {
+    std::lock_guard<std::mutex> llk(listen_mu_);
+    if (listen_sock_valid_) {
+      close_native_sock(static_cast<NativeSock>(listen_sock_));
+      listen_sock_ = static_cast<uintptr_t>(kInvalidSock);
+      listen_sock_valid_ = false;
+    }
+  }
+  {
+    std::shared_ptr<ActiveRuntime> ar;
+    {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      ar = active_rt_;
+    }
+    if (ar) ar->stop_scheduler();
+  }
   join_all_workers();
+  unload_runtime();
 }
 
-size_t OpenAIServer::compute_slot_prefix_lcp(int slot_id,
-                                             std::span<const int32_t> prompt_ids,
-                                             std::span<const uint64_t> req_img_hashes,
-                                             std::span<const engine::MultimodalEmbedSpan> mm_spans) const {
+bool OpenAIServer::prepare_canonical_prompt(ActiveRuntime& ar,
+                                            const CanonicalChatInput& in,
+                                            PreparedCanonicalPrompt& out,
+                                            int& err_http,
+                                            std::string& err_msg) {
+  out = PreparedCanonicalPrompt{};
+  err_http = 400;
+  err_msg.clear();
+
+  out.tool_policy.mode = in.tool_choice;
+  out.tool_policy.forced_name = in.forced_tool_name;
+  for (const auto& td : in.tools) out.tool_policy.allowed_names.push_back(td.name);
+  if (out.tool_policy.mode == ToolChoiceMode::Specific &&
+      std::find(out.tool_policy.allowed_names.begin(), out.tool_policy.allowed_names.end(),
+                out.tool_policy.forced_name) == out.tool_policy.allowed_names.end()) {
+    err_http = 400;
+    err_msg = "Forced tool '" + out.tool_policy.forced_name + "' is not declared in 'tools'";
+    return false;
+  }
+
+  out.tool_choice = "auto";
+  if (out.tool_policy.mode == ToolChoiceMode::None) out.tool_choice = "none";
+  else if (out.tool_policy.mode == ToolChoiceMode::Required) out.tool_choice = "required";
+  else if (out.tool_policy.mode == ToolChoiceMode::Specific) out.tool_choice = out.tool_policy.forced_name;
+
+  out.is_muse = (ar.target_.spec().family == model::Family::MuseGlimmer);
+  out.has_json_schema = !in.response_schema_json.empty();
+  out.active_tools = out.tool_policy.allows_any_tool();
+
+  out.enable_thinking = in.has_explicit_thinking ? in.explicit_thinking : false;
+  out.reasoning_effort = !in.reasoning_effort.empty() ? in.reasoning_effort : (out.is_muse ? "auto" : "");
+  if (out.has_json_schema && !out.active_tools) {
+    out.enable_thinking = false;
+    if (out.is_muse) out.reasoning_effort = "none";
+  }
+  if (!validate_tool_choice_runtime_support(ar.target_.spec().family, out.tool_policy, out.has_json_schema, err_msg)) {
+    err_http = 400;
+    return false;
+  }
+  if (out.is_muse && !in.has_explicit_thinking && (!out.has_json_schema || out.active_tools)) {
+    out.enable_thinking =
+        should_use_muse_thinking_auto(in.messages, /*has_json_schema=*/(out.has_json_schema && !out.active_tools));
+  }
+
+  std::vector<std::string> all_image_sources;
+  for (const auto& m : in.messages) {
+    for (const auto& src : m.images) all_image_sources.push_back(src);
+  }
+  if (!all_image_sources.empty() && !ar.vision_encoder_) {
+    err_http = 400;
+    err_msg = "Image inputs require starting vxd serve with --mmproj <vision.gguf>";
+    return false;
+  }
+
+  const bool muse_thinking_disabled =
+      (!out.enable_thinking) || (out.reasoning_effort == "none" || out.reasoning_effort == "off");
+  out.force_direct_user_prefill = out.has_json_schema && !out.active_tools;
+  out.muse_direct_user_prefill =
+      out.is_muse && (out.force_direct_user_prefill || (muse_thinking_disabled && !out.active_tools));
+
+  out.raw_prompt_ids = encode_chat_messages(
+      ar.tok_, ar.target_.spec().family, in.messages, out.enable_thinking, out.reasoning_effort,
+      in.tools, out.tool_choice, out.force_direct_user_prefill, ar.target_.spec().arch_str);
+  if (out.raw_prompt_ids.empty()) {
+    err_http = 400;
+    err_msg = "Encoded prompt is empty";
+    return false;
+  }
+
+  if (!all_image_sources.empty()) {
+    out.raw_img_buffers.reserve(all_image_sources.size());
+    out.req_img_hashes.reserve(all_image_sources.size());
+    try {
+      for (const auto& src : all_image_sources) {
+        auto bytes = vision::load_image_bytes_from_source(src, ar.cfg_.allow_local_images, ar.cfg_.allow_remote_images);
+        out.req_img_hashes.push_back(fnv1a_hash_bytes(bytes));
+        out.raw_img_buffers.push_back(std::move(bytes));
+      }
+    } catch (const std::exception& e) {
+      err_http = 400;
+      err_msg = std::string("Image load rejected: ") + e.what();
+      return false;
+    }
+  }
+  return true;
+}
+
+bool OpenAIServer::run_canonical_chat(ActiveRuntime& ar,
+                                      const CanonicalChatInput& in,
+                                      uintptr_t sock_handle,
+                                      const std::string& req_id,
+                                      int64_t created_ts,
+                                      const CanonicalDeltaCallback& on_delta,
+                                      CanonicalChatOutcome& out,
+                                      int& err_http,
+                                      std::string& err_msg) {
+  const NativeSock csock = static_cast<NativeSock>(sock_handle);
+  out = CanonicalChatOutcome{};
+  out.id = req_id;
+  out.model = ar.cfg_.model_id;
+  out.created_unix = created_ts;
+  err_http = 400;
+  err_msg.clear();
+
+  PreparedCanonicalPrompt prep;
+  if (!prepare_canonical_prompt(ar, in, prep, err_http, err_msg)) {
+    return false;
+  }
+  const bool is_muse = prep.is_muse;
+  const bool has_json_schema = prep.has_json_schema;
+  const bool active_tools = prep.active_tools;
+
+  std::shared_ptr<spec::JsonSchemaGrammar> grammar;
+  std::unordered_map<std::string, std::shared_ptr<spec::JsonSchemaGrammar>> tool_grammars;
+  std::shared_ptr<const spec::VocabByteTrie> trie;
+  auto need_trie = [&]() -> std::shared_ptr<const spec::VocabByteTrie> {
+    if (!trie) trie = ar.get_or_build_vocab_trie();
+    return trie;
+  };
+  if (has_json_schema) {
+    std::vector<int32_t> rf_end_toks = ar.all_end_toks_;
+    if (is_muse && active_tools && ar.thought_end_tok_id_ >= 0 &&
+        std::find(rf_end_toks.begin(), rf_end_toks.end(), ar.thought_end_tok_id_) == rf_end_toks.end()) {
+      rf_end_toks.push_back(ar.thought_end_tok_id_);
+    }
+    try {
+      grammar = std::make_shared<spec::JsonSchemaGrammar>(in.response_schema_json, need_trie(), rf_end_toks);
+    } catch (const std::exception& e) {
+      err_http = 400;
+      err_msg = std::string("Invalid JSON Schema: ") + e.what();
+      return false;
+    }
+  }
+  bool any_strict_tool = false;
+  if (is_muse && active_tools) {
+    std::vector<int32_t> tool_end_toks = ar.all_end_toks_;
+    if (ar.thought_end_tok_id_ >= 0 &&
+        std::find(tool_end_toks.begin(), tool_end_toks.end(), ar.thought_end_tok_id_) == tool_end_toks.end()) {
+      tool_end_toks.push_back(ar.thought_end_tok_id_);
+    }
+    for (const auto& td : in.tools) {
+      if (td.strict) any_strict_tool = true;
+      if (!prep.tool_policy.is_tool_allowed(td.name) || td.parameters_json.empty()) continue;
+      try {
+        tool_grammars[td.name] =
+            std::make_shared<spec::JsonSchemaGrammar>(td.parameters_json, need_trie(), tool_end_toks);
+      } catch (const std::exception& e) {
+        if (td.strict) {
+          err_http = 400;
+          err_msg = "Invalid strict tool '" + td.name + "' parameters JSON Schema: " + e.what();
+          return false;
+        }
+      }
+    }
+  }
+
+  spec::SpecConfig scfg;
+  scfg.window_size = ar.cfg_.default_spec_window;
+  scfg.temperature = in.temperature;
+  scfg.top_p = in.top_p;
+  scfg.top_k = in.top_k;
+  scfg.min_p = in.min_p;
+  scfg.repetition_penalty = in.repetition_penalty;
+  scfg.presence_penalty = in.presence_penalty;
+  scfg.frequency_penalty = in.frequency_penalty;
+  scfg.seed = in.has_seed ? in.seed
+                          : ((in.temperature > 0.0f)
+                                 ? static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
+                                 : 42ull);
+  scfg.relax_r = (scfg.temperature <= 0.0f && !grammar && tool_grammars.empty()) ? ar.cfg_.default_relax_r : 0.0f;
+  scfg.relax_r_prose =
+      (scfg.temperature <= 0.0f && !grammar && tool_grammars.empty()) ? ar.cfg_.default_relax_r_prose : 0.0f;
+  scfg.adaptive_relax = true;
+
+  const int eff_max_tok =
+      (in.max_tokens > 0) ? std::min(in.max_tokens, ar.cfg_.max_context)
+                          : std::min(resolve_default_max_tokens(), ar.cfg_.max_context);
+
+  auto breq = std::make_shared<BatchRequest>();
+  breq->req_num = req_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  breq->cmpl_id = req_id;
+  breq->created_ts = created_ts;
+  breq->is_chat = true;
+  breq->stream = in.stream;
+  breq->canonical_mode = true;
+  breq->max_tokens = std::max(1, eff_max_tok);
+  breq->scfg = std::move(scfg);
+  breq->stop_seqs = in.stop_sequences;
+  breq->raw_prompt_ids = std::move(prep.raw_prompt_ids);
+  breq->raw_img_buffers = std::move(prep.raw_img_buffers);
+  breq->req_img_hashes = std::move(prep.req_img_hashes);
+  breq->tools = in.tools;
+  breq->tool_policy = std::move(prep.tool_policy);
+  breq->enable_thinking = prep.enable_thinking;
+  breq->muse_direct_user_prefill = prep.muse_direct_user_prefill;
+  breq->active_tools = active_tools;
+  breq->grammar = std::move(grammar);
+  breq->tool_grammars = std::move(tool_grammars);
+  breq->any_strict_tool = any_strict_tool;
+
+  total_requests_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(ar.sched_mu_);
+    if (ar.scheduler_stopped_ || ar.stop_requested_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire)) {
+      err_http = 503;
+      err_msg = "Server shutting down or switching models";
+      return false;
+    }
+    ar.pending_queue_.push_back(breq);
+    ar.pending_req_count_.store(static_cast<int>(ar.pending_queue_.size() + ar.pending_embed_queue_.size()),
+                                std::memory_order_release);
+  }
+  ar.sched_cv_.notify_one();
+
+  while (true) {
+    std::deque<BatchRequest::CanonicalEvent> events;
+    bool done = false;
+    {
+      std::unique_lock<std::mutex> lk(breq->mu);
+      while (breq->canonical_events.empty() && !breq->finished) {
+        breq->cv.wait_for(lk, std::chrono::milliseconds(50),
+                          [&]() { return !breq->canonical_events.empty() || breq->finished; });
+        if (breq->canonical_events.empty() && !breq->finished && is_client_socket_disconnected(csock)) {
+          breq->cancelled.store(true, std::memory_order_release);
+          err_http = 499;
+          err_msg = "Client disconnected";
+          return false;
+        }
+      }
+      events.swap(breq->canonical_events);
+      done = breq->finished;
+    }
+    if (on_delta) {
+      for (const auto& ev : events) {
+        bool ok = true;
+        if (ev.kind == BatchRequest::CanonicalEvent::Kind::Content) {
+          ok = on_delta(ev.text, {}, nullptr);
+        } else if (ev.kind == BatchRequest::CanonicalEvent::Kind::Reasoning) {
+          ok = on_delta({}, ev.text, nullptr);
+        } else if (ev.kind == BatchRequest::CanonicalEvent::Kind::Tool) {
+          ok = on_delta({}, {}, &ev.tool);
+        }
+        if (!ok) {
+          breq->cancelled.store(true, std::memory_order_release);
+          err_http = 499;
+          err_msg = "Client disconnected";
+          return false;
+        }
+      }
+    }
+    if (done) break;
+  }
+
+  if (breq->error_status != 0) {
+    err_http = breq->error_status;
+    err_msg = breq->error_msg;
+    return false;
+  }
+
+  out.content = std::move(breq->canonical_content);
+  out.reasoning = std::move(breq->canonical_reasoning);
+  out.tool_calls = std::move(breq->canonical_tool_calls);
+  out.stop_reason = std::move(breq->canonical_stop_reason);
+  out.prompt_tokens = breq->reported_prompt_tokens;
+  out.cached_prompt_tokens = breq->final_res.reused_prefix_tokens;
+  out.completion_tokens = breq->reported_completion_tokens;
+  out.prefill_ms = breq->final_res.prefill_ms;
+  out.gen_ms = breq->final_res.gen_ms;
+  return true;
+}
+
+size_t OpenAIServer::ActiveRuntime::compute_slot_prefix_lcp(
+    int slot_id,
+    std::span<const int32_t> prompt_ids,
+    std::span<const uint64_t> req_img_hashes,
+    std::span<const engine::MultimodalEmbedSpan> mm_spans) const {
   if (prompt_ids.empty() || slot_id < 0 || static_cast<size_t>(slot_id) >= slot_caches_.size()) return 0;
   const auto& sc = slot_caches_[static_cast<size_t>(slot_id)];
   if (sc.tokens.empty()) return 0;
@@ -4563,7 +5100,7 @@ size_t OpenAIServer::compute_slot_prefix_lcp(int slot_id,
   return lcp;
 }
 
-void OpenAIServer::scheduler_loop() {
+void OpenAIServer::ActiveRuntime::scheduler_loop() {
   const int num_slots = std::max(1, target_.max_slots());
   const int V = target_.spec().n_vocab;
   const int embd = target_.spec().n_embd;
@@ -6289,53 +6826,98 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
   } cleanup{csock};
 
   auto handle_one = [&](const HttpRequest& req, bool ka) -> bool {
-    const std::string cors_origin = resolve_cors_origin(req.header("origin"), !cfg_.api_key.empty());
+    const std::string cors_origin =
+        resolve_cors_origin(req.header("origin"), !cfg_.api_key.empty(), cfg_.cors_origin);
 
     if (req.method == "OPTIONS") {
       send_http_response(csock, 204, "No Content", "text/plain; charset=utf-8", "", cors_origin, false, ka);
       return ka;
     }
 
-    // Enforce Bearer API key authentication across ALL non-exempt routes.
-    if (!verify_bearer_auth(cfg_.api_key, req.method, req.path, req.header("authorization"))) {
-      send_json_error(csock, 401, "Unauthorized", "Invalid or missing Bearer API key", cors_origin, ka);
+    // Enforce Bearer OR x-api-key authentication across ALL non-exempt routes.
+    if (!verify_bearer_auth(cfg_.api_key, req.method, req.path, req.header("authorization")) &&
+        !verify_x_api_key_auth(cfg_.api_key, req.method, req.path, req.header("x-api-key"))) {
+      send_json_error(csock, 401, "Unauthorized", "Invalid or missing API key", cors_origin, ka);
       return ka;
     }
 
-    if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+    if (req.method == "GET" && (req.path == "/" || req.path == "/index.html" || req.path == "/ui")) {
       send_http_response(csock, 200, "OK", "text/html; charset=utf-8", playground_html_view(), cors_origin, false, ka);
       return ka;
     }
 
     if ((req.method == "GET" || req.method == "HEAD") && (req.path == "/health" || req.path == "/v1/health")) {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      if (!active_rt_) {
+        vx::JsonWriter jw;
+        jw.begin_object();
+        if (loading_) {
+          jw.key("status").value("loading");
+          jw.key("model").value(loading_model_);
+          jw.key("router_mode").value(cfg_.router_mode);
+          jw.end_object();
+          send_http_response(csock, 503, "Service Unavailable", "application/json; charset=utf-8", jw.str(),
+                             cors_origin, /*head_only=*/(req.method == "HEAD"), ka);
+          return ka;
+        }
+        if (!load_error_.empty()) {
+          jw.key("status").value("error");
+          jw.key("error").value(load_error_);
+          jw.end_object();
+          send_http_response(csock, 503, "Service Unavailable", "application/json; charset=utf-8", jw.str(),
+                             cors_origin, /*head_only=*/(req.method == "HEAD"), ka);
+          return ka;
+        }
+        if (cfg_.router_mode) {
+          jw.key("status").value("ok");
+          jw.key("router_mode").value(true);
+          jw.key("loaded").value(false);
+          jw.key("models_available").value(static_cast<int64_t>(catalog_.size()));
+          jw.key("default_max_tokens").value(resolve_default_max_tokens());
+          jw.end_object();
+          send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(),
+                             cors_origin, /*head_only=*/(req.method == "HEAD"), ka);
+          return ka;
+        }
+        jw.key("status").value("unloaded");
+        jw.end_object();
+        send_http_response(csock, 503, "Service Unavailable", "application/json; charset=utf-8", jw.str(),
+                           cors_origin, /*head_only=*/(req.method == "HEAD"), ka);
+        return ka;
+      }
+
+      const ActiveRuntime& ar = *active_rt_;
       engine::KvPoolStats kps;
       {
-        std::lock_guard<std::mutex> slk(slots_snap_mu_);
-        kps = kv_pool_snap_;
+        std::lock_guard<std::mutex> slk(ar.slots_snap_mu_);
+        kps = ar.kv_pool_snap_;
       }
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("status").value("ok");
-      jw.key("model").value(cfg_.model_id);
-      jw.key("family").value(model::family_name(target_.spec().family));
-      jw.key("dflash").value(dflash_drafter_ != nullptr);
-      jw.key("vision").value(vision_encoder_ != nullptr);
-      if (vision_encoder_) {
-        jw.key("vision_mode").value(vision::vision_mode_name(vision_encoder_->placement().effective_mode));
-        jw.key("vision_vram_layers").value(vision_encoder_->placement().vram_layers);
-        jw.key("vision_total_layers").value(vision_encoder_->placement().total_layers);
+      jw.key("model").value(ar.cfg_.model_id);
+      jw.key("family").value(model::family_name(ar.target_.spec().family));
+      jw.key("dflash").value(ar.dflash_drafter_ != nullptr);
+      jw.key("vision").value(ar.vision_encoder_ != nullptr);
+      if (ar.vision_encoder_) {
+        jw.key("vision_mode").value(vision::vision_mode_name(ar.vision_encoder_->placement().effective_mode));
+        jw.key("vision_vram_layers").value(ar.vision_encoder_->placement().vram_layers);
+        jw.key("vision_total_layers").value(ar.vision_encoder_->placement().total_layers);
       }
-      jw.key("spec_window").value(cfg_.default_spec_window);
-      jw.key("batch_spec_m_cap").value(cfg_.batch_spec_m_cap);
-      jw.key("dflash_slots").value(dflash_drafter_ ? dflash_drafter_->max_slots() : 0);
-      jw.key("max_context").value(cfg_.max_context);
-      jw.key("max_slots").value(target_.max_slots());
-      jw.key("active_slots").value(active_slot_count_.load(std::memory_order_acquire));
-      jw.key("pending_requests").value(pending_req_count_.load(std::memory_order_acquire));
-      jw.key("tp_world").value(target_.tp_world());
-      jw.key("tp_p2p").value(target_.tp_p2p_active());
-      jw.key("tp_nvlink").value(target_.split_plan().tp_nvlink);
-      jw.key("kv_format").value(kv_format_name(target_.kv_format()));
+      jw.key("spec_window").value(ar.cfg_.default_spec_window);
+      jw.key("batch_spec_m_cap").value(ar.cfg_.batch_spec_m_cap);
+      jw.key("dflash_slots").value(ar.dflash_drafter_ ? ar.dflash_drafter_->max_slots() : 0);
+      jw.key("max_context").value(ar.cfg_.max_context);
+      jw.key("default_max_tokens").value(resolve_default_max_tokens());
+      jw.key("max_slots").value(ar.target_.max_slots());
+      jw.key("active_slots").value(ar.active_slot_count_.load(std::memory_order_acquire));
+      jw.key("pending_requests").value(ar.pending_req_count_.load(std::memory_order_acquire));
+      jw.key("tp_world").value(ar.target_.tp_world());
+      jw.key("tp_p2p").value(ar.target_.tp_p2p_active());
+      jw.key("tp_nvlink").value(ar.target_.split_plan().tp_nvlink);
+      jw.key("kv_format").value(kv_format_name(ar.target_.kv_format()));
+      jw.key("kv_mode").value(kv_format_name(ar.target_.kv_format()));
+      jw.key("router_mode").value(cfg_.router_mode);
       jw.key("kv_pool").begin_object();
       jw.key("block_size").value(kps.block_size);
       jw.key("total_blocks").value(kps.total_blocks);
@@ -6351,20 +6933,70 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       return ka;
     }
 
+    if (req.method == "GET" && req.path == "/props") {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      vx::JsonWriter jw;
+      jw.begin_object();
+      jw.key("total_slots").value(active_rt_ ? active_rt_->target_.max_slots() : 0);
+      jw.key("model_alias").value(active_rt_ ? active_rt_->cfg_.model_id : (loading_ ? loading_model_ : cfg_.model_id));
+      jw.key("model_path").value(active_rt_ ? active_rt_->rt.model_id : "");
+      jw.key("n_ctx").value(active_rt_ ? active_rt_->cfg_.max_context : cfg_.max_context);
+      jw.key("kv_format").value(active_rt_ ? kv_format_name(active_rt_->target_.kv_format()) : "unloaded");
+      jw.key("dflash").value(active_rt_ && active_rt_->dflash_drafter_ != nullptr);
+      jw.key("router_mode").value(cfg_.router_mode);
+      jw.key("loaded").value(active_rt_ != nullptr);
+      jw.key("default_generation_settings").begin_object();
+      jw.key("n_ctx").value(active_rt_ ? active_rt_->cfg_.max_context : cfg_.max_context);
+      jw.key("n_predict").value(resolve_default_max_tokens());
+      jw.key("spec_window").value(active_rt_ ? active_rt_->cfg_.default_spec_window : cfg_.default_spec_window);
+      jw.key("temperature").value(0.0);
+      jw.end_object();
+      jw.key("modalities").begin_object();
+      jw.key("vision").value(active_rt_ && active_rt_->vision_encoder_ != nullptr);
+      jw.key("audio").value(false);
+      jw.end_object();
+      jw.end_object();
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
+      return ka;
+    }
+
     if (req.method == "GET" && (req.path == "/slots" || req.path == "/v1/slots")) {
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      if (!active_rt_) {
+        vx::JsonWriter jw;
+        jw.begin_object();
+        jw.key("max_slots").value(0);
+        jw.key("active_slots").value(0);
+        jw.key("pending_requests").value(0);
+        jw.key("kv_format").value("unloaded");
+        jw.key("kv_pool").begin_object();
+        jw.key("block_size").value(engine::kKvPageSize);
+        jw.key("total_blocks").value(0);
+        jw.key("allocated_blocks").value(0);
+        jw.key("shared_blocks").value(0);
+        jw.key("cached_free_blocks").value(0);
+        jw.key("total_token_capacity").value(0);
+        jw.key("active_tokens").value(0);
+        jw.end_object();
+        jw.key("slots").begin_array().end_array();
+        jw.end_object();
+        send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
+        return ka;
+      }
+      const ActiveRuntime& ar = *active_rt_;
       std::vector<SlotSnapshot> snap;
       engine::KvPoolStats kps;
       {
-        std::lock_guard<std::mutex> slk(slots_snap_mu_);
-        snap = slots_snap_;
-        kps = kv_pool_snap_;
+        std::lock_guard<std::mutex> slk(ar.slots_snap_mu_);
+        snap = ar.slots_snap_;
+        kps = ar.kv_pool_snap_;
       }
       vx::JsonWriter jw;
       jw.begin_object();
-      jw.key("max_slots").value(target_.max_slots());
-      jw.key("active_slots").value(active_slot_count_.load(std::memory_order_acquire));
-      jw.key("pending_requests").value(pending_req_count_.load(std::memory_order_acquire));
-      jw.key("kv_format").value(kv_format_name(target_.kv_format()));
+      jw.key("max_slots").value(ar.target_.max_slots());
+      jw.key("active_slots").value(ar.active_slot_count_.load(std::memory_order_acquire));
+      jw.key("pending_requests").value(ar.pending_req_count_.load(std::memory_order_acquire));
+      jw.key("kv_format").value(kv_format_name(ar.target_.kv_format()));
       jw.key("kv_pool").begin_object();
       jw.key("block_size").value(kps.block_size);
       jw.key("total_blocks").value(kps.total_blocks);
@@ -6394,10 +7026,22 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     }
 
     if (req.method == "GET" && (req.path == "/metrics" || req.path == "/v1/metrics")) {
-      engine::KvPoolStats kps;
-      {
-        std::lock_guard<std::mutex> slk(slots_snap_mu_);
-        kps = kv_pool_snap_;
+      std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+      engine::KvPoolStats kps{};
+      int active_slots_v = 0;
+      int max_slots_v = 0;
+      int df_slots_v = 0;
+      int pending_v = 0;
+      if (active_rt_) {
+        const ActiveRuntime& ar = *active_rt_;
+        {
+          std::lock_guard<std::mutex> slk(ar.slots_snap_mu_);
+          kps = ar.kv_pool_snap_;
+        }
+        active_slots_v = ar.active_slot_count_.load(std::memory_order_acquire);
+        max_slots_v = ar.target_.max_slots();
+        df_slots_v = ar.dflash_drafter_ ? ar.dflash_drafter_->max_slots() : 0;
+        pending_v = ar.pending_req_count_.load(std::memory_order_acquire);
       }
       std::string out;
       out.reserve(2048);
@@ -6413,15 +7057,15 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       add_metric("vxd_requests_failed_total", "counter", "Total inference requests failed",
                  failed_requests_.load(std::memory_order_relaxed));
       add_metric("vxd_active_slots", "gauge", "Currently active KV batch slots",
-                 static_cast<uint64_t>(std::max(0, active_slot_count_.load(std::memory_order_acquire))));
+                 static_cast<uint64_t>(std::max(0, active_slots_v)));
       add_metric("vxd_max_slots", "gauge", "Configured maximum concurrent KV batch slots",
-                 static_cast<uint64_t>(std::max(1, target_.max_slots())));
+                 static_cast<uint64_t>(std::max(0, max_slots_v)));
       add_metric("vxd_dflash_slots", "gauge", "Configured Multi-Slot Batched DFlash-2 KV slots",
-                 static_cast<uint64_t>(dflash_drafter_ ? dflash_drafter_->max_slots() : 0));
+                 static_cast<uint64_t>(std::max(0, df_slots_v)));
       add_metric("vxd_batch_spec_m_cap", "gauge", "Maximum flattened verification tokens per batched step",
                  static_cast<uint64_t>(std::max(1, cfg_.batch_spec_m_cap)));
       add_metric("vxd_pending_requests", "gauge", "Requests waiting in scheduler queue",
-                 static_cast<uint64_t>(std::max(0, pending_req_count_.load(std::memory_order_acquire))));
+                 static_cast<uint64_t>(std::max(0, pending_v)));
       add_metric("vxd_prompt_tokens_total", "counter", "Total prompt tokens processed",
                  total_prompt_tokens_.load(std::memory_order_relaxed));
       add_metric("vxd_cached_prompt_tokens_total", "counter", "Total prompt tokens reused via KV prefix cache",
@@ -6444,19 +7088,77 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       return ka;
     }
 
+    auto write_model_obj = [&](vx::JsonWriter& jw, const ModelCatalogInfo& m) {
+      jw.begin_object();
+      jw.key("id").value(m.id);
+      jw.key("object").value("model");
+      jw.key("created").value(server_start_unix_);
+      jw.key("owned_by").value("voltaxceed-dense");
+      jw.key("context_length").value(m.context_length);
+      jw.key("max_model_len").value(m.context_length);
+      if (!m.family.empty()) jw.key("family").value(m.family);
+      if (!m.quant.empty()) jw.key("quantization").value(m.quant);
+      jw.key("loaded").value(m.loaded);
+      jw.key("capabilities").begin_object();
+      jw.key("vision").value(m.has_vision);
+      jw.key("tools").value(m.has_tools);
+      jw.key("thinking").value(m.has_thinking);
+      jw.key("structured_outputs").value(true);
+      jw.key("dflash").value(m.has_drafter);
+      jw.end_object();
+      jw.end_object();
+    };
+
     if (req.method == "GET" && req.path == "/v1/models") {
-      const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+      std::vector<ModelCatalogInfo> cat;
+      {
+        std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+        cat = snapshot_catalog_unlocked();
+      }
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("object").value("list");
       jw.key("data").begin_array();
-      jw.begin_object();
-      jw.key("id").value(cfg_.model_id);
-      jw.key("object").value("model");
-      jw.key("created").value(now_s);
-      jw.key("owned_by").value("voltaxceed-dense");
-      jw.end_object();
+      for (const auto& m : cat) write_model_obj(jw, m);
       jw.end_array();
+      jw.end_object();
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
+      return ka;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/models/load") {
+      JsonValue lbody;
+      try {
+        lbody = JsonValue::parse(req.body);
+      } catch (const std::exception& e) {
+        send_json_error(csock, 400, "Bad Request", std::string("Malformed JSON: ") + e.what(), cors_origin, ka);
+        return ka;
+      }
+      const std::string target_id = lbody.find("model") ? lbody.find("model")->as_string() : "";
+      if (target_id.empty()) {
+        send_json_error(csock, 400, "Bad Request", "POST /v1/models/load requires 'model'", cors_origin, ka);
+        return ka;
+      }
+      std::string load_err;
+      if (!ensure_model_loaded(target_id, load_err)) {
+        send_json_error(csock, 503, "Service Unavailable", load_err, cors_origin, ka);
+        return ka;
+      }
+      vx::JsonWriter jw;
+      jw.begin_object();
+      jw.key("status").value("loaded");
+      jw.key("model").value(target_id);
+      jw.end_object();
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
+      return ka;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/models/unload") {
+      std::lock_guard<std::mutex> slk(swap_mu_);
+      unload_runtime();
+      vx::JsonWriter jw;
+      jw.begin_object();
+      jw.key("status").value("unloaded");
       jw.end_object();
       send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
       return ka;
@@ -6469,17 +7171,111 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         send_json_error(csock, 400, "Bad Request", "Malformed percent-encoding in model ID", cors_origin, ka);
         return ka;
       }
-      if (req_id != cfg_.model_id) {
-        send_json_error(csock, 404, "Not Found", "Model not found: " + req_id, cors_origin, ka);
+      std::vector<ModelCatalogInfo> cat;
+      {
+        std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+        cat = snapshot_catalog_unlocked();
+      }
+      for (const auto& m : cat) {
+        if (m.id == req_id) {
+          vx::JsonWriter jw;
+          write_model_obj(jw, m);
+          send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
+          return ka;
+        }
+      }
+      send_json_error(csock, 404, "Not Found", "Model not found: " + req_id, cors_origin, ka);
+      return ka;
+    }
+
+    // --- Ollama Metadata & Lifecycle Discovery Endpoints ---
+    if (req.method == "GET" && req.path == "/api/version") {
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", R"({"version":"0.2.0"})",
+                         cors_origin, false, ka);
+      return ka;
+    }
+    if (req.method == "GET" && req.path == "/api/tags") {
+      std::vector<ModelCatalogInfo> cat;
+      {
+        std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+        cat = snapshot_catalog_unlocked();
+      }
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", format_ollama_tags_json(cat),
+                         cors_origin, false, ka);
+      return ka;
+    }
+    if (req.method == "GET" && req.path == "/api/ps") {
+      std::vector<ModelCatalogInfo> cat;
+      {
+        std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+        cat = snapshot_catalog_unlocked();
+      }
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", format_ollama_ps_json(cat),
+                         cors_origin, false, ka);
+      return ka;
+    }
+    if (req.method == "POST" && req.path == "/api/show") {
+      JsonValue sbody;
+      try {
+        sbody = JsonValue::parse(req.body);
+      } catch (const std::exception& e) {
+        send_json_error(csock, 400, "Bad Request", std::string("Malformed JSON: ") + e.what(), cors_origin, ka);
         return ka;
       }
-      const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+      std::string want_name = sbody.find("model") ? sbody.find("model")->as_string() : "";
+      if (want_name.empty() && sbody.find("name")) want_name = sbody.find("name")->as_string();
+      std::vector<ModelCatalogInfo> cat;
+      {
+        std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
+        cat = snapshot_catalog_unlocked();
+      }
+      const ModelCatalogInfo* found = nullptr;
+      for (const auto& m : cat) {
+        if (want_name.empty() || m.id == want_name) {
+          found = &m;
+          break;
+        }
+      }
+      if (!found && !cat.empty()) found = &cat.front();
+      if (!found) {
+        send_json_error(csock, 404, "Not Found", "Model not found: " + want_name, cors_origin, ka);
+        return ka;
+      }
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", format_ollama_show_json(*found),
+                         cors_origin, false, ka);
+      return ka;
+    }
+
+    // --- OpenAI Responses State Lookup & Delete (`GET/DELETE /v1/responses/{id}`) ---
+    if (req.method == "GET" && req.path.starts_with("/v1/responses/") && req.path.size() > 14u) {
+      std::string resp_id;
+      if (!percent_decode_uri_segment(std::string_view(req.path).substr(14), resp_id)) {
+        send_json_error(csock, 400, "Bad Request", "Malformed response ID", cors_origin, ka);
+        return ka;
+      }
+      StoredResponseRecord rec;
+      if (!response_store_ || !response_store_->get(resp_id, rec)) {
+        send_json_error(csock, 404, "Not Found", "Response not found: " + resp_id, cors_origin, ka);
+        return ka;
+      }
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", rec.response_json, cors_origin, false, ka);
+      return ka;
+    }
+    if (req.method == "DELETE" && req.path.starts_with("/v1/responses/") && req.path.size() > 14u) {
+      std::string resp_id;
+      if (!percent_decode_uri_segment(std::string_view(req.path).substr(14), resp_id)) {
+        send_json_error(csock, 400, "Bad Request", "Malformed response ID", cors_origin, ka);
+        return ka;
+      }
+      if (!response_store_ || !response_store_->erase(resp_id)) {
+        send_json_error(csock, 404, "Not Found", "Response not found: " + resp_id, cors_origin, ka);
+        return ka;
+      }
       vx::JsonWriter jw;
       jw.begin_object();
-      jw.key("id").value(cfg_.model_id);
-      jw.key("object").value("model");
-      jw.key("created").value(now_s);
-      jw.key("owned_by").value("voltaxceed-dense");
+      jw.key("id").value(resp_id);
+      jw.key("object").value("response.deleted");
+      jw.key("deleted").value(true);
       jw.end_object();
       send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
       return ka;
@@ -6490,7 +7286,13 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     const bool is_embeddings_ep = (req.method == "POST" && (req.path == "/v1/embeddings" || req.path == "/embeddings"));
     const bool is_completions_ep = (req.method == "POST" && (req.path == "/v1/completions" || req.path == "/completions"));
     const bool is_chat_ep = (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions"));
-    if (!is_chat_ep && !is_completions_ep && !is_tokenize_ep && !is_detokenize_ep && !is_embeddings_ep) {
+    const bool is_anthropic_ep = (req.method == "POST" && req.path == "/v1/messages");
+    const bool is_anthropic_count_ep = (req.method == "POST" && req.path == "/v1/messages/count_tokens");
+    const bool is_responses_ep = (req.method == "POST" && (req.path == "/v1/responses" || req.path == "/responses"));
+    const bool is_ollama_chat_ep = (req.method == "POST" && req.path == "/api/chat");
+    const bool is_ollama_gen_ep = (req.method == "POST" && req.path == "/api/generate");
+    if (!is_chat_ep && !is_completions_ep && !is_tokenize_ep && !is_detokenize_ep && !is_embeddings_ep &&
+        !is_anthropic_ep && !is_anthropic_count_ep && !is_responses_ep && !is_ollama_chat_ep && !is_ollama_gen_ep) {
       send_json_error(csock, 404, "Not Found", "Unknown endpoint: " + req.method + " " + req.path, cors_origin, ka);
       return ka;
     }
@@ -6507,6 +7309,306 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       return ka;
     }
 
+    const std::string requested_model = body.find("model") ? body.find("model")->as_string() : "";
+    std::shared_lock<std::shared_mutex> runtime_rlk(runtime_mu_, std::defer_lock);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      std::string load_err;
+      if (!ensure_model_loaded(requested_model, load_err)) {
+        send_json_error(csock, 503, "Service Unavailable", load_err, cors_origin, ka);
+        return ka;
+      }
+      runtime_rlk.lock();
+      if (active_rt_ && (!cfg_.router_mode || requested_model.empty() || active_rt_->rt.model_id == requested_model)) {
+        break;
+      }
+      runtime_rlk.unlock();
+    }
+    if (!runtime_rlk.owns_lock() || !active_rt_) {
+      send_json_error(csock, 503, "Service Unavailable", "No model loaded", cors_origin, ka);
+      return ka;
+    }
+    ActiveRuntime& ar = *active_rt_;
+
+    // =========================================================================
+    // Anthropic Messages API: `POST /v1/messages/count_tokens` & `POST /v1/messages`
+    // =========================================================================
+    if (is_anthropic_count_ep) {
+      CanonicalChatInput cin;
+      std::string perr;
+      if (!parse_anthropic_messages_request(body, resolve_default_max_tokens(), cin, perr)) {
+        send_json_error(csock, 400, "Bad Request", perr, cors_origin, ka);
+        return ka;
+      }
+      PreparedCanonicalPrompt prep;
+      int err_http = 400;
+      std::string err_msg;
+      if (!prepare_canonical_prompt(ar, cin, prep, err_http, err_msg)) {
+        send_json_error(csock, err_http > 0 ? err_http : 400,
+                        err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, ka);
+        return ka;
+      }
+      int64_t total_input_tokens = static_cast<int64_t>(prep.raw_prompt_ids.size());
+      if (!prep.raw_img_buffers.empty() && ar.vision_encoder_) {
+        try {
+          const auto& vspec = ar.vision_encoder_->spec();
+          const int factor = std::max(1, vspec.patch_size * vspec.merge_size);
+          std::vector<vision::VisionEncodeResult> img_stubs;
+          img_stubs.reserve(prep.raw_img_buffers.size());
+          for (const auto& buf : prep.raw_img_buffers) {
+            const auto rgb = vision::decode_image_bytes(buf);
+            const auto [rh, rw] = vision::smart_resize_muse(rgb.height, rgb.width, factor, vspec.max_image_tokens);
+            vision::VisionEncodeResult stub;
+            stub.grid_h = rh / std::max(1, vspec.patch_size);
+            stub.grid_w = rw / std::max(1, vspec.patch_size);
+            stub.num_patches = stub.grid_h * stub.grid_w;
+            stub.num_merged_tokens = stub.num_patches / std::max(1, vspec.merge_size * vspec.merge_size);
+            img_stubs.push_back(std::move(stub));
+          }
+          std::vector<int32_t> expanded_ids;
+          std::vector<engine::MultimodalEmbedSpan> dummy_spans;
+          expand_vision_placeholders(prep.raw_prompt_ids, img_stubs, vspec, expanded_ids, dummy_spans);
+          total_input_tokens = static_cast<int64_t>(expanded_ids.size());
+        } catch (const std::exception& e) {
+          send_json_error(csock, 400, "Bad Request", std::string("Vision token count failed: ") + e.what(),
+                          cors_origin, ka);
+          return ka;
+        }
+      }
+      vx::JsonWriter jw;
+      jw.begin_object();
+      jw.key("input_tokens").value(total_input_tokens);
+      jw.end_object();
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", jw.str(), cors_origin, false, ka);
+      return ka;
+    }
+
+    if (is_anthropic_ep) {
+      CanonicalChatInput cin;
+      std::string perr;
+      if (!parse_anthropic_messages_request(body, resolve_default_max_tokens(), cin, perr)) {
+        send_json_error(csock, 400, "Bad Request", perr, cors_origin, ka);
+        return ka;
+      }
+      const std::string msg_id = "msg_vxd_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed) + 1);
+      const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+
+      if (cin.stream) {
+        bool hdrs_sent = false;
+        std::unique_ptr<AnthropicSseFormatter> fmt;
+        auto ensure_started = [&]() -> bool {
+          if (!hdrs_sent) {
+            hdrs_sent = true;
+            fmt = std::make_unique<AnthropicSseFormatter>(msg_id, ar.cfg_.model_id, 0, 0);
+            if (!send_all(csock, build_sse_http_headers(cors_origin, fmt->emit_start()))) return false;
+          }
+          return true;
+        };
+        CanonicalChatOutcome outcome;
+        int err_http = 0;
+        std::string err_msg;
+        const bool ok = run_canonical_chat(
+            ar, cin, sock_handle, msg_id, created_ts,
+            [&](std::string_view c_delta, std::string_view r_delta, const ToolCall* tc_opt) -> bool {
+              if (!ensure_started()) return false;
+              std::string chunk;
+              if (!r_delta.empty()) chunk += fmt->emit_thinking_delta(r_delta);
+              if (!c_delta.empty()) chunk += fmt->emit_text_delta(c_delta);
+              if (tc_opt) chunk += fmt->emit_tool_call(*tc_opt);
+              return chunk.empty() || send_all(csock, chunk);
+            },
+            outcome, err_http, err_msg);
+        if (!ok) {
+          if (!hdrs_sent && err_http != 499) {
+            send_json_error(csock, err_http > 0 ? err_http : 500,
+                            err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, false);
+          }
+          return false;
+        }
+        if (ensure_started()) {
+          (void)send_all(csock, fmt->emit_finish(outcome.stop_reason, outcome.completion_tokens));
+        }
+        return false;
+      }
+
+      CanonicalChatOutcome outcome;
+      int err_http = 0;
+      std::string err_msg;
+      if (!run_canonical_chat(ar, cin, sock_handle, msg_id, created_ts, {}, outcome, err_http, err_msg)) {
+        if (err_http != 499) {
+          send_json_error(csock, err_http > 0 ? err_http : 500,
+                          err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, ka);
+        }
+        return err_http != 499 && ka;
+      }
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8",
+                         format_anthropic_message_response(outcome), cors_origin, false, ka);
+      return ka;
+    }
+
+    // =========================================================================
+    // OpenAI Responses API: `POST /v1/responses`
+    // =========================================================================
+    if (is_responses_ep) {
+      CanonicalChatInput cin;
+      int perr_code = 400;
+      std::string perr;
+      if (!parse_openai_responses_request(body, *response_store_, resolve_default_max_tokens(), cin, perr_code, perr)) {
+        send_json_error(csock, perr_code, perr_code == 404 ? "Not Found" : "Bad Request", perr, cors_origin, ka);
+        return ka;
+      }
+      const std::string resp_id = "resp_vxd_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed) + 1);
+      const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+
+      auto save_state = [&](const CanonicalChatOutcome& outcome, const std::string& resp_json) {
+        if (!cin.store_response || !response_store_) return;
+        StoredResponseRecord rec;
+        rec.response_id = resp_id;
+        rec.model = outcome.model;
+        rec.conversation = cin.messages;
+        ChatMessage am;
+        am.role = "assistant";
+        am.content = outcome.content;
+        am.reasoning_content = outcome.reasoning;
+        am.tool_calls = outcome.tool_calls;
+        rec.conversation.push_back(std::move(am));
+        rec.response_json = resp_json;
+        response_store_->put(std::move(rec));
+      };
+
+      if (cin.stream) {
+        bool hdrs_sent = false;
+        std::unique_ptr<ResponsesSseFormatter> fmt;
+        auto ensure_started = [&]() -> bool {
+          if (!hdrs_sent) {
+            hdrs_sent = true;
+            fmt = std::make_unique<ResponsesSseFormatter>(resp_id, ar.cfg_.model_id, created_ts);
+            if (!send_all(csock, build_sse_http_headers(cors_origin, fmt->emit_start()))) return false;
+          }
+          return true;
+        };
+        CanonicalChatOutcome outcome;
+        int err_http = 0;
+        std::string err_msg;
+        const bool ok = run_canonical_chat(
+            ar, cin, sock_handle, resp_id, created_ts,
+            [&](std::string_view c_delta, std::string_view r_delta, const ToolCall* tc_opt) -> bool {
+              if (!ensure_started()) return false;
+              std::string chunk;
+              if (!r_delta.empty()) chunk += fmt->emit_reasoning_delta(r_delta);
+              if (!c_delta.empty()) chunk += fmt->emit_text_delta(c_delta);
+              if (tc_opt) chunk += fmt->emit_tool_call(*tc_opt);
+              return chunk.empty() || send_all(csock, chunk);
+            },
+            outcome, err_http, err_msg);
+        if (!ok) {
+          if (!hdrs_sent && err_http != 499) {
+            send_json_error(csock, err_http > 0 ? err_http : 500,
+                            err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, false);
+          }
+          return false;
+        }
+        save_state(outcome, format_openai_response_object(outcome));
+        if (ensure_started()) {
+          (void)send_all(csock, fmt->emit_completed(outcome));
+        }
+        return false;
+      }
+
+      CanonicalChatOutcome outcome;
+      int err_http = 0;
+      std::string err_msg;
+      if (!run_canonical_chat(ar, cin, sock_handle, resp_id, created_ts, {}, outcome, err_http, err_msg)) {
+        if (err_http != 499) {
+          send_json_error(csock, err_http > 0 ? err_http : 500,
+                          err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, ka);
+        }
+        return err_http != 499 && ka;
+      }
+      const std::string resp_json = format_openai_response_object(outcome);
+      save_state(outcome, resp_json);
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", resp_json, cors_origin, false, ka);
+      return ka;
+    }
+
+    // =========================================================================
+    // Ollama Compatibility API: `POST /api/chat` & `POST /api/generate`
+    // =========================================================================
+    if (is_ollama_chat_ep || is_ollama_gen_ep) {
+      CanonicalChatInput cin;
+      std::string perr;
+      const bool parsed = is_ollama_chat_ep
+                              ? parse_ollama_chat_request(body, resolve_default_max_tokens(), cin, perr)
+                              : parse_ollama_generate_request(body, resolve_default_max_tokens(), cin, perr);
+      if (!parsed) {
+        send_json_error(csock, 400, "Bad Request", perr, cors_origin, ka);
+        return ka;
+      }
+      const std::string req_id = "ollama_vxd_" + std::to_string(req_seq_.fetch_add(1, std::memory_order_relaxed) + 1);
+      const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+
+      if (cin.stream) {
+        bool hdrs_sent = false;
+        auto ensure_started = [&]() -> bool {
+          if (!hdrs_sent) {
+            hdrs_sent = true;
+            if (!send_all(csock, build_ndjson_http_headers(cors_origin))) return false;
+          }
+          return true;
+        };
+        CanonicalChatOutcome outcome;
+        int err_http = 0;
+        std::string err_msg;
+        const bool ok = run_canonical_chat(
+            ar, cin, sock_handle, req_id, created_ts,
+            [&](std::string_view c_delta, std::string_view r_delta, const ToolCall* tc_opt) -> bool {
+              if (!ensure_started()) return false;
+              std::vector<ToolCall> tcs;
+              if (tc_opt) tcs.push_back(*tc_opt);
+              const std::string line =
+                  is_ollama_chat_ep
+                      ? format_ollama_chat_chunk_ndjson(ar.cfg_.model_id, c_delta, r_delta, tcs, /*done=*/false)
+                      : format_ollama_generate_chunk_ndjson(ar.cfg_.model_id, c_delta, r_delta, /*done=*/false);
+              return send_all(csock, line);
+            },
+            outcome, err_http, err_msg);
+        if (!ok) {
+          if (!hdrs_sent && err_http != 499) {
+            send_json_error(csock, err_http > 0 ? err_http : 500,
+                            err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, false);
+          }
+          return false;
+        }
+        if (ensure_started()) {
+          const std::string final_line =
+              is_ollama_chat_ep
+                  ? format_ollama_chat_chunk_ndjson(ar.cfg_.model_id, "", "", {}, /*done=*/true, &outcome)
+                  : format_ollama_generate_chunk_ndjson(ar.cfg_.model_id, "", "", /*done=*/true, &outcome);
+          (void)send_all(csock, final_line);
+        }
+        return false;
+      }
+
+      CanonicalChatOutcome outcome;
+      int err_http = 0;
+      std::string err_msg;
+      if (!run_canonical_chat(ar, cin, sock_handle, req_id, created_ts, {}, outcome, err_http, err_msg)) {
+        if (err_http != 499) {
+          send_json_error(csock, err_http > 0 ? err_http : 500,
+                          err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, ka);
+        }
+        return err_http != 499 && ka;
+      }
+      std::string resp_body =
+          is_ollama_chat_ep
+              ? format_ollama_chat_chunk_ndjson(ar.cfg_.model_id, outcome.content, outcome.reasoning,
+                                                outcome.tool_calls, /*done=*/true, &outcome)
+              : format_ollama_generate_chunk_ndjson(ar.cfg_.model_id, outcome.content, outcome.reasoning,
+                                                    /*done=*/true, &outcome);
+      if (!resp_body.empty() && resp_body.back() == '\n') resp_body.pop_back();
+      send_http_response(csock, 200, "OK", "application/json; charset=utf-8", resp_body, cors_origin, false, ka);
+      return ka;
+    }
+
     // =========================================================================
     // Utility Endpoint: `POST /tokenize`
     // =========================================================================
@@ -6519,7 +7621,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       }
       const bool add_special = body.find("add_special") ? body.find("add_special")->as_bool(false) : false;
       const bool parse_special = body.find("parse_special") ? body.find("parse_special")->as_bool(false) : false;
-      const auto ids = tok_.encode(cv->str, add_special, parse_special);
+      const auto ids = ar.tok_.encode(cv->str, add_special, parse_special);
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("tokens").begin_array();
@@ -6542,7 +7644,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       }
       std::vector<int32_t> ids;
       ids.reserve(tv->arr.size());
-      const int V = target_.spec().n_vocab;
+      const int V = ar.target_.spec().n_vocab;
       for (const auto& elem : tv->arr) {
         if (!elem.is_number() || !std::isfinite(elem.num) || std::floor(elem.num) != elem.num) {
           send_json_error(csock, 400, "Bad Request", "'tokens' elements must be integers", cors_origin, ka);
@@ -6556,7 +7658,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         ids.push_back(static_cast<int32_t>(id64));
       }
       const bool skip_special = body.find("skip_special") ? body.find("skip_special")->as_bool(false) : false;
-      const std::string text = tok_.decode(ids, skip_special);
+      const std::string text = ar.tok_.decode(ids, skip_special);
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("content").value(text);
@@ -6574,18 +7676,18 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         send_json_error(csock, 400, "Bad Request", "POST /v1/embeddings requires 'input'", cors_origin, ka);
         return ka;
       }
-      const int V = target_.spec().n_vocab;
+      const int V = ar.target_.spec().n_vocab;
       std::vector<std::vector<int32_t>> token_seqs;
       auto push_text = [&](const std::string& s) -> bool {
-        auto ids = tok_.encode(s, /*add_bos_override=*/false, /*parse_special=*/false);
+        auto ids = ar.tok_.encode(s, /*add_bos_override=*/false, /*parse_special=*/false);
         if (ids.empty()) {
           send_json_error(csock, 400, "Bad Request", "Embedding input encoded to 0 tokens", cors_origin, ka);
           return false;
         }
-        if (static_cast<int>(ids.size()) > cfg_.max_context) {
+        if (static_cast<int>(ids.size()) > ar.cfg_.max_context) {
           send_json_error(csock, 400, "Bad Request",
                           "Embedding input length (" + std::to_string(ids.size()) + ") exceeds --ctx " +
-                              std::to_string(cfg_.max_context),
+                              std::to_string(ar.cfg_.max_context),
                           cors_origin, ka);
           return false;
         }
@@ -6597,7 +7699,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
           send_json_error(csock, 400, "Bad Request", "Embedding token-ID array must not be empty", cors_origin, ka);
           return false;
         }
-        if (static_cast<int>(arr.size()) > cfg_.max_context) {
+        if (static_cast<int>(arr.size()) > ar.cfg_.max_context) {
           send_json_error(csock, 400, "Bad Request", "Embedding input exceeds --ctx", cors_origin, ka);
           return false;
         }
@@ -6682,16 +7784,17 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       er->l2_normalize = l2_norm;
       total_requests_.fetch_add(1, std::memory_order_relaxed);
       {
-        std::lock_guard<std::mutex> lk(sched_mu_);
-        if (scheduler_stopped_ || stop_requested_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(ar.sched_mu_);
+        if (ar.scheduler_stopped_ || ar.stop_requested_.load(std::memory_order_acquire) ||
+            stop_requested_.load(std::memory_order_acquire)) {
           send_json_error(csock, 503, "Service Unavailable", "Server shutting down", cors_origin, ka);
           return ka;
         }
-        pending_embed_queue_.push_back(er);
-        pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
-                                 std::memory_order_release);
+        ar.pending_embed_queue_.push_back(er);
+        ar.pending_req_count_.store(static_cast<int>(ar.pending_queue_.size() + ar.pending_embed_queue_.size()),
+                                    std::memory_order_release);
       }
-      sched_cv_.notify_one();
+      ar.sched_cv_.notify_one();
 
       {
         std::unique_lock<std::mutex> elk(er->mu);
@@ -6729,7 +7832,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         jw.end_object();
       }
       jw.end_array();
-      jw.key("model").value(cfg_.model_id);
+      jw.key("model").value(ar.cfg_.model_id);
       jw.key("usage").begin_object();
       jw.key("prompt_tokens").value(total_toks);
       jw.key("total_tokens").value(total_toks);
@@ -6759,10 +7862,10 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     }
 
     spec::SpecConfig scfg;
-    scfg.window_size = cfg_.default_spec_window;
-    int max_tokens = 512;
+    scfg.window_size = ar.cfg_.default_spec_window;
+    int max_tokens = resolve_default_max_tokens();
     std::string param_err;
-    if (!parse_sampling_from_json(body, cfg_.max_context, target_.spec().n_vocab, scfg, max_tokens, param_err)) {
+    if (!parse_sampling_from_json(body, ar.cfg_.max_context, ar.target_.spec().n_vocab, scfg, max_tokens, param_err)) {
       send_json_error(csock, 400, "Bad Request", param_err, cors_origin, ka);
       return ka;
     }
@@ -6789,16 +7892,17 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
 
       total_requests_.fetch_add(1, std::memory_order_relaxed);
       {
-        std::lock_guard<std::mutex> lk(sched_mu_);
-        if (scheduler_stopped_ || stop_requested_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(ar.sched_mu_);
+        if (ar.scheduler_stopped_ || ar.stop_requested_.load(std::memory_order_acquire) ||
+            stop_requested_.load(std::memory_order_acquire)) {
           send_json_error(csock, 503, "Service Unavailable", "Server shutting down", cors_origin, ka);
           return ka;
         }
-        for (auto& ch : children) pending_queue_.push_back(ch);
-        pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
-                                 std::memory_order_release);
+        for (auto& ch : children) ar.pending_queue_.push_back(ch);
+        ar.pending_req_count_.store(static_cast<int>(ar.pending_queue_.size() + ar.pending_embed_queue_.size()),
+                                    std::memory_order_release);
       }
-      sched_cv_.notify_one();
+      ar.sched_cv_.notify_one();
 
       auto cancel_all = [&]() {
         if (sink) sink->cancelled.store(true, std::memory_order_release);
@@ -6940,7 +8044,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       head_jw.key("id").value(cmpl_id);
       head_jw.key("object").value(is_chat_req ? "chat.completion" : "text_completion");
       head_jw.key("created").value(created_ts);
-      head_jw.key("model").value(cfg_.model_id);
+      head_jw.key("model").value(ar.cfg_.model_id);
       head_jw.end_object();
 
       vx::JsonWriter tail_jw;
@@ -6968,7 +8072,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     if (is_completions_ep) {
       std::vector<CompletionsPromptItem> prompt_items;
       std::string prompt_err;
-      if (!parse_completions_prompts(body, target_.spec().n_vocab, prompt_items, prompt_err)) {
+      if (!parse_completions_prompts(body, ar.target_.spec().n_vocab, prompt_items, prompt_err)) {
         send_json_error(csock, 400, "Bad Request", prompt_err, cors_origin, ka);
         return ka;
       }
@@ -6999,8 +8103,8 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       const std::string cmpl_id = "cmpl-vxd-" + std::to_string(base_req_num);
       const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
-      scfg.relax_r = (scfg.temperature <= 0.0f) ? cfg_.default_relax_r : 0.0f;
-      scfg.relax_r_prose = (scfg.temperature <= 0.0f) ? cfg_.default_relax_r_prose : 0.0f;
+      scfg.relax_r = (scfg.temperature <= 0.0f) ? ar.cfg_.default_relax_r : 0.0f;
+      scfg.relax_r_prose = (scfg.temperature <= 0.0f) ? ar.cfg_.default_relax_r_prose : 0.0f;
       scfg.adaptive_relax = true;
 
       std::vector<std::shared_ptr<BatchRequest>> children;
@@ -7011,9 +8115,9 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         std::string echo_str;
         if (item.is_tokens) {
           prompt_ids = item.tokens;
-          if (echo) echo_str = tok_.decode(prompt_ids, /*skip_special=*/false);
+          if (echo) echo_str = ar.tok_.decode(prompt_ids, /*skip_special=*/false);
         } else {
-          prompt_ids = tok_.encode(item.text, /*add_bos_override=*/false, /*parse_special=*/false);
+          prompt_ids = ar.tok_.encode(item.text, /*add_bos_override=*/false, /*parse_special=*/false);
           if (echo) echo_str = item.text;
         }
         if (prompt_ids.empty()) {
@@ -7021,11 +8125,11 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
           return ka;
         }
         const int prompt_len = static_cast<int>(prompt_ids.size());
-        const int avail_gen = cfg_.max_context - prompt_len - 16;
+        const int avail_gen = ar.cfg_.max_context - prompt_len - 16;
         if (avail_gen < 1) {
           send_json_error(csock, 400, "Bad Request",
                           "Prompt length (" + std::to_string(prompt_len) + " tokens) exceeds server --ctx " +
-                              std::to_string(cfg_.max_context),
+                              std::to_string(ar.cfg_.max_context),
                           cors_origin, ka);
           return ka;
         }
@@ -7178,7 +8282,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     else if (tool_policy.mode == ToolChoiceMode::Required) tool_choice = "required";
     else if (tool_policy.mode == ToolChoiceMode::Specific) tool_choice = tool_policy.forced_name;
 
-    const bool is_muse = (target_.spec().family == model::Family::MuseGlimmer);
+    const bool is_muse = (ar.target_.spec().family == model::Family::MuseGlimmer);
     bool enable_thinking = false;
     bool explicit_thinking = false;
     std::string reasoning_effort = is_muse ? "auto" : "";
@@ -7241,7 +8345,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     for (const auto& m : messages) {
       for (const auto& src : m.images) all_image_sources.push_back(src);
     }
-    if (!all_image_sources.empty() && !vision_encoder_) {
+    if (!all_image_sources.empty() && !ar.vision_encoder_) {
       send_json_error(csock, 400, "Bad Request",
                       "Image inputs require starting vxd serve with --mmproj <vision.gguf>", cors_origin, ka);
       return ka;
@@ -7256,7 +8360,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     {
       std::string tc_runtime_err;
       if (!validate_tool_choice_runtime_support(
-              target_.spec().family, tool_policy, has_json_schema, tc_runtime_err)) {
+              ar.target_.spec().family, tool_policy, has_json_schema, tc_runtime_err)) {
         send_json_error(csock, 400, "Bad Request", tc_runtime_err, cors_origin, ka);
         return ka;
       }
@@ -7274,8 +8378,8 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         is_muse && (force_direct_user_prefill || (muse_thinking_disabled && !active_tools));
 
     const std::vector<int32_t> raw_prompt_ids = encode_chat_messages(
-        tok_, target_.spec().family, messages, enable_thinking, reasoning_effort,
-        tools, tool_choice, force_direct_user_prefill, target_.spec().arch_str);
+        ar.tok_, ar.target_.spec().family, messages, enable_thinking, reasoning_effort,
+        tools, tool_choice, force_direct_user_prefill, ar.target_.spec().arch_str);
     if (raw_prompt_ids.empty()) {
       send_json_error(csock, 400, "Bad Request", "Encoded prompt is empty", cors_origin, ka);
       return ka;
@@ -7289,7 +8393,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       req_img_hashes.reserve(all_image_sources.size());
       try {
         for (const auto& src : all_image_sources) {
-          auto bytes = vision::load_image_bytes_from_source(src, cfg_.allow_local_images, cfg_.allow_remote_images);
+          auto bytes = vision::load_image_bytes_from_source(src, ar.cfg_.allow_local_images, ar.cfg_.allow_remote_images);
           req_img_hashes.push_back(fnv1a_hash_bytes(bytes));
           raw_img_buffers.push_back(std::move(bytes));
         }
@@ -7304,15 +8408,15 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     std::unordered_map<std::string, std::shared_ptr<spec::JsonSchemaGrammar>> tool_grammars;
     std::shared_ptr<const spec::VocabByteTrie> trie;
     auto need_trie = [&]() -> std::shared_ptr<const spec::VocabByteTrie> {
-      if (!trie) trie = get_or_build_vocab_trie();
+      if (!trie) trie = ar.get_or_build_vocab_trie();
       return trie;
     };
 
     if (has_json_schema) {
-      std::vector<int32_t> rf_end_toks = all_end_toks_;
-      if (is_muse && active_tools && thought_end_tok_id_ >= 0 &&
-          std::find(rf_end_toks.begin(), rf_end_toks.end(), thought_end_tok_id_) == rf_end_toks.end()) {
-        rf_end_toks.push_back(thought_end_tok_id_);
+      std::vector<int32_t> rf_end_toks = ar.all_end_toks_;
+      if (is_muse && active_tools && ar.thought_end_tok_id_ >= 0 &&
+          std::find(rf_end_toks.begin(), rf_end_toks.end(), ar.thought_end_tok_id_) == rf_end_toks.end()) {
+        rf_end_toks.push_back(ar.thought_end_tok_id_);
       }
       try {
         grammar = std::make_shared<spec::JsonSchemaGrammar>(schema_json, need_trie(), rf_end_toks);
@@ -7323,10 +8427,10 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     }
 
     if (is_muse && active_tools) {
-      std::vector<int32_t> tool_end_toks = all_end_toks_;
-      if (thought_end_tok_id_ >= 0 &&
-          std::find(tool_end_toks.begin(), tool_end_toks.end(), thought_end_tok_id_) == tool_end_toks.end()) {
-        tool_end_toks.push_back(thought_end_tok_id_);
+      std::vector<int32_t> tool_end_toks = ar.all_end_toks_;
+      if (ar.thought_end_tok_id_ >= 0 &&
+          std::find(tool_end_toks.begin(), tool_end_toks.end(), ar.thought_end_tok_id_) == tool_end_toks.end()) {
+        tool_end_toks.push_back(ar.thought_end_tok_id_);
       }
       for (const auto& td : tools) {
         if (!tool_policy.is_tool_allowed(td.name) || td.parameters_json.empty()) continue;
@@ -7348,9 +8452,9 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     const std::string cmpl_id = "chatcmpl-vxd-" + std::to_string(base_req_num);
     const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
-    scfg.relax_r = (scfg.temperature <= 0.0f && !grammar && tool_grammars.empty()) ? cfg_.default_relax_r : 0.0f;
+    scfg.relax_r = (scfg.temperature <= 0.0f && !grammar && tool_grammars.empty()) ? ar.cfg_.default_relax_r : 0.0f;
     scfg.relax_r_prose =
-        (scfg.temperature <= 0.0f && !grammar && tool_grammars.empty()) ? cfg_.default_relax_r_prose : 0.0f;
+        (scfg.temperature <= 0.0f && !grammar && tool_grammars.empty()) ? ar.cfg_.default_relax_r_prose : 0.0f;
     scfg.adaptive_relax = true;
 
     std::vector<std::shared_ptr<BatchRequest>> children;
@@ -7400,7 +8504,8 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     HttpRequest req;
     const HttpReadStatus rstat = read_http_request(csock, req, io_buf);
     if (rstat == HttpReadStatus::Closed) break;
-    const std::string cors_origin = resolve_cors_origin(req.header("origin"), !cfg_.api_key.empty());
+    const std::string cors_origin =
+        resolve_cors_origin(req.header("origin"), !cfg_.api_key.empty(), cfg_.cors_origin);
     if (rstat == HttpReadStatus::BadRequest) {
       send_json_error(csock, 400, "Bad Request",
                       "Malformed HTTP/1.1 request or invalid Content-Length / chunked encoding", cors_origin, false);

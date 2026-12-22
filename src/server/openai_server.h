@@ -20,8 +20,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -254,10 +256,29 @@ struct ServerConfig {
   float default_relax_r = 0.0f;
   float default_relax_r_prose = 0.0f;
   std::string api_key;
+  std::string cors_origin;   // Empty = localhost-only default; "*" or explicit origin overrides CORS header
   bool allow_local_images = false;
   bool allow_remote_images = false;
   int max_connections = 64;
+  bool router_mode = false;
+  int models_max = 1;
 };
+
+struct ModelCatalogInfo {
+  std::string id;
+  std::string family;
+  std::string quant;
+  uint64_t size_bytes = 0;
+  uint64_t vram_bytes = 0;
+  int context_length = 4096;
+  bool loaded = false;
+  bool has_vision = false;
+  bool has_tools = false;
+  bool has_thinking = false;
+  bool has_drafter = false;
+};
+
+int resolve_default_max_tokens();
 
 struct CompletionsPromptItem {
   bool is_tokens = false;
@@ -292,7 +313,14 @@ bool verify_bearer_auth(std::string_view api_key,
                         std::string_view method,
                         std::string_view path,
                         std::string_view authorization_header);
+bool verify_x_api_key_auth(std::string_view api_key,
+                           std::string_view method,
+                           std::string_view path,
+                           std::string_view x_api_key_header);
 std::string resolve_cors_origin(std::string_view req_origin, bool has_api_key);
+std::string resolve_cors_origin(std::string_view req_origin,
+                                bool has_api_key,
+                                std::string_view configured_cors_origin);
 bool parse_strict_content_length(std::string_view sv, size_t max_bytes, size_t& out_len, bool& out_too_large);
 bool should_http_keep_alive(std::string_view http_version, std::string_view connection_hdr);
 std::string base64_encode(std::span<const uint8_t> data);
@@ -388,6 +416,10 @@ inline bool can_admit_with_kv_reservation(int available_blocks,
   return available_blocks >= active_reserved_blocks + candidate_needed_blocks;
 }
 
+class ResponseStateStore;
+struct CanonicalChatInput;
+struct CanonicalChatOutcome;
+
 #if defined(AXD_HAVE_CUDA)
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into
@@ -398,20 +430,57 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
                                 std::vector<int32_t>& expanded_ids_out,
                                 std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
 
+struct LoadedModelRuntime {
+  std::string model_id;
+  engine::HybridDenseEngine* target = nullptr;
+  engine::HybridDenseEngine* companion_drafter = nullptr;
+  spec::DFlashDrafter* dflash_drafter = nullptr;
+  vision::VisionEncoder* vision_encoder = nullptr;
+  const tok::Tokenizer* tokenizer = nullptr;
+  int max_context = 4096;
+  int default_spec_window = 0;   // <= 0 = inherit ServerConfig::default_spec_window
+  std::string quant_hint;
+  uint64_t size_bytes = 0;
+  uint64_t vram_bytes = 0;
+  int batch_spec_m_cap = 0;
+  int enable_batched_spec = -1;  // -1 = inherit ServerConfig, 0 = off, 1 = on
+  std::shared_ptr<void> owner_keepalive;
+};
+
+using RouterModelLoader = std::function<LoadedModelRuntime(const std::string& model_id)>;
+
 class OpenAIServer {
  public:
+  // Classic synchronous constructor (backwards compatible): immediately installs a ready runtime.
   OpenAIServer(engine::HybridDenseEngine& target,
                engine::HybridDenseEngine* companion_drafter,
                spec::DFlashDrafter* dflash_drafter,
                const tok::Tokenizer& tokenizer,
                ServerConfig cfg,
                vision::VisionEncoder* vision_encoder = nullptr);
+
+  // Async-loading / Router Mode constructor: binds socket immediately (`/health` returns `503 loading`)
+  // until `install_runtime(...)` completes or a Router Mode client requests a model.
+  explicit OpenAIServer(ServerConfig cfg);
+
   ~OpenAIServer();
 
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Binds listening TCP socket and serves HTTP/1.1 + SSE requests until `request_stop()` or process termination.
+  void set_model_catalog(std::vector<ModelCatalogInfo> catalog);
+  void set_model_loader(RouterModelLoader loader);
+  void set_loading_state(bool loading, std::string model_label = {}, std::string error_msg = {});
+  bool load_initial_runtime(const std::string& model_id,
+                            std::function<LoadedModelRuntime()> loader,
+                            std::string& err_out);
+  void install_runtime(LoadedModelRuntime rt);
+  void unload_runtime();
+
+  // Eagerly binds and listens on `cfg_.host:cfg_.port` (idempotent) so `/health` responds immediately while loading.
+  void bind_listening_socket();
+
+  // Serves HTTP/1.1 + SSE + NDJSON requests until `request_stop()` or process termination.
   void serve_forever();
   // Async-signal-safe stop trigger (safe to invoke directly from SIGINT/SIGTERM handlers).
   void request_stop();
@@ -419,25 +488,13 @@ class OpenAIServer {
   struct StreamSink;
   struct BatchRequest;
   struct EmbeddingRequest;
+  struct ActiveRuntime;
 
  private:
   struct WorkerSlot {
     std::thread th;
     std::atomic<bool> done{false};
   };
-
-  void reap_finished_workers();
-  void join_all_workers();
-  void arm_multislot_taps();
-  void stop_scheduler();
-  void scheduler_loop();
-  bool is_stop_tok(int32_t tok_id) const;
-  std::shared_ptr<const spec::VocabByteTrie> get_or_build_vocab_trie();
-  void handle_client(uintptr_t sock_handle);
-  size_t compute_slot_prefix_lcp(int slot_id,
-                                 std::span<const int32_t> prompt_ids,
-                                 std::span<const uint64_t> req_img_hashes,
-                                 std::span<const engine::MultimodalEmbedSpan> mm_spans) const;
 
   struct SlotSnapshot {
     int id = 0;
@@ -454,36 +511,57 @@ class OpenAIServer {
     uint64_t last_used_seq = 0;
   };
 
-  engine::HybridDenseEngine& target_;
-  engine::HybridDenseEngine* companion_drafter_ = nullptr;
-  spec::DFlashDrafter* dflash_drafter_ = nullptr;
-  vision::VisionEncoder* vision_encoder_ = nullptr;
-  const tok::Tokenizer& tok_;
+  void reap_finished_workers();
+  void join_all_workers();
+  void handle_client(uintptr_t sock_handle);
+  bool ensure_model_loaded(const std::string& requested_model, std::string& err_out);
+  std::vector<ModelCatalogInfo> snapshot_catalog_unlocked() const;
+
+  struct PreparedCanonicalPrompt {
+    ToolCallPolicy tool_policy;
+    std::string tool_choice = "auto";
+    bool is_muse = false;
+    bool has_json_schema = false;
+    bool active_tools = false;
+    bool enable_thinking = false;
+    std::string reasoning_effort;
+    bool force_direct_user_prefill = false;
+    bool muse_direct_user_prefill = false;
+    std::vector<int32_t> raw_prompt_ids;
+    std::vector<std::vector<uint8_t>> raw_img_buffers;
+    std::vector<uint64_t> req_img_hashes;
+  };
+  bool prepare_canonical_prompt(ActiveRuntime& ar,
+                                const CanonicalChatInput& in,
+                                PreparedCanonicalPrompt& out,
+                                int& err_http,
+                                std::string& err_msg);
+
+  using CanonicalDeltaCallback =
+      std::function<bool(std::string_view content_delta, std::string_view reasoning_delta, const ToolCall* tool_opt)>;
+  bool run_canonical_chat(ActiveRuntime& ar,
+                          const CanonicalChatInput& in,
+                          uintptr_t sock_handle,
+                          const std::string& req_id,
+                          int64_t created_ts,
+                          const CanonicalDeltaCallback& on_delta,
+                          CanonicalChatOutcome& out,
+                          int& err_http,
+                          std::string& err_msg);
+
   ServerConfig cfg_;
+  int64_t server_start_unix_ = 0;
+  std::unique_ptr<ResponseStateStore> response_store_;
 
-  std::vector<int32_t> extra_eos_ids_;
-  std::vector<int32_t> all_end_toks_;
-  int32_t muse_start_tok_id_ = -1;     // `<|start|>` on Muse Glimmer
-  int32_t muse_eot_tok_id_ = -1;       // `<|eot|>` on Muse Glimmer
-  int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
-  int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+  mutable std::shared_mutex runtime_mu_;
+  std::mutex swap_mu_;
+  std::shared_ptr<ActiveRuntime> active_rt_;
+  std::vector<ModelCatalogInfo> catalog_;
+  RouterModelLoader model_loader_;
+  bool loading_ = false;
+  std::string loading_model_;
+  std::string load_error_;
 
-  std::mutex vocab_trie_mu_;
-  std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
-
-  // Owned exclusively by `scheduler_thread_` (no concurrent GPU access):
-  std::vector<SlotKvCache> slot_caches_;
-  bool slot0_drafters_synced_ = false;
-  bool multislot_taps_armed_ = false;
-
-  // Scheduler queue & live concurrency / Prometheus telemetry:
-  std::mutex sched_mu_;
-  std::condition_variable sched_cv_;
-  std::deque<std::shared_ptr<BatchRequest>> pending_queue_;
-  std::deque<std::shared_ptr<EmbeddingRequest>> pending_embed_queue_;
-  bool scheduler_stopped_ = false;
-  std::atomic<int> active_slot_count_{0};
-  std::atomic<int> pending_req_count_{0};
   std::atomic<uint64_t> req_seq_{0};
   std::atomic<uint64_t> total_requests_{0};
   std::atomic<uint64_t> completed_requests_{0};
@@ -491,16 +569,13 @@ class OpenAIServer {
   std::atomic<uint64_t> total_prompt_tokens_{0};
   std::atomic<uint64_t> total_cached_prompt_tokens_{0};
   std::atomic<uint64_t> total_generated_tokens_{0};
-  std::thread scheduler_thread_;
-
-  // Thread-safe `/slots` & `/metrics` snapshot refreshed by `scheduler_thread_`:
-  mutable std::mutex slots_snap_mu_;
-  std::vector<SlotSnapshot> slots_snap_;
-  engine::KvPoolStats kv_pool_snap_;
 
   std::mutex workers_mu_;
   std::vector<std::unique_ptr<WorkerSlot>> workers_;
 
+  std::mutex listen_mu_;
+  uintptr_t listen_sock_ = static_cast<uintptr_t>(-1);
+  bool listen_sock_valid_ = false;
   std::atomic<bool> stop_requested_{false};
 };
 

@@ -1007,15 +1007,13 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     kv_int8 = (kv_fmt == kern::gpu::kKvFmtInt8);
 
-    // Initialize Dynamic Paged KV Pool for Global layers (`page_size = 16`):
+    // Initialize Dynamic Paged KV Pool for Global layers (`page_size = 16`) via shared `compute_tp2_kv_layout`:
+    const int eff_kv_pool_tokens = (cfg.kv_pool_tokens > 0) ? cfg.kv_pool_tokens : plan.kv_pool_tokens;
     {
-      const int target_pool_toks = std::max(
-          cfg.max_context,
-          (cfg.kv_pool_tokens > 0)
-              ? cfg.kv_pool_tokens
-              : ((plan.kv_pool_tokens > 0) ? plan.kv_pool_tokens : (cfg.max_context * num_slots)));
-      total_global_blocks = (target_pool_toks + kKvPageSize - 1) / kKvPageSize;
-      global_scratch_base = total_global_blocks * kKvPageSize;
+      const auto kv_ly = plan::compute_tp2_kv_layout(
+          spec, cfg.max_context, num_slots, eff_kv_pool_tokens, kPrefillChunkSize, kMaxSpecWindow);
+      total_global_blocks = kv_ly.total_global_blocks;
+      global_scratch_base = kv_ly.global_scratch_base;
       kv_pool.init(num_slots, cfg.max_context, total_global_blocks);
       page_table_stride = kv_pool.max_blocks_per_slot();
       AXD_TP2_CK(cudaSetDevice(rk[0].dev));
@@ -1051,31 +1049,217 @@ struct HybridDenseEngine::Tp2Impl::State {
       vx::fail("Tp2Impl: output_head tensor missing or shape mismatch (nrows={} vs {}, ncols={} vs {})",
                rw.output_head.nrows, spec.n_vocab, rw.output_head.ncols, spec.n_embd);
     }
+
+    // Resolve effective TP link mode & activate all-pairs bidirectional P2P (`NvLinkTorq` / `PcieP2pLl8` / `HostMailboxLl8`)
+    // BEFORE asymmetric split resolution so `keep_r0_full_head` is exact!
+    TpLinkMode eff_link = cfg.tp_link_mode;
+    if (cfg.tp_force_host_link) {
+      eff_link = TpLinkMode::Host;
+    }
+    p2p_active = prepare_tp_p2p(cfg.tp_devices, eff_link, &transport);
+    keep_r0_full_head = cfg.keep_full_head_on_rank0 || (cfg.keep_full_head_if_no_p2p && !p2p_active);
+
+    const bool force_ll_fp32 =
+        kern::tp2::tp_env_flag("VXD_TP_LL16_FP32") || kern::tp2::tp_env_flag("VXD_TP_LL8_FP32");
+    use_ll_f16 = (!cfg.exact_fp32_fitq) && (!force_ll_fp32);
+    if (transport == TpCommTransport::HostMailboxLl8) {
+      use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_HOST_LL8");
+      force_host_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_HOST_FORCE_TORQ");
+      use_host_cross_dma = (world == 2) && !kern::tp2::tp_env_flag("VXD_TP_HOST_CPU_REDUCE");
+    } else if (transport == TpCommTransport::PcieP2pLl8) {
+      use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_PCIE_LL8");
+      force_pcie_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_PCIE_FORCE_TORQ");
+    } else {
+      if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_CTA_TORQ")) {
+        use_nvlink_ll16 = false;
+        use_cta_torq = true;
+      } else if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_THREAD_TORQ")) {
+        use_nvlink_ll16 = false;
+        use_cta_torq = false;
+      } else {
+        use_nvlink_ll16 = true;
+        use_cta_torq = false;
+      }
+    }
+    if (world == 4) {
+      const char* rsag_env = std::getenv("VXD_TP4_RSAG");
+      if (rsag_env && rsag_env[0] != '\0') {
+        use_tp4_rsag = (rsag_env[0] == '1');
+      } else {
+        use_tp4_rsag = true;
+      }
+      const char* brsag_env = std::getenv("VXD_TP4_BULK_RSAG");
+      if (brsag_env && brsag_env[0] != '\0') {
+        use_tp4_bulk_rsag = p2p_active && (brsag_env[0] == '1');
+      } else {
+        use_tp4_bulk_rsag = (transport == TpCommTransport::PcieP2pLl8);
+      }
+      if (!cfg.tensor_split.empty()) {
+        if (cfg.tensor_split.size() != 4) {
+          vx::fail("Tp2Impl: TP=4 --tensor-split expects 4 weights (got {})", cfg.tensor_split.size());
+        }
+        const float w0 = cfg.tensor_split[0];
+        for (int r = 0; r < 4; ++r) {
+          if (!(cfg.tensor_split[r] > 0.0f) || !std::isfinite(cfg.tensor_split[r])) {
+            vx::fail("Tp2Impl: TP=4 --tensor-split weights must be positive finite numbers");
+          }
+          if (std::abs(cfg.tensor_split[r] - w0) > 1e-3f * std::max(1.0f, w0)) {
+            vx::fail("Tp2Impl: asymmetric --tensor-split is currently supported for TP=2; TP=4 uses symmetric sharding");
+          }
+        }
+      }
+    }
+
+    // Resolve symmetric or heterogeneous asymmetric TP=2 split ratio `split_r0` via shared `resolve_tp2_asymmetric_split`:
+    const uint64_t gpu0_extra_res =
+        plan.drafter_vram_bytes + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine);
+    const uint64_t gpu1_extra_res =
+        (plan.drafter_vram_bytes > 0 && !keep_r0_full_head) ? plan.drafter_vram_bytes : 0ull;
+    float split_r0 = 0.5f;
+    if (world == 2) {
+      const bool same_dev = (rk[0].dev == rk[1].dev);
+      if (same_dev) {
+        if (!cfg.tensor_split.empty()) {
+          split_r0 = plan::resolve_tp2_asymmetric_split(
+                         spec, cfg.max_context, kv_fmt, num_slots, 0, 0.0, 0, 0.0, cfg.tensor_split,
+                         gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head)
+                         .ratio0;
+        }
+      } else {
+        size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+        int clk0 = 0, bus0 = 0, clk1 = 0, bus1 = 0;
+        if (cudaSetDevice(rk[0].dev) == cudaSuccess) {
+          (void)cudaMemGetInfo(&free0, &tot0);
+          (void)cudaDeviceGetAttribute(&clk0, cudaDevAttrMemoryClockRate, rk[0].dev);
+          (void)cudaDeviceGetAttribute(&bus0, cudaDevAttrGlobalMemoryBusWidth, rk[0].dev);
+        }
+        if (cudaSetDevice(rk[1].dev) == cudaSuccess) {
+          (void)cudaMemGetInfo(&free1, &tot1);
+          (void)cudaDeviceGetAttribute(&clk1, cudaDevAttrMemoryClockRate, rk[1].dev);
+          (void)cudaDeviceGetAttribute(&bus1, cudaDevAttrGlobalMemoryBusWidth, rk[1].dev);
+        }
+        (void)cudaGetLastError();
+
+        const double bw0 = (clk0 > 0 && bus0 > 0) ? (2.0 * static_cast<double>(clk0) * (static_cast<double>(bus0) / 8.0) / 1e6) : 0.0;
+        const double bw1 = (clk1 > 0 && bus1 > 0) ? (2.0 * static_cast<double>(clk1) * (static_cast<double>(bus1) / 8.0) / 1e6) : 0.0;
+        const auto dec = plan::resolve_tp2_asymmetric_split(
+            spec, cfg.max_context, kv_fmt, num_slots, static_cast<uint64_t>(free0), bw0,
+            static_cast<uint64_t>(free1), bw1, cfg.tensor_split, gpu0_extra_res, gpu1_extra_res,
+            eff_kv_pool_tokens, keep_r0_full_head);
+        if (!dec.fits_both_gpus) {
+          const double g = 1073741824.0;
+          const char* kv_lbl = (kv_fmt == 2) ? "q4_fwht" : ((kv_fmt == 1) ? "int8" : "fp16");
+          vx::fail("Tp2Impl: model + KV (ctx={}, slots={}, kv={}, split={:.0f}:{:.0f}) exceeds per-GPU free VRAM "
+                   "(GPU{}: est {:.2f} GiB / free {:.2f} GiB, GPU{}: est {:.2f} GiB / free {:.2f} GiB); "
+                   "try --kv-q4, smaller --ctx, or --tensor-split auto",
+                   cfg.max_context, num_slots, kv_lbl, dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
+                   rk[0].dev, static_cast<double>(dec.est_gpu0_bytes) / g, static_cast<double>(free0) / g,
+                   rk[1].dev, static_cast<double>(dec.est_gpu1_bytes) / g, static_cast<double>(free1) / g);
+        }
+        split_r0 = dec.ratio0;
+      }
+      if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
+        std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
+                    rk[0].dev, static_cast<double>(split_r0) * 100.0,
+                    rk[1].dev, static_cast<double>(1.0f - split_r0) * 100.0,
+                    cfg.tensor_split.empty() ? "auto BW+VRAM" : "explicit/planned --tensor-split");
+      }
+    }
+
+    struct LayerSplitGeom {
+      int h0 = 0;
+      int h1 = 0;
+      bool kv_sharded = false;
+      int kv0 = 0;
+      int kv1 = 0;
+      int ffn_unit = 128;
+      int blk0 = 0;
+      int blk1 = 0;
+    };
+    std::vector<LayerSplitGeom> layer_splits(static_cast<size_t>(spec.n_layer));
+
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& ls = spec.layers[l];
       const auto& lw = rw.layers[l];
-      if (ls.n_head < world || (ls.n_head % world) != 0) {
-        vx::fail("Tp2Impl: layer {} n_head={} must be divisible by TP={}", l, ls.n_head, world);
-      }
-      {
-        const int nh_l = ls.n_head / world;
-        const int gqa = (ls.n_head_kv > 0) ? (ls.n_head / ls.n_head_kv) : 0;
-        const bool kv_even = (ls.n_head_kv >= world) && ((ls.n_head_kv % world) == 0);
-        if (ls.n_head_kv < 1 || (ls.n_head % ls.n_head_kv) != 0 ||
-            (!kv_even && (nh_l % gqa) != 0 && (gqa % nh_l) != 0)) {
-          vx::fail("Tp2Impl: layer {} unsupported GQA KV sharding (n_head={}, n_head_kv={}, TP={})",
-                   l, ls.n_head, ls.n_head_kv, world);
+      if (world == 2) {
+        auto& sg = layer_splits[static_cast<size_t>(l)];
+        if (ls.n_head < 2) {
+          vx::fail("Tp2Impl: layer {} n_head={} must be >= 2 for TP=2", l, ls.n_head);
         }
-      }
-      const int q_local = (ls.n_head / world) * ls.head_dim;
-      if (is_trellis128_type(lw.wo.type) && (q_local % 128) != 0) {
-        vx::fail("Tp2Impl: layer {} q_local={} must be multiple of 128 for VTQ/FITQ Wo sharding (TP={})",
-                 l, q_local, world);
-      }
-      const int ffn_unit = is_trellis128_type(lw.ffn_down.type) ? 128 : 32;
-      if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
-        vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP={}",
-                 l, ls.n_ff, world * ffn_unit, ffn_unit, world);
+        if (ls.n_head_kv > 1 && (ls.n_head % ls.n_head_kv) != 0) {
+          vx::fail("Tp2Impl: layer {} n_head={} must be divisible by n_head_kv={}", l, ls.n_head, ls.n_head_kv);
+        }
+        const int wo_align = is_trellis128_type(lw.wo.type)
+                                 ? 128
+                                 : (lw.wo.type == static_cast<uint32_t>(vx::GgmlType::Q8_0) ? 32 : 1);
+        bool sharded_kv = false;
+        if (ls.n_head_kv >= 2) {
+          const int gqa_group = ls.n_head / ls.n_head_kv;
+          int kv_unit = 1;
+          while (kv_unit <= ls.n_head_kv && ((kv_unit * gqa_group * ls.head_dim) % wo_align) != 0) ++kv_unit;
+          if (ls.n_head_kv >= 2 * kv_unit && (ls.n_head_kv % kv_unit) == 0) {
+            int kv0 = static_cast<int>(std::lround((ls.n_head_kv * static_cast<double>(split_r0)) / kv_unit)) * kv_unit;
+            kv0 = std::clamp(kv0, kv_unit, ls.n_head_kv - kv_unit);
+            sg.kv_sharded = true;
+            sg.kv0 = kv0;
+            sg.kv1 = ls.n_head_kv - kv0;
+            sg.h0 = kv0 * gqa_group;
+            sg.h1 = ls.n_head - sg.h0;
+            sharded_kv = true;
+          }
+        }
+        if (!sharded_kv) {
+          int h_unit = 1;
+          while (h_unit <= ls.n_head && ((h_unit * ls.head_dim) % wo_align) != 0) ++h_unit;
+          if (ls.n_head < 2 * h_unit || (ls.n_head % h_unit) != 0) {
+            vx::fail("Tp2Impl: layer {} n_head={} * head_dim={} cannot be split cleanly with alignment {}",
+                     l, ls.n_head, ls.head_dim, wo_align);
+          }
+          int h0 = static_cast<int>(std::lround((ls.n_head * static_cast<double>(split_r0)) / h_unit)) * h_unit;
+          h0 = std::clamp(h0, h_unit, ls.n_head - h_unit);
+          sg.kv_sharded = false;
+          sg.kv0 = ls.n_head_kv;
+          sg.kv1 = ls.n_head_kv;
+          sg.h0 = h0;
+          sg.h1 = ls.n_head - h0;
+        }
+        const int q0 = sg.h0 * ls.head_dim;
+        const int q1 = sg.h1 * ls.head_dim;
+        if (is_trellis128_type(lw.wo.type) && ((q0 % 128) != 0 || (q1 % 128) != 0)) {
+          vx::fail("Tp2Impl: layer {} q_local=({}, {}) must be multiples of 128 for VTQ/FITQ Wo sharding", l, q0, q1);
+        }
+        sg.ffn_unit = is_trellis128_type(lw.ffn_down.type) ? 128 : 32;
+        if (ls.n_ff < 2 * sg.ffn_unit || (ls.n_ff % sg.ffn_unit) != 0) {
+          vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP=2",
+                   l, ls.n_ff, 2 * sg.ffn_unit, sg.ffn_unit);
+        }
+        const int tot_blks = ls.n_ff / sg.ffn_unit;
+        sg.blk0 = std::clamp(static_cast<int>(std::lround(tot_blks * static_cast<double>(split_r0))), 1, tot_blks - 1);
+        sg.blk1 = tot_blks - sg.blk0;
+      } else {
+        if (ls.n_head < world || (ls.n_head % world) != 0) {
+          vx::fail("Tp2Impl: layer {} n_head={} must be divisible by TP={}", l, ls.n_head, world);
+        }
+        {
+          const int nh_l = ls.n_head / world;
+          const int gqa = (ls.n_head_kv > 0) ? (ls.n_head / ls.n_head_kv) : 0;
+          const bool kv_even = (ls.n_head_kv >= world) && ((ls.n_head_kv % world) == 0);
+          if (ls.n_head_kv < 1 || (ls.n_head % ls.n_head_kv) != 0 ||
+              (!kv_even && (nh_l % gqa) != 0 && (gqa % nh_l) != 0)) {
+            vx::fail("Tp2Impl: layer {} unsupported GQA KV sharding (n_head={}, n_head_kv={}, TP={})",
+                     l, ls.n_head, ls.n_head_kv, world);
+          }
+        }
+        const int q_local = (ls.n_head / world) * ls.head_dim;
+        if (is_trellis128_type(lw.wo.type) && (q_local % 128) != 0) {
+          vx::fail("Tp2Impl: layer {} q_local={} must be multiple of 128 for VTQ/FITQ Wo sharding (TP={})",
+                   l, q_local, world);
+        }
+        const int ffn_unit = is_trellis128_type(lw.ffn_down.type) ? 128 : 32;
+        if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
+          vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP={}",
+                   l, ls.n_ff, world * ffn_unit, ffn_unit, world);
+        }
       }
       const uint32_t at = lw.wq.type;
       auto check_mat = [&](const char* tname, const ref::RawTensor& t, uint32_t exp_t, int exp_rows, int exp_cols) {
@@ -1109,57 +1293,6 @@ struct HybridDenseEngine::Tp2Impl::State {
       check_mat("ffn_up", lw.ffn_up, ft, ls.n_ff, spec.n_embd);
       check_mat("ffn_down", lw.ffn_down, ft, spec.n_embd, ls.n_ff);
     }
-
-    // Resolve effective TP link mode & activate all-pairs bidirectional P2P (`NvLinkTorq` / `PcieP2pLl8` / `HostMailboxLl8`).
-    TpLinkMode eff_link = cfg.tp_link_mode;
-    if (cfg.tp_force_host_link) {
-      eff_link = TpLinkMode::Host;
-    }
-    p2p_active = prepare_tp_p2p(cfg.tp_devices, eff_link, &transport);
-    keep_r0_full_head = cfg.keep_full_head_on_rank0 || (cfg.keep_full_head_if_no_p2p && !p2p_active);
-
-    const bool force_ll_fp32 =
-        kern::tp2::tp_env_flag("VXD_TP_LL16_FP32") || kern::tp2::tp_env_flag("VXD_TP_LL8_FP32");
-    use_ll_f16 = (!cfg.exact_fp32_fitq) && (!force_ll_fp32);
-    if (transport == TpCommTransport::HostMailboxLl8) {
-      use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_HOST_LL8");
-      force_host_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_HOST_FORCE_TORQ");
-      // For TP=2 Non-P2P Host Bulk Prefill: Zero-CPU Async Cross-DMA eliminates 100% of CPU reduction
-      // & host sync stalls (identical PCIe bytes as Host-Reduce, zero double-FP16 rounding!).
-      use_host_cross_dma = (world == 2) && !kern::tp2::tp_env_flag("VXD_TP_HOST_CPU_REDUCE");
-    } else if (transport == TpCommTransport::PcieP2pLl8) {
-      use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_PCIE_LL8");
-      force_pcie_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_PCIE_FORCE_TORQ");
-    } else {
-      // Zero-Fence 128-bit NVLink LL16 (`st/ld.volatile.global.v4.u32`) eliminates MEMBAR.SYS & flag RTT on sm_70!
-      if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_CTA_TORQ")) {
-        use_nvlink_ll16 = false;
-        use_cta_torq = true;
-      } else if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_THREAD_TORQ")) {
-        use_nvlink_ll16 = false;
-        use_cta_torq = false;
-      } else {
-        use_nvlink_ll16 = true;
-        use_cta_torq = false;
-      }
-    }
-    if (world == 4) {
-      const char* rsag_env = std::getenv("VXD_TP4_RSAG");
-      if (rsag_env && rsag_env[0] != '\0') {
-        use_tp4_rsag = (rsag_env[0] == '1');
-      } else {
-        // Row-sharded 2-phase RS-AG wins across ALL TP=4 transports (+2.8% NVLink LL16, +28% PCIe PIX, +23% Host)!
-        use_tp4_rsag = true;
-      }
-      const char* brsag_env = std::getenv("VXD_TP4_BULK_RSAG");
-      if (brsag_env && brsag_env[0] != '\0') {
-        use_tp4_bulk_rsag = p2p_active && (brsag_env[0] == '1');
-      } else {
-        // 2-Step Bulk RS-AG yields 1.80x speedup on PCIe 4-GPU PIX switch; 1-hop All-to-All wins on 150 GB/s NVLink.
-        use_tp4_bulk_rsag = (transport == TpCommTransport::PcieP2pLl8);
-      }
-    }
-
     if (const char* pfe = std::getenv("VXD_PROFILE_PREFILL"); pfe && pfe[0] == '1') {
       pf_prof_enabled = true;
     }
@@ -1215,12 +1348,21 @@ struct HybridDenseEngine::Tp2Impl::State {
 
       int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
       bool pre_any_gate = false;
-      for (const auto& ls : spec.layers) {
-        const int ql = (ls.n_head / world) * ls.head_dim;
-        int kv_h0_tmp = 0, nhkv_l = 0;
-        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
+      for (int l = 0; l < spec.n_layer; ++l) {
+        const auto& ls = spec.layers[l];
+        int ql = 0, nhkv_l = 0, ffl = 0;
+        if (world == 2) {
+          const auto& sg = layer_splits[static_cast<size_t>(l)];
+          ql = std::max(sg.h0, sg.h1) * ls.head_dim;
+          nhkv_l = std::max(sg.kv0, sg.kv1);
+          ffl = std::max(sg.blk0, sg.blk1) * sg.ffn_unit;
+        } else {
+          ql = (ls.n_head / world) * ls.head_dim;
+          int kv_h0_tmp = 0;
+          tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
+          ffl = (((ls.n_ff / 128) + world - 1) / world) * 128;
+        }
         const int kvl = nhkv_l * ls.head_dim;
-        const int ffl = (((ls.n_ff / 128) + world - 1) / world) * 128;
         pre_max_q = std::max(pre_max_q, ql);
         pre_max_kv = std::max(pre_max_kv, kvl);
         pre_max_ff = std::max(pre_max_ff, ffl);
@@ -1258,13 +1400,20 @@ struct HybridDenseEngine::Tp2Impl::State {
         if (eff_cand <= max_batch) continue;
         const uint64_t extra_toks = static_cast<uint64_t>(eff_cand - kPrefillChunkSize);
         uint64_t swa_extra_bytes = 0;
-        for (const auto& ls : spec.layers) {
+        for (int l = 0; l < spec.n_layer; ++l) {
+          const auto& ls = spec.layers[l];
           if (!ls.is_sliding) continue;
           const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
           const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
           if (new_alloc > cur_alloc) {
-            int kv_h0_tmp = 0, nhkv_l = 0;
-            tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
+            int nhkv_l = 0;
+            if (world == 2) {
+              const auto& sg = layer_splits[static_cast<size_t>(l)];
+              nhkv_l = std::max(sg.kv0, sg.kv1);
+            } else {
+              int kv_h0_tmp = 0;
+              tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
+            }
             const int kvl = nhkv_l * ls.head_dim;
             const size_t row_b = tp2_kv_row_bytes(kvl, kv_fmt);
             const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
@@ -1329,6 +1478,18 @@ struct HybridDenseEngine::Tp2Impl::State {
 
     // Parallel initialization & weight upload across all `world` GPUs!
     auto vocab_shard = [&](int r, int& out_off, int& out_rows) {
+      if (world == 2) {
+        int v0 = spec.n_vocab;
+        if (spec.n_vocab > 1) {
+          const int raw_v0 = static_cast<int>(std::lround(spec.n_vocab * static_cast<double>(split_r0)));
+          const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
+          v0 = (spec.n_vocab >= 16) ? std::clamp(aligned_v0, 8, spec.n_vocab - 8)
+                                    : std::clamp(raw_v0, 1, spec.n_vocab - 1);
+        }
+        out_off = (r == 0) ? 0 : v0;
+        out_rows = (r == 0) ? v0 : (spec.n_vocab - v0);
+        return;
+      }
       if (spec.n_vocab < 8 * world) {
         const int o0 = (r * spec.n_vocab) / world;
         const int o1 = ((r + 1) * spec.n_vocab) / world;
@@ -1343,6 +1504,42 @@ struct HybridDenseEngine::Tp2Impl::State {
         out_off = bound(r);
         out_rows = std::max(0, bound(r + 1) - out_off);
       }
+    };
+
+    struct RankLayerSlice {
+      int nh_l = 0;
+      int nhkv_l = 0;
+      int q_off = 0;
+      int kv_off = 0;
+      int ff_off = 0;
+      int ff_l = 0;
+    };
+    auto layer_rank_slice = [&](int l, int r) -> RankLayerSlice {
+      const auto& ls = spec.layers[l];
+      const auto& lw = rw.layers[l];
+      RankLayerSlice s{};
+      if (world == 2) {
+        const auto& sg = layer_splits[static_cast<size_t>(l)];
+        s.nh_l = (r == 0) ? sg.h0 : sg.h1;
+        s.nhkv_l = (r == 0) ? sg.kv0 : sg.kv1;
+        s.q_off = (r == 0) ? 0 : (sg.h0 * ls.head_dim);
+        s.kv_off = sg.kv_sharded ? ((r == 0) ? 0 : (sg.kv0 * ls.head_dim)) : 0;
+        s.ff_off = (r == 0) ? 0 : (sg.blk0 * sg.ffn_unit);
+        s.ff_l = (r == 0) ? (sg.blk0 * sg.ffn_unit) : (sg.blk1 * sg.ffn_unit);
+      } else {
+        s.nh_l = ls.n_head / world;
+        int kv_h0 = 0;
+        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, r, kv_h0, s.nhkv_l);
+        s.q_off = r * s.nh_l * ls.head_dim;
+        s.kv_off = kv_h0 * ls.head_dim;
+        const int ffn_unit = is_trellis128_type(lw.ffn_gate.type) ? 128 : 32;
+        const int tot_blks = ls.n_ff / ffn_unit;
+        const int fb0 = (r * tot_blks) / world;
+        const int fb1 = ((r + 1) * tot_blks) / world;
+        s.ff_off = fb0 * ffn_unit;
+        s.ff_l = (fb1 - fb0) * ffn_unit;
+      }
+      return s;
     };
 
     const int n_peers = world - 1;
@@ -1391,9 +1588,9 @@ struct HybridDenseEngine::Tp2Impl::State {
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& ls = spec.layers[l];
         const auto& lw = rw.layers[l];
-        const int nh_l = ls.n_head / world;
-        int kv_h0 = 0, nhkv_l = 0;
-        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, r, kv_h0, nhkv_l);
+        const auto rsl = layer_rank_slice(l, r);
+        const int nh_l = rsl.nh_l;
+        const int nhkv_l = rsl.nhkv_l;
         const int ql = nh_l * ls.head_dim;
         const int kvl = nhkv_l * ls.head_dim;
 
@@ -1409,8 +1606,8 @@ struct HybridDenseEngine::Tp2Impl::State {
         res_f32(lw.ffn_norm);
         res_f32(lw.post_ffn_norm);
         if (lw.has_layer_scalar) rs.w_arena.reserve(sizeof(float));
-        const size_t q_off_s = static_cast<size_t>(r * ql);
-        const size_t kv_off_s = static_cast<size_t>(kv_h0 * ls.head_dim);
+        const size_t q_off_s = static_cast<size_t>(rsl.q_off);
+        const size_t kv_off_s = static_cast<size_t>(rsl.kv_off);
         if (!lw.bq.empty()) res_f32(lw.bq, q_off_s, static_cast<size_t>(ql));
         if (!lw.bk.empty()) res_f32(lw.bk, kv_off_s, static_cast<size_t>(kvl));
         if (!lw.bv.empty()) res_f32(lw.bv, kv_off_s, static_cast<size_t>(kvl));
@@ -1442,11 +1639,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
 
         const uint32_t ft = lw.ffn_gate.type;
-        const int ffn_unit = is_trellis128_type(ft) ? 128 : 32;
-        const int tot_blks = ls.n_ff / ffn_unit;
-        const int fb0 = (r * tot_blks) / world;
-        const int fb1 = ((r + 1) * tot_blks) / world;
-        const int ff_l = (fb1 - fb0) * ffn_unit;
+        const int ff_l = rsl.ff_l;
         if (ff_l > 0 && lw.ffn_gate.row_bytes() > 0) {
           rs.w_arena.reserve(static_cast<size_t>(2 * ff_l) * lw.ffn_gate.row_bytes() + 64);
         }
@@ -1464,15 +1657,15 @@ struct HybridDenseEngine::Tp2Impl::State {
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& ls = spec.layers[l];
         const auto& lw = rw.layers[l];
+        const auto rsl = layer_rank_slice(l, r);
         auto& rt = rs.layers[static_cast<size_t>(l)];
 
-        rt.n_head_local = ls.n_head / world;
-        int kv_h0 = 0;
-        tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, r, kv_h0, rt.n_head_kv_local);
+        rt.n_head_local = rsl.nh_l;
+        rt.n_head_kv_local = rsl.nhkv_l;
         rt.q_local = rt.n_head_local * ls.head_dim;
         rt.kv_local = rt.n_head_kv_local * ls.head_dim;
-        const int q_off = r * rt.q_local;
-        const int kv_off = kv_h0 * ls.head_dim;
+        const int q_off = rsl.q_off;
+        const int kv_off = rsl.kv_off;
 
         rs.max_q_local = std::max(rs.max_q_local, rt.q_local);
         rs.max_kv_local = std::max(rs.max_kv_local, rt.kv_local);
@@ -1543,12 +1736,8 @@ struct HybridDenseEngine::Tp2Impl::State {
 
         // Column-parallel Gate+Up & Row-parallel Down FFN sharding (`W in {2, 4}`)
         rt.ffn_type = lw.ffn_gate.type;
-        const int ffn_unit = is_trellis128_type(rt.ffn_type) ? 128 : 32;
-        const int tot_blks = ls.n_ff / ffn_unit;
-        const int fb0 = (r * tot_blks) / world;
-        const int fb1 = ((r + 1) * tot_blks) / world;
-        const int ff_off = fb0 * ffn_unit;
-        rt.ff_local = (fb1 - fb0) * ffn_unit;
+        const int ff_off = rsl.ff_off;
+        rt.ff_local = rsl.ff_l;
         rs.max_ff_local = std::max(rs.max_ff_local, rt.ff_local);
 
         rt.rb_gu = lw.ffn_gate.row_bytes();

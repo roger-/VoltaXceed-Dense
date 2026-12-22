@@ -11,6 +11,7 @@
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,7 @@ struct PlanOptions {
   double cpu_geglu_skip_ratio = 0.0;
   int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 or 4 = multi-GPU TP)
   bool tp_nvlink = true;      // True when TP peers communicate over NVLink P2P
+  double tp_rank_share = 0.0; // Optional asymmetric TP rank share in (0, 1); 0.0 = symmetric 1 / tp_world
   bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP>1 target)
   int max_slots = 1;          // Concurrent KV cache slots for multi-request continuous batching (1..32)
   int kv_pool_tokens = 0;     // Optional dynamic Global Paged KV pool token budget (0 = max_slots * max_context)
@@ -261,6 +263,57 @@ HardwareEnvelope make_preset_card(std::string_view card_slug);
 HardwareEnvelope remaining_vram_envelope_for_companion(const HardwareEnvelope& base_hw,
                                                        const SplitPlan& target_plan);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
+// Recommends the largest clean power-of-2 context length (`--ctx auto`) that fits VRAM cleanly without OOM.
+int recommend_auto_context_length(const model::DenseModelSpec& model,
+                                  const HardwareEnvelope& hw,
+                                  const PlanOptions& base_opts,
+                                  const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
+                                  int preferred_cap = 131072,
+                                  const std::function<bool(int)>& extra_fit_check = {});
+
+struct Tp2KvLayout {
+  int page_size = 16;
+  int total_global_blocks = 0;
+  int global_scratch_base = 0;
+  int glob_kv_cap_tokens = 0;     // Exact global KV token rows per global layer (paged blocks + spec scratch)
+  int max_swa_win = 0;
+  int max_swa_kv_cap_tokens = 0;  // Max per-layer SWA KV token rows across all slots
+};
+
+// Single source of truth for VoltaXceed-Dense TP=2 Paged Global KV + per-slot SWA ring capacities
+// shared identically by `dense_planner.cpp`, `tp2_engine.cu`, and `axd_main.cpp`.
+Tp2KvLayout compute_tp2_kv_layout(const model::DenseModelSpec& model,
+                                  int max_context,
+                                  int max_slots,
+                                  int kv_pool_tokens = 0,
+                                  int max_batch = 512,
+                                  int max_spec_window = 32);
+
+struct Tp2SplitDecision {
+  float ratio0 = 0.5f;          // Exact split ratio [0.10, 0.90] for GPU0 (GPU1 gets 1 - ratio0)
+  uint64_t est_gpu0_bytes = 0;  // Estimated GPU0 total VRAM (sharded weights + KV + workspace + extra)
+  uint64_t est_gpu1_bytes = 0;  // Estimated GPU1 total VRAM (sharded weights + KV + workspace + extra)
+  bool fits_both_gpus = true;
+};
+
+// Single source of truth for heterogeneous TP=2 asymmetric sharding shared by CLI planner and `tp2_engine.cu`.
+// Mirrors VoltaXceed-Dense's exact VTQ/FITQ/Q8_0 alignment, integer GQA sharding, 8-aligned LM head
+// (with optional full Rank-0 head for TP=1 DFlash sharing), exact FP16/INT8/Q4-FWHT KV cache bytes,
+// replicated norms/PLE, activation workspace, TP=2 comm buffers, and per-GPU reserves.
+Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model,
+                                              int max_context,
+                                              int kv_fmt,
+                                              int max_slots,
+                                              uint64_t gpu0_free_bytes,
+                                              double gpu0_bw_gbs,
+                                              uint64_t gpu1_free_bytes,
+                                              double gpu1_bw_gbs,
+                                              const std::vector<float>& user_split = {},
+                                              uint64_t gpu0_extra_reserve = 0,
+                                              uint64_t gpu1_extra_reserve = 0,
+                                              int kv_pool_tokens = 0,
+                                              bool keep_r0_full_head = false);
+
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

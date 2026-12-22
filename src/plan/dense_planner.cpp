@@ -14,6 +14,9 @@
 #endif
 
 #include "core/error.h"
+#include "core/ggml_types.h"
+#include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace axd::plan {
 
@@ -355,6 +358,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
 
   // 2. Exact per-GPU KV Cache sizing (Q4-FWHT = 0.5156 B/elem, INT8 = 1.03125 B/elem, FP16 = 2.0 B/elem).
   const double elem_bytes = opts.kv_q4_fwht ? 0.515625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
+  const bool asym_tp = (tp > 1) && (opts.tp_rank_share > 0.0) && (opts.tp_rank_share < 1.0);
+  const double rank_share = asym_tp ? std::clamp(opts.tp_rank_share, 0.10, 0.90) : (1.0 / static_cast<double>(tp));
   const int ctx = std::max(64, opts.max_context);
   const int global_pool_tokens = (opts.kv_pool_tokens > 0)
                                      ? std::max(ctx, opts.kv_pool_tokens)
@@ -366,11 +371,16 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     const auto& ls = m.layers[l];
     const int n_h_local = (tp > 1) ? ((ls.n_head + tp - 1) / tp) : ls.n_head;
     const int gqa = std::max(1, ls.n_head / std::max(1, ls.n_head_kv));
-    const int n_hkv_local =
-        (tp > 1) ? ((ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0))
-                        ? (ls.n_head_kv / tp)
-                        : std::max(1, (n_h_local + gqa - 1) / gqa))
-                 : ls.n_head_kv;
+    int n_hkv_local = ls.n_head_kv;
+    if (tp > 1) {
+      if (asym_tp && ls.n_head_kv >= tp) {
+        n_hkv_local = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * rank_share)), 1, ls.n_head_kv - 1);
+      } else if (ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0)) {
+        n_hkv_local = ls.n_head_kv / tp;
+      } else {
+        n_hkv_local = std::max(1, (n_h_local + gqa - 1) / gqa);
+      }
+    }
     const int kv_dim_local = n_hkv_local * ls.head_dim;
 
     // Naive baseline is always FP16 full-context (2 B * K + V on all layers x slots).
@@ -394,14 +404,18 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.kv_cache_vram_bytes = kv_opt_total;
   p.naive_kv_cache_bytes = kv_naive_total;
 
-  // Per-GPU sharded layer sizes under TP=tp (rank 0 upper bound):
+  // Per-GPU sharded layer sizes under TP=tp (rank 0 or asymmetric `tp_rank_share` upper bound):
   std::vector<uint64_t> eff_layer_attn_bytes(static_cast<size_t>(m.n_layer), 0);
   std::vector<uint64_t> eff_layer_ffn_bytes(static_cast<size_t>(m.n_layer), 0);
   uint64_t eff_bytes_attn_total = 0;
   uint64_t eff_bytes_ffn_total = 0;
   for (int l = 0; l < m.n_layer; ++l) {
-    eff_layer_attn_bytes[static_cast<size_t>(l)] = (m.layer_attn_bytes[l] + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp);
-    eff_layer_ffn_bytes[static_cast<size_t>(l)] = (m.layer_ffn_bytes[l] + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp);
+    eff_layer_attn_bytes[static_cast<size_t>(l)] =
+        asym_tp ? static_cast<uint64_t>(std::ceil(static_cast<double>(m.layer_attn_bytes[l]) * rank_share))
+                : ((m.layer_attn_bytes[l] + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp));
+    eff_layer_ffn_bytes[static_cast<size_t>(l)] =
+        asym_tp ? static_cast<uint64_t>(std::ceil(static_cast<double>(m.layer_ffn_bytes[l]) * rank_share))
+                : ((m.layer_ffn_bytes[l] + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp));
     eff_bytes_attn_total += eff_layer_attn_bytes[static_cast<size_t>(l)];
     eff_bytes_ffn_total += eff_layer_ffn_bytes[static_cast<size_t>(l)];
   }
@@ -411,7 +425,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // (e.g. single-GPU DFlash sharing Rank 0's output head when DFlash itself is not TP2-sharded).
   const uint64_t eff_bytes_head =
       (tp > 1 && !opts.tp_keep_full_head_on_rank0)
-          ? ((m.bytes_head + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp))
+          ? (asym_tp ? static_cast<uint64_t>(std::ceil(static_cast<double>(m.bytes_head) * rank_share))
+                     : ((m.bytes_head + static_cast<uint64_t>(tp - 1)) / static_cast<uint64_t>(tp)))
           : m.bytes_head;
 
   // 3. Exact Activation + Prefill/DMA Staging Workspace (model-dimension exact for mb=prefill_chunk_tokens,
@@ -573,7 +588,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   for (int l = 0; l < m.n_layer; ++l) {
     p.layers[l].layer_idx = l;
     const int full_blks = m.layers[l].n_ff / 128;
-    p.layers[l].total_ffn_blocks128 = (tp > 1) ? ((full_blks + tp - 1) / tp) : full_blks;
+    p.layers[l].total_ffn_blocks128 =
+        (tp > 1) ? (asym_tp ? std::clamp(static_cast<int>(std::lround(full_blks * rank_share)), 1, std::max(1, full_blks - 1))
+                            : ((full_blks + tp - 1) / tp))
+                 : full_blks;
     total_blocks_all += p.layers[l].total_ffn_blocks128;
   }
 
@@ -1422,6 +1440,297 @@ HardwareEnvelope remaining_vram_envelope_for_companion(const HardwareEnvelope& b
   rem.vram_total_bytes = rem_usable;
   rem.vram_free_bytes = rem_usable;
   return rem;
+}
+
+int recommend_auto_context_length(const model::DenseModelSpec& m,
+                                  const HardwareEnvelope& hw,
+                                  const PlanOptions& base_opts,
+                                  const std::function<uint64_t(int)>& drafter_vram_for_ctx,
+                                  int preferred_cap,
+                                  const std::function<bool(int)>& extra_fit_check) {
+  const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
+  const uint64_t eff_vram = hw.vram_total_bytes * static_cast<uint64_t>(std::max(1, base_opts.tp_world));
+  const int hw_cap = (eff_vram >= (28ull << 30)) ? 65536 : 32768;
+  const int upper = std::min({model_max, std::max(4096, preferred_cap), hw_cap});
+  const uint64_t safety_headroom = hw.is_wddm ? (512ull << 20) : (384ull << 20);
+  auto fits_ctx = [&](int cand, bool require_full_vram) -> bool {
+    if (extra_fit_check && !extra_fit_check(cand)) return false;
+    PlanOptions po = base_opts;
+    po.max_context = cand;
+    if (drafter_vram_for_ctx) {
+      po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
+    }
+    try {
+      const SplitPlan sp = build_split_plan(m, hw, po);
+      if (po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) return false;
+      if (require_full_vram && (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0)) return false;
+      return (sp.total_vram_used_bytes + safety_headroom) <= sp.usable_vram_budget;
+    } catch (...) {
+      return false;
+    }
+  };
+  static constexpr int kCtxTiers[] = {262144, 131072, 65536, 32768, 16384, 8192, 4096};
+  // Pass 1: largest 100% Full-VRAM context tier within `upper`.
+  for (int c : kCtxTiers) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/true)) return c;
+  }
+  // Pass 2: if model requires hybrid offload (e.g. 12 GB GPU), pick a clean hybrid tier without KV OOM.
+  for (int c : {16384, 8192, 4096}) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+  }
+  // Pass 3 (per-GPU constrained modes like heterogeneous TP=2): probe smaller valid context tiers before fallback.
+  if (extra_fit_check) {
+    for (int c : {2048, 1024, 512, 256, 128}) {
+      if (c > model_max) continue;
+      if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+    }
+  }
+  return std::min(4096, model_max);
+}
+
+Tp2KvLayout compute_tp2_kv_layout(const model::DenseModelSpec& m,
+                                  int max_context,
+                                  int max_slots,
+                                  int kv_pool_tokens,
+                                  int max_batch,
+                                  int max_spec_window) {
+  Tp2KvLayout ly{};
+  const int ctx = std::max(128, max_context);
+  const int slots = std::max(1, max_slots);
+  const int ps = 16;  // Matches `engine::kKvPageSize`
+  ly.page_size = ps;
+  const int target_pool_toks = std::max(ctx, (kv_pool_tokens > 0) ? kv_pool_tokens : (ctx * slots));
+  ly.total_global_blocks = (target_pool_toks + ps - 1) / ps;
+  ly.global_scratch_base = ly.total_global_blocks * ps;
+  ly.glob_kv_cap_tokens = ly.global_scratch_base + std::max(16, max_spec_window) + 8;
+
+  for (int l = 0; l < m.n_layer; ++l) {
+    const auto& ls = m.layers[static_cast<size_t>(l)];
+    if (ls.is_sliding) {
+      ly.max_swa_win = std::max(ly.max_swa_win, ls.sliding_window);
+      const int per_slot = compute_swa_kv_alloc_tokens(ls.sliding_window, ctx, max_batch, max_spec_window);
+      ly.max_swa_kv_cap_tokens = std::max(ly.max_swa_kv_cap_tokens, per_slot * slots);
+    }
+  }
+  return ly;
+}
+
+Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
+                                              int max_context,
+                                              int kv_fmt,
+                                              int max_slots,
+                                              uint64_t gpu0_free_bytes,
+                                              double gpu0_bw_gbs,
+                                              uint64_t gpu1_free_bytes,
+                                              double gpu1_bw_gbs,
+                                              const std::vector<float>& user_split,
+                                              uint64_t gpu0_extra_reserve,
+                                              uint64_t gpu1_extra_reserve,
+                                              int kv_pool_tokens,
+                                              bool keep_r0_full_head) {
+  const int ctx = std::max(128, max_context);
+  const int slots = std::max(1, max_slots);
+  const int eff_kv_fmt = std::clamp(kv_fmt, 0, 2);
+  const Tp2KvLayout kv_ly = compute_tp2_kv_layout(m, ctx, slots, kv_pool_tokens, 512, 32);
+
+  auto is_trellis128 = [](uint32_t t) {
+    return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+  };
+
+  // Exact per-GPU VRAM estimator mirroring `tp2_engine.cu`'s VTQ/FITQ 128-col alignment, integer GQA head rounding,
+  // 8-aligned LM head (+ optional full Rank-0 head), and unified `compute_tp2_kv_layout` SWA rings + Paged Global KV!
+  auto estimate_pair = [&](double r0) -> std::pair<uint64_t, uint64_t> {
+    uint64_t b0 = m.bytes_norms + m.bytes_ple_vram;
+    uint64_t b1 = m.bytes_norms + m.bytes_ple_vram;
+
+    // 8-aligned LM head split (Rank 0 retains full head when `keep_r0_full_head` is true):
+    if (m.n_vocab > 1) {
+      const int raw_v0 = static_cast<int>(std::lround(m.n_vocab * r0));
+      const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
+      const int v0 = (m.n_vocab >= 16) ? std::clamp(aligned_v0, 8, m.n_vocab - 8)
+                                       : std::clamp(raw_v0, 1, m.n_vocab - 1);
+      const double vf0 = static_cast<double>(v0) / static_cast<double>(m.n_vocab);
+      b0 += keep_r0_full_head ? m.bytes_head
+                              : static_cast<uint64_t>(std::llround(static_cast<double>(m.bytes_head) * vf0));
+      b1 += static_cast<uint64_t>(std::llround(static_cast<double>(m.bytes_head) * (1.0 - vf0)));
+    } else {
+      b0 += m.bytes_head;
+      b1 += m.bytes_head;
+    }
+
+    for (int l = 0; l < m.n_layer; ++l) {
+      const auto& ls = m.layers[static_cast<size_t>(l)];
+      const int wo_align = is_trellis128(ls.layer_attn_type)
+                               ? 128
+                               : (ls.layer_attn_type == static_cast<uint32_t>(vx::GgmlType::Q8_0) ? 32 : 1);
+      double attn_f0 = r0;
+      int kv0 = ls.n_head_kv;
+      int kv1 = ls.n_head_kv;
+      bool sharded_kv = false;
+      if (ls.n_head_kv >= 2 && ls.n_head >= ls.n_head_kv && (ls.n_head % ls.n_head_kv) == 0) {
+        const int gqa_group = ls.n_head / ls.n_head_kv;
+        int kv_unit = 1;
+        while (kv_unit <= ls.n_head_kv && ((kv_unit * gqa_group * ls.head_dim) % wo_align) != 0) ++kv_unit;
+        if (ls.n_head_kv >= 2 * kv_unit && (ls.n_head_kv % kv_unit) == 0) {
+          kv0 = static_cast<int>(std::lround((ls.n_head_kv * r0) / kv_unit)) * kv_unit;
+          kv0 = std::clamp(kv0, kv_unit, ls.n_head_kv - kv_unit);
+          kv1 = ls.n_head_kv - kv0;
+          attn_f0 = static_cast<double>(kv0) / static_cast<double>(ls.n_head_kv);
+          sharded_kv = true;
+        }
+      }
+      if (!sharded_kv && ls.n_head >= 2) {
+        int h_unit = 1;
+        while (h_unit <= ls.n_head && ((h_unit * ls.head_dim) % wo_align) != 0) ++h_unit;
+        int h0 = (ls.n_head >= 2 * h_unit && (ls.n_head % h_unit) == 0)
+                     ? std::clamp(static_cast<int>(std::lround((ls.n_head * r0) / h_unit)) * h_unit,
+                                  h_unit, ls.n_head - h_unit)
+                     : std::clamp(static_cast<int>(std::lround(ls.n_head * r0)), 1, ls.n_head - 1);
+        attn_f0 = static_cast<double>(h0) / static_cast<double>(ls.n_head);
+        kv0 = ls.n_head_kv;
+        kv1 = ls.n_head_kv;
+      }
+
+      const uint64_t la = (static_cast<size_t>(l) < m.layer_attn_bytes.size()) ? m.layer_attn_bytes[static_cast<size_t>(l)] : 0ull;
+      b0 += static_cast<uint64_t>(std::llround(static_cast<double>(la) * attn_f0));
+      b1 += static_cast<uint64_t>(std::llround(static_cast<double>(la) * (1.0 - attn_f0)));
+
+      const int ffn_unit = is_trellis128(ls.layer_ffn_type) ? 128 : 32;
+      double ff_f0 = r0;
+      if (ls.n_ff >= 2 * ffn_unit && (ls.n_ff % ffn_unit) == 0) {
+        const int tot_blks = ls.n_ff / ffn_unit;
+        const int blk0 = std::clamp(static_cast<int>(std::lround(tot_blks * r0)), 1, tot_blks - 1);
+        ff_f0 = static_cast<double>(blk0) / static_cast<double>(tot_blks);
+      } else if (ls.n_ff >= 2) {
+        const int n_ff0 = std::clamp(static_cast<int>(std::lround(ls.n_ff * r0)), 1, ls.n_ff - 1);
+        ff_f0 = static_cast<double>(n_ff0) / static_cast<double>(ls.n_ff);
+      }
+      const uint64_t lf = (static_cast<size_t>(l) < m.layer_ffn_bytes.size()) ? m.layer_ffn_bytes[static_cast<size_t>(l)] : 0ull;
+      b0 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * ff_f0));
+      b1 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * (1.0 - ff_f0)));
+
+      // Exact KV cache bytes matching `tp2_engine.cu` lines 1020-1040:
+      const uint64_t kv_toks =
+          ls.is_sliding
+              ? (static_cast<uint64_t>(compute_swa_kv_alloc_tokens(ls.sliding_window, ctx, 512, 32)) *
+                 static_cast<uint64_t>(slots))
+              : static_cast<uint64_t>(kv_ly.glob_kv_cap_tokens);
+      auto kv_bytes_for_heads = [&](int n_kv_h) -> uint64_t {
+        const uint64_t dim = static_cast<uint64_t>(n_kv_h) * static_cast<uint64_t>(ls.head_dim);
+        uint64_t per_tok = 0;
+        if (eff_kv_fmt == 2) {
+          per_tok = dim / 2ull + static_cast<uint64_t>(n_kv_h) * 2ull;  // Q4-FWHT packed + fp16 head scale
+        } else if (eff_kv_fmt == 1) {
+          per_tok = dim + static_cast<uint64_t>(n_kv_h) * 2ull;         // INT8 + fp16 head scale
+        } else {
+          per_tok = dim * 2ull;                                         // FP16
+        }
+        return kv_toks * per_tok * 2ull;  // K + V
+      };
+      b0 += kv_bytes_for_heads(kv0);
+      b1 += kv_bytes_for_heads(kv1);
+    }
+
+    // Per-rank activation workspace + TP=2 P2P comm buffers + per-GPU reserves (drafter/vision/LoRA):
+    const uint64_t ws_and_tp = 384ull << 20;
+    b0 += ws_and_tp + gpu0_extra_reserve;
+    b1 += ws_and_tp + gpu1_extra_reserve;
+    return {b0, b1};
+  };
+
+  const uint64_t margin = 512ull << 20;
+  const uint64_t usable0 = (gpu0_free_bytes > margin) ? (gpu0_free_bytes - margin) : gpu0_free_bytes;
+  const uint64_t usable1 = (gpu1_free_bytes > margin) ? (gpu1_free_bytes - margin) : gpu1_free_bytes;
+
+  Tp2SplitDecision dec{};
+  if (!user_split.empty()) {
+    if (user_split.size() != 2) {
+      vx::fail("TP2: --tensor-split expects exactly 2 weights for 2 GPUs (got {})", user_split.size());
+    }
+    const double w0 = static_cast<double>(user_split[0]);
+    const double w1 = static_cast<double>(user_split[1]);
+    if (w0 <= 0.0 || w1 <= 0.0 || !std::isfinite(w0) || !std::isfinite(w1)) {
+      vx::fail("TP2: --tensor-split weights must be positive finite numbers");
+    }
+    const double r0 = std::clamp(w0 / (w0 + w1), 0.10, 0.90);
+    const auto [e0, e1] = estimate_pair(r0);
+    dec.ratio0 = static_cast<float>(r0);
+    dec.est_gpu0_bytes = e0;
+    dec.est_gpu1_bytes = e1;
+    dec.fits_both_gpus = (gpu0_free_bytes == 0 || e0 <= usable0) && (gpu1_free_bytes == 0 || e1 <= usable1);
+    return dec;
+  }
+
+  const double r_vram = (gpu0_free_bytes + gpu1_free_bytes > 0)
+                            ? (static_cast<double>(gpu0_free_bytes) /
+                               static_cast<double>(gpu0_free_bytes + gpu1_free_bytes))
+                            : 0.5;
+  const double r_bw = (gpu0_bw_gbs > 0.0 && gpu1_bw_gbs > 0.0)
+                          ? (gpu0_bw_gbs / (gpu0_bw_gbs + gpu1_bw_gbs))
+                          : r_vram;
+  const double target_r = (std::abs(r_bw - 0.5) <= 0.05 && std::abs(r_vram - 0.5) <= 0.05)
+                              ? 0.5
+                              : std::clamp(r_bw, 0.15, 0.85);
+
+  if (gpu0_free_bytes == 0 || gpu1_free_bytes == 0) {
+    const auto [e0, e1] = estimate_pair(target_r);
+    dec.ratio0 = static_cast<float>(target_r);
+    dec.est_gpu0_bytes = e0;
+    dec.est_gpu1_bytes = e1;
+    dec.fits_both_gpus = true;
+    return dec;
+  }
+
+  // Search fine grid in `[0.15, 0.85]` for the ratio closest to `target_r` (BW-optimal) that fits BOTH GPUs
+  // (including weights + KV cache + workspace + extra reserves!). If none fits both, minimize peak utilization ratio.
+  bool found_feasible = false;
+  double best_feas_r = target_r;
+  double best_feas_dist = 1e9;
+  uint64_t best_feas_e0 = 0, best_feas_e1 = 0;
+
+  double best_fallback_r = std::clamp(r_vram, 0.15, 0.85);
+  double best_fallback_peak = 1e9;
+  uint64_t best_fb_e0 = 0, best_fb_e1 = 0;
+
+  for (int pct = 15; pct <= 85; ++pct) {
+    const double cand = static_cast<double>(pct) / 100.0;
+    const auto [e0, e1] = estimate_pair(cand);
+    const bool ok = (e0 <= usable0) && (e1 <= usable1);
+    if (ok) {
+      const double dist = std::abs(cand - target_r);
+      if (!found_feasible || dist < best_feas_dist) {
+        found_feasible = true;
+        best_feas_dist = dist;
+        best_feas_r = cand;
+        best_feas_e0 = e0;
+        best_feas_e1 = e1;
+      }
+    }
+    const double u0 = usable0 > 0 ? (static_cast<double>(e0) / static_cast<double>(usable0)) : 1e6;
+    const double u1 = usable1 > 0 ? (static_cast<double>(e1) / static_cast<double>(usable1)) : 1e6;
+    const double pk = std::max(u0, u1);
+    if (pk < best_fallback_peak) {
+      best_fallback_peak = pk;
+      best_fallback_r = cand;
+      best_fb_e0 = e0;
+      best_fb_e1 = e1;
+    }
+  }
+
+  if (found_feasible) {
+    dec.ratio0 = static_cast<float>(best_feas_r);
+    dec.est_gpu0_bytes = best_feas_e0;
+    dec.est_gpu1_bytes = best_feas_e1;
+    dec.fits_both_gpus = true;
+  } else {
+    dec.ratio0 = static_cast<float>(best_fallback_r);
+    dec.est_gpu0_bytes = best_fb_e0;
+    dec.est_gpu1_bytes = best_fb_e1;
+    dec.fits_both_gpus = false;
+  }
+  return dec;
 }
 
 }  // namespace axd::plan

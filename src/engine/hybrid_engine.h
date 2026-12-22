@@ -52,6 +52,7 @@ bool prepare_tp2_p2p(int dev0, int dev1, TpLinkMode link_mode);
 struct EngineConfig {
   int device = 0;
   std::vector<int> tp_devices;  // Empty or size 1 -> single GPU (`device`); size 2 or 4 -> TP=2 / TP=4
+  std::vector<float> tensor_split;  // Optional per-GPU split weights (empty = auto BW/VRAM proportional)
   TpLinkMode tp_link_mode = TpLinkMode::Auto;
   bool tp_force_host_link = false;        // Legacy alias for `TpLinkMode::Host` (merged with `tp_link_mode`)
   bool keep_full_head_on_rank0 = false;   // Keep full [0, n_vocab) LM head on rank 0 for single-GPU DFlash sharing

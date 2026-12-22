@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(VoltaXceedDense VERSION 0.1.6 LANGUAGES CXX)
+project(VoltaXceedDense VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,7 +38,7 @@ else()
   endif()
 endif()
 
-set(_VXD_BUILD_ID "0.1.6-sm70")
+set(_VXD_BUILD_ID "0.2.0-sm70")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_VXD_BUILD_ID}\""
@@ -96,6 +96,9 @@ add_library(vxdhost STATIC
   src/ref/dense_ref.cpp
   src/lora/lora_adapter.cpp
   src/vision/vision_image.cpp
+  src/cli/bundle_hub.cpp
+  src/server/openai_server.cpp
+  src/server/protocol_adapters.cpp
 )
 target_include_directories(vxdhost PUBLIC src third_party)
 if(WIN32)
@@ -116,7 +119,6 @@ if(VXD_CUDA)
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
-    src/server/openai_server.cpp
     src/cli/axd_kcheck.cu
   )
   target_compile_definitions(vxdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
@@ -135,8 +137,6 @@ if(VXD_CUDA)
   target_include_directories(vtq_encoder PRIVATE src)
   target_compile_definitions(vtq_encoder PRIVATE AXD_VTQ_DLL_EXPORT=1)
   target_link_libraries(vtq_encoder PRIVATE CUDA::cudart_static)
-else()
-  target_sources(vxdhost PRIVATE src/server/openai_server.cpp)
 endif()
 
 add_executable(vxd src/cli/axd_main.cpp)
