@@ -8522,8 +8522,12 @@ void test_v020_codex_r16_regressions() {
                    html.find("migratedChats") != std::string::npos &&
                    html.find("composerModifiedDuringSync") != std::string::npos &&
                    html.find("findMatchedDeletedTargets") != std::string::npos &&
-                   html.find("isSameReqLegacyPair") != std::string::npos,
-               "[R16/R17 WebUI] HTML embeds unified buildRescuedChatRecord, per-run eligibility migration, explicit migratedChats, immutable send snapshot, and legacy P0-5/P0-6 fixes");
+                   html.find("isSameReqLegacyPair") != std::string::npos &&
+                   html.find("legacyRawDeletedMsgIds") != std::string::npos &&
+                   html.find("origSubmitSnap") != std::string::npos &&
+                   html.find("editSessionId") != std::string::npos &&
+                   html.find("removedActiveComposer") != std::string::npos,
+               "[R16/R17/R18 WebUI] HTML embeds unified buildRescuedChatRecord, per-run merged eligibility, immutable origSubmitSnap/editSessionId, removedActiveComposer, and legacyRawDeletedMsgIds");
   }
 
   std::printf(" [PASS] v0.2.0 Codex R16 Regressions (P1-2 single/multi-GPU mandatory residency validation, WebUI R16 markers)\n");
