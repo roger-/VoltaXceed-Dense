@@ -101,6 +101,18 @@ bool parse_anthropic_messages_request(const JsonValue& body,
                                       CanonicalChatInput& out,
                                       std::string& err_out);
 
+struct AnthropicUsageTokens {
+  int input_tokens = 0;             // Non-cached input tokens (`total_prompt - cache_read`)
+  int cache_read_input_tokens = 0;  // Prompt tokens served from KV prefix cache
+  int output_tokens = 0;
+};
+
+// Computes Anthropic Messages API usage fields per Anthropic prompt-caching contract:
+// `input_tokens = max(0, total_prompt_tokens - cache_read_input_tokens)` so total input == input + cache_read.
+AnthropicUsageTokens compute_anthropic_usage(int total_prompt_tokens,
+                                             int cached_prompt_tokens,
+                                             int completion_tokens);
+
 std::string format_anthropic_message_response(const CanonicalChatOutcome& o);
 
 class AnthropicSseFormatter {
@@ -114,6 +126,7 @@ class AnthropicSseFormatter {
   std::string emit_finish(std::string_view canonical_stop_reason,
                           int output_tokens,
                           std::string_view matched_stop_seq = "");
+  std::string emit_error(std::string_view error_type, std::string_view message);
 
  private:
   std::string close_active_block();

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -25,7 +26,10 @@ struct DiscoveredBundle {
   std::filesystem::path main_path;  // Primary GGUF (shard 1 for split GGUF)
   std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths (size == num_shards)
   std::filesystem::path drafter_path;
+  std::vector<std::filesystem::path> drafter_shard_paths;  // Exact verified shard paths for drafter (if any)
   std::filesystem::path mmproj_path;
+  std::vector<std::filesystem::path> mmproj_shard_paths;   // Exact verified shard paths for vision mmproj (if any)
+  std::filesystem::path tokenizer_json_path;               // Companion tokenizer.json for FITQ models (if present)
   uint64_t main_bytes = 0;
   uint64_t drafter_bytes = 0;
   uint64_t mmproj_bytes = 0;
@@ -85,8 +89,17 @@ void record_file_rev_ref(const std::filesystem::path& file_path,
                          std::string_view provenance_token,
                          std::string_view requested_ref = "");
 
+// Best-effort persists verified `.vxd_rev` sidecar ref mappings for already-verified cached files under
+// the repo lock. If the cache directory is read-only / unwritable, logs a non-fatal warning (unless `quiet`)
+// and returns false WITHOUT throwing or corrupting existing `.vxd_rev` files (P1-8).
+bool try_persist_verified_rev_refs(
+    const std::filesystem::path& repo_dir,
+    const std::vector<std::tuple<std::filesystem::path, std::string, std::string>>& file_tok_refs,
+    bool quiet = false,
+    std::string* out_warning = nullptr);
+
 // Formats the exact runnable `vxd serve ...` hint printed by `vxd pull`, quoting `b.main_path` (plus
-// explicit `--drafter` and `--mmproj` paths when present) so sibling larger quants are never picked (P1-12).
+// explicit `--drafter` / `--mmproj` or `--drafter suffix` / `--no-vision` when companions are absent) (P1-10/P1-12).
 std::string format_pull_run_command(const DiscoveredBundle& b);
 
 // Selects required companion support files (e.g., `tokenizer.json` for FITQ models) from `all_repo_files`

@@ -343,6 +343,17 @@ bool parse_anthropic_messages_request(const JsonValue& body,
   return true;
 }
 
+AnthropicUsageTokens compute_anthropic_usage(int total_prompt_tokens,
+                                             int cached_prompt_tokens,
+                                             int completion_tokens) {
+  AnthropicUsageTokens u;
+  const int tot = std::max(0, total_prompt_tokens);
+  u.cache_read_input_tokens = std::clamp(cached_prompt_tokens, 0, tot);
+  u.input_tokens = tot - u.cache_read_input_tokens;
+  u.output_tokens = std::max(0, completion_tokens);
+  return u;
+}
+
 std::string format_anthropic_message_response(const CanonicalChatOutcome& o) {
   vx::JsonWriter jw;
   jw.begin_object();
@@ -379,11 +390,13 @@ std::string format_anthropic_message_response(const CanonicalChatOutcome& o) {
   } else {
     jw.key("stop_sequence").null();
   }
+  const AnthropicUsageTokens u =
+      compute_anthropic_usage(o.prompt_tokens, o.cached_prompt_tokens, o.completion_tokens);
   jw.key("usage").begin_object();
-  jw.key("input_tokens").value(o.prompt_tokens);
-  jw.key("output_tokens").value(o.completion_tokens);
-  if (o.cached_prompt_tokens > 0) {
-    jw.key("cache_read_input_tokens").value(o.cached_prompt_tokens);
+  jw.key("input_tokens").value(u.input_tokens);
+  jw.key("output_tokens").value(u.output_tokens);
+  if (u.cache_read_input_tokens > 0) {
+    jw.key("cache_read_input_tokens").value(u.cache_read_input_tokens);
   }
   jw.end_object();
   jw.end_object();
@@ -425,11 +438,12 @@ std::string AnthropicSseFormatter::emit_start() {
   jw.key("content").begin_array().end_array();
   jw.key("stop_reason").null();
   jw.key("stop_sequence").null();
+  const AnthropicUsageTokens u = compute_anthropic_usage(input_tokens_, cached_input_tokens_, 0);
   jw.key("usage").begin_object();
-  jw.key("input_tokens").value(input_tokens_);
+  jw.key("input_tokens").value(u.input_tokens);
   jw.key("output_tokens").value(0);
-  if (cached_input_tokens_ > 0) {
-    jw.key("cache_read_input_tokens").value(cached_input_tokens_);
+  if (u.cache_read_input_tokens > 0) {
+    jw.key("cache_read_input_tokens").value(u.cache_read_input_tokens);
   }
   jw.end_object();
   jw.end_object();
@@ -571,6 +585,20 @@ std::string AnthropicSseFormatter::emit_finish(std::string_view canonical_stop_r
   }
   out += sse_event("message_stop", R"({"type":"message_stop"})");
   return out;
+}
+
+std::string AnthropicSseFormatter::emit_error(std::string_view error_type, std::string_view message) {
+  if (finished_) return {};
+  finished_ = true;
+  vx::JsonWriter jw;
+  jw.begin_object();
+  jw.key("type").value("error");
+  jw.key("error").begin_object();
+  jw.key("type").value(error_type.empty() ? "api_error" : error_type);
+  jw.key("message").value(message);
+  jw.end_object();
+  jw.end_object();
+  return sse_event("error", jw.str());
 }
 
 // ============================================================================

@@ -231,18 +231,24 @@ void validate_tensor_split_for_tp_world(int tp_world,
                                         std::string_view cmd_name = "vxd");
 
 // Resolves effective DFlash slot count for auto-ctx & topology sizing identically across `run` and `serve`.
+// Explicitly distinguishes pinned `--max-slots 1` / single-slot `run` (`allow_auto_slots = false`)
+// from `serve --max-slots auto` (`allow_auto_slots = true, requested_max_slots <= 0`) (P1-3).
 inline int resolve_effective_dflash_slots(int requested_max_slots,
                                           int requested_dflash_slots,
-                                          int concurrency = 1) {
+                                          int concurrency = 1,
+                                          bool allow_auto_slots = false) {
   if (requested_dflash_slots <= 0) return 1;
-  const int eff_slots = (requested_max_slots > 0) ? std::max(concurrency, requested_max_slots) : concurrency;
-  const int cap = (eff_slots > 1) ? std::min(eff_slots, 16) : 16;
+  if (allow_auto_slots && requested_max_slots <= 0 && concurrency <= 1) {
+    return std::clamp(requested_dflash_slots, 1, 16);
+  }
+  const int cap = std::clamp(std::max(1, std::max(concurrency, requested_max_slots)), 1, 16);
   return std::clamp(requested_dflash_slots, 1, cap);
 }
 
 // Automatically picks the optimal 1-GPU, 2-GPU, or 4-GPU subset from visible/candidate GPUs
-// based on model VRAM fit, symmetric VRAM capacity, and P2P/NVLink interconnect topology.
-// Optional `required_tp_world` (`0` = auto, `2` or `4` = constrained by explicit `--tensor-split` count).
+// based on model VRAM fit, symmetric/asymmetric `--tensor-split` VRAM capacity, and P2P/NVLink topology.
+// Optional `required_tp_world` (`0` = auto, `2` or `4` = constrained by explicit `--tensor-split` count)
+// and `tensor_split` (actual weights used for per-rank asymmetric TP=2 VRAM fit scoring during selection).
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
                                               const std::vector<GpuCandidate>& gpus,
                                               const std::vector<GpuPairLink>& links,
@@ -255,7 +261,8 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               bool tp_link_force_p2p = false,
                                               uint64_t drafter_vram_tp4 = 0,
                                               uint64_t lora_vram_tp4 = 0,
-                                              int required_tp_world = 0);
+                                              int required_tp_world = 0,
+                                              const std::vector<float>& tensor_split = {});
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.
@@ -290,12 +297,14 @@ HardwareEnvelope remaining_vram_envelope_for_companion(const HardwareEnvelope& b
                                                        const SplitPlan& target_plan);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 // Recommends the largest clean power-of-2 context length (`--ctx auto`) that fits VRAM cleanly without OOM.
+// Optional `min_required_ctx` ensures exact minimum targets (e.g. `--prefill-only 65536`) are evaluated directly.
 int recommend_auto_context_length(const model::DenseModelSpec& model,
                                   const HardwareEnvelope& hw,
                                   const PlanOptions& base_opts,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
                                   int preferred_cap = 131072,
-                                  const std::function<bool(int)>& extra_fit_check = {});
+                                  const std::function<bool(int)>& extra_fit_check = {},
+                                  int min_required_ctx = 0);
 
 struct Tp2KvLayout {
   int page_size = 16;

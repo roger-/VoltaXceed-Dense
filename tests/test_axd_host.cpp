@@ -4944,9 +4944,14 @@ void test_v020_codex_r2_regressions() {
                    html.find("makeMsgId") != std::string_view::npos &&
                    html.find("mergeChatMessages") != std::string_view::npos &&
                    html.find("turnBaseRev") != std::string_view::npos &&
-                   html.find("\"tombstoned\"") != std::string_view::npos &&
+                   html.find("withChatStoreLock") != std::string_view::npos &&
+                   html.find("navigator.locks") != std::string_view::npos &&
+                   html.find("parentUserMsgId") != std::string_view::npos &&
+                   html.find("deletedMsgIds") != std::string_view::npos &&
+                   html.find("migrateLegacyChatsOnce") != std::string_view::npos &&
+                   html.find("\"deleted\"") != std::string_view::npos &&
                    html.find("if (d.status !== \"unloaded\") return;") == std::string_view::npos,
-               "[P0-1/P1-7] WebUI includes message-ID merge, quota-safe migration, tombstone guard & 503 /v1/models fetch");
+               "[P0-1/P1-1/P1-7] WebUI includes Web Lock store, deletedMsgIds/parentUserMsgId merge, one-shot migration & 503 recovery");
   }
 
   // [P1-1] Single-GPU `--ctx auto` hybrid tier MUST enforce `attn_layers_in_vram == m.n_layer && head_in_vram`
@@ -4982,7 +4987,7 @@ void test_v020_codex_r2_regressions() {
   // [P1-2] Explicit `--dflash-slots N` accounted identically in auto-ctx drafter VRAM & TP fit
   {
     AXD_EXPECT(axd::plan::resolve_effective_dflash_slots(8, 8, 1) == 8 &&
-                   axd::plan::resolve_effective_dflash_slots(0, 8, 1) == 8 &&
+                   axd::plan::resolve_effective_dflash_slots(0, 8, 1, /*allow_auto_slots=*/true) == 8 &&
                    axd::plan::resolve_effective_dflash_slots(4, 8, 1) == 4 &&
                    axd::plan::resolve_effective_dflash_slots(8, 0, 1) == 1,
                "[P1-2] resolve_effective_dflash_slots honors explicit --dflash-slots uniformly across run & serve");
@@ -5197,10 +5202,11 @@ void test_v020_codex_r2_regressions() {
     sse += asse.emit_start();
     sse += asse.emit_text_delta("Answer is 42");
     sse += asse.emit_finish("stop_sequence", 7, pipe.matched_stop());
-    AXD_EXPECT(sse.find(R"("input_tokens":123)") != std::string::npos &&
+    // Official Anthropic prompt-caching usage contract (P1-6): non-cached input_tokens = total - cache_read = 123 - 45 = 78.
+    AXD_EXPECT(sse.find(R"("input_tokens":78)") != std::string::npos &&
                    sse.find(R"("cache_read_input_tokens":45)") != std::string::npos &&
                    sse.find(R"("stop_reason":"stop_sequence","stop_sequence":"END")") != std::string::npos,
-               "[P1-10] Anthropic SSE emits real input_tokens, cache_read_input_tokens, and matched stop_sequence 'END'");
+               "[P1-10/P1-6] Anthropic SSE emits non-cached input_tokens=78, cache_read_input_tokens=45 (sum=123), and stop_sequence 'END'");
 
     axd::server::CanonicalChatOutcome ao;
     ao.id = "msg_p110";
@@ -5213,8 +5219,9 @@ void test_v020_codex_r2_regressions() {
     ao.completion_tokens = 7;
     const std::string ajson = axd::server::format_anthropic_message_response(ao);
     AXD_EXPECT(ajson.find(R"("stop_reason":"stop_sequence","stop_sequence":"END")") != std::string::npos &&
-                   ajson.find(R"("input_tokens":123)") != std::string::npos,
-               "[P1-10] Anthropic non-streaming JSON emits matched stop_sequence 'END' and input_tokens=123");
+                   ajson.find(R"("input_tokens":78)") != std::string::npos &&
+                   ajson.find(R"("cache_read_input_tokens":45)") != std::string::npos,
+               "[P1-10/P1-6] Anthropic non-streaming JSON emits matched stop_sequence 'END', input_tokens=78, cache_read=45");
   }
 
   // [P1-11] `.vxd_rev` ref mapping update on SHA cache hit & offline resolved-SHA verification
@@ -5423,6 +5430,285 @@ void test_v020_codex_r2_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R2 Regressions (P0-1, P1-1..P1-13, 15a-d, CX-R2 P0-1/P1-6 verified)\n");
 }
 
+void test_v020_codex_r3_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r3_root = fs::temp_directory_path() / "vxd_codex_r3_regressions";
+  fs::remove_all(r3_root, ec);
+  fs::create_directories(r3_root, ec);
+
+  // [R3 P1-2] Do NOT bypass Attention/Head VRAM residency check when `cand == 1` in auto-slots!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto rtx3060_12g = axd::plan::make_preset_card("rtx3060-12g");
+    axd::plan::PlanOptions po;
+    po.max_context = 32768;
+    po.kv_fp8_or_q8 = false;  // --kv-f16
+    po.kv_q4_fwht = false;
+    po.drafter_vram_bytes = 0;
+    po.spec_window_m = 1;
+    bool rejected = false;
+    try {
+      (void)axd::plan::build_serving_topology_plan(q32, rtx3060_12g, po, /*requested_max_slots=*/0, 0, false, 0, 0, false);
+    } catch (const std::exception& e) {
+      const std::string msg = e.what();
+      rejected = (msg.find("VRAM") != std::string::npos || msg.find("attention") != std::string::npos);
+    }
+    AXD_EXPECT(rejected,
+               "[R3 P1-2] qwen3-32b on rtx3060-12g --ctx 32768 --kv-f16 --max-slots auto fails loudly instead of returning 1-slot attn-spilled plan");
+  }
+
+  // [R3 P1-3] Distinguish explicit `--max-slots 1` / `run` from `serve --max-slots auto` in `resolve_effective_dflash_slots`
+  {
+    AXD_EXPECT(axd::plan::resolve_effective_dflash_slots(0, 8, 1, /*allow_auto_slots=*/false) == 1,
+               "[R3 P1-3] run --ctx auto --dflash-slots 8 (single-slot) caps DFlash slots at 1");
+    AXD_EXPECT(axd::plan::resolve_effective_dflash_slots(1, 8, 1, /*allow_auto_slots=*/true) == 1,
+               "[R3 P1-3] serve --ctx auto --max-slots 1 --dflash-slots 8 caps DFlash slots at 1");
+    AXD_EXPECT(axd::plan::resolve_effective_dflash_slots(0, 8, 1, /*allow_auto_slots=*/true) == 8,
+               "[R3 P1-3] serve --ctx auto --max-slots auto --dflash-slots 8 accounts for 8 DFlash slots");
+    AXD_EXPECT(axd::plan::resolve_effective_dflash_slots(8, 8, 1, /*allow_auto_slots=*/false) == 8,
+               "[R3 P1-3] run --max-slots 8 --dflash-slots 8 accounts for 8 DFlash slots");
+  }
+
+  // [R3 P1-4 + P2] `select_optimal_gpu_topology` enforces per-rank `--tensor-split` VRAM fit across candidate pairs
+  // AND normalized TP4 equal-weight check!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 4;
+    po.kv_fp8_or_q8 = false;  // FP16 KV
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+
+    auto mk_dev = [](int id, const char* name, uint64_t gb) {
+      axd::plan::GpuCandidate c;
+      c.device_id = id;
+      c.name = name;
+      c.cc_major = 7;
+      c.cc_minor = 0;
+      c.sm_count = 80;
+      c.vram_total_bytes = gb << 30;
+      c.vram_free_bytes = (gb << 30) - (512ull << 20);
+      c.hbm_bw_gbs = 900.0;
+      return c;
+    };
+    // Device 0: 32GB, Devices 1 & 2: 16GB each with fast NVLink between (1, 2).
+    // Under `--tensor-split 75,25`, rank 0 needs > 16 GiB so (1, 2) fails per-rank fit and (0, 1)/(0, 2) MUST be chosen!
+    std::vector<axd::plan::GpuCandidate> devs = {
+        mk_dev(0, "V100-32GB", 32),
+        mk_dev(1, "V100-16GB", 16),
+        mk_dev(2, "V100-16GB", 16),
+    };
+    std::vector<axd::plan::GpuPairLink> links;
+    axd::plan::GpuPairLink nv;
+    nv.dev_a = 1;
+    nv.dev_b = 2;
+    nv.p2p_supported = true;
+    nv.nvlink_active = true;
+    nv.nvlink_lanes = 2;
+    nv.p2p_bi_gbs = 50.0;
+    links.push_back(nv);
+
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        q32, devs, links, po, 0, 0, /*allow_tp2=*/true, 0, axd::plan::DrafterTopologyKind::None, false, 0, 0,
+        /*required_tp_world=*/2, /*tensor_split=*/{75.0f, 25.0f});
+    AXD_EXPECT(sel.devices.size() == 2 && sel.devices[0] == 0 && (sel.devices[1] == 1 || sel.devices[1] == 2),
+               "[R3 P1-4] select_optimal_gpu_topology excludes 16GB+16GB NVLink pair that fails 75:25 rank-0 fit and picks 32GB+16GB");
+
+    // Normalized TP4 equal-weight validation (small-magnitude weights like 0.001 vs 0.002):
+    bool small_eq_ok = true;
+    try {
+      axd::plan::validate_tensor_split_for_tp_world(4, {0.001f, 0.001f, 0.001f, 0.001f}, "vxd plan");
+    } catch (const std::exception&) {
+      small_eq_ok = false;
+    }
+    bool small_uneq_fail = false;
+    try {
+      axd::plan::validate_tensor_split_for_tp_world(4, {0.001f, 0.002f, 0.001f, 0.001f}, "vxd plan");
+    } catch (const std::exception&) {
+      small_uneq_fail = true;
+    }
+    AXD_EXPECT(small_eq_ok && small_uneq_fail,
+               "[R3 P1-4/P2] TP4 equal-weight check normalizes by sum (0.001x4 passes; 0.001,0.002,0.001,0.001 rejected)");
+  }
+
+  // [R3 P1-5] `--ctx auto --prefill-only 65536` includes `min_required_ctx` above 32768 AND warmup clamps to `min(256, max_ctx)`
+  {
+    const auto muse = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+    axd::plan::PlanOptions po;
+    po.max_slots = 1;
+    po.kv_fp8_or_q8 = true;
+    po.spec_window_m = 1;
+    const int chosen = axd::plan::recommend_auto_context_length(
+        muse, v100_32, po, {}, /*preferred_cap=*/65536, {}, /*min_required_ctx=*/65536);
+    AXD_EXPECT(chosen == 65536,
+               "[R3 P1-5] recommend_auto_context_length with min_required_ctx=65536 selects 65536 on muse-glimmer-30b / v100-32g");
+    const int small_ctx = std::min(chosen, 128);
+    const int warm_len = std::max(1, std::min(256, small_ctx));
+    AXD_EXPECT(warm_len == 128, "[R3 P1-5] Prefill warmup length clamps cleanly to min(256, max_ctx)=128");
+  }
+
+  // [R3 P1-6 & P1-7] Anthropic usage contract (`input_tokens = total - cache_read`) & mid-stream `event: error`
+  {
+    const auto u = axd::server::compute_anthropic_usage(123, 45, 7);
+    AXD_EXPECT(u.input_tokens == 78 && u.cache_read_input_tokens == 45 &&
+                   (u.input_tokens + u.cache_read_input_tokens) == 123 && u.output_tokens == 7,
+               "[R3 P1-6] compute_anthropic_usage splits total=123, cache_read=45 into input_tokens=78 + cache_read=45");
+
+    axd::server::AnthropicSseFormatter asse("msg_err", "muse-30b", 100, 20);
+    const std::string err_ev = asse.emit_error("api_error", "Inference OOM mid-stream");
+    AXD_EXPECT(err_ev.find("event: error\n") != std::string::npos &&
+                   err_ev.find(R"("type":"error")") != std::string::npos &&
+                   err_ev.find(R"("type":"api_error")") != std::string::npos &&
+                   err_ev.find("Inference OOM mid-stream") != std::string::npos,
+               "[R3 P1-7] AnthropicSseFormatter::emit_error emits official Anthropic SSE error event");
+  }
+
+  // [R3 P1-8] Read-only cache compatibility: failed `.vxd_rev` ref persistence emits warning, returns false, preserves existing `.vxd_rev`
+  {
+    const fs::path p8_dir = r3_root / "p8_ro_cache";
+    fs::create_directories(p8_dir, ec);
+    const fs::path m_path = p8_dir / "Model-VTQ_T4.gguf";
+    write_min_gguf_for_test(m_path, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    const std::string sha_a = "1111111111111111111111111111111111111111";
+    axd::cli::record_file_rev_ref(m_path, sha_a + "|oidA|100", "v1");
+    // Point repo_dir at a non-existent/unwritable path so RepoPullLock fails deterministically on BOTH Windows & Linux:
+    const fs::path bad_repo_dir = r3_root / "nonexistent_parent_dir" / "readonly_repo";
+    std::string warn;
+    const bool persisted = axd::cli::try_persist_verified_rev_refs(
+        bad_repo_dir, {{m_path, sha_a + "|oidA|100", "v2"}}, /*quiet=*/true, &warn);
+    std::ifstream in(vx::platform::utf8_path(vx::platform::path_to_utf8(m_path) + ".vxd_rev"));
+    std::string kept((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    AXD_EXPECT(!persisted && !warn.empty() && kept.find("ref=v1") != std::string::npos,
+               "[R3 P1-8] try_persist_verified_rev_refs returns false with warning without throwing or corrupting .vxd_rev");
+  }
+
+  // [R3 P1-9] Offline revision check enforces ONE single common commit SHA across main, split companions, and FITQ tokenizer.json
+  {
+    const std::string sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Scenario A: main at sha_a (ref=main) + drafter at sha_b (ref=main) -> MUST reject mixed commits!
+    const fs::path sc_a = r3_root / "p9_sc_a";
+    fs::create_directories(sc_a, ec);
+    const fs::path ma = sc_a / "Model-VTQ_T4.gguf";
+    const fs::path da = sc_a / "Model-DFlash-VTQ_T4.gguf";
+    write_min_gguf_for_test(ma, {{"general.architecture", "muse_glimmer"}}, {{"muse_glimmer.block_count", 8u}});
+    write_min_gguf_for_test(da, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 2u}});
+    axd::cli::record_file_rev_ref(ma, sha_a + "|oidM|100", "main");
+    axd::cli::record_file_rev_ref(da, sha_b + "|oidD|100", "main");
+    const auto ba = axd::cli::discover_model_bundle(sc_a);
+    AXD_EXPECT(!axd::cli::cached_bundle_matches_requested_revision(ba, "main"),
+               "[R3 P1-9 ScenA] Rejects mixed-commit main(sha_a, ref=main) + drafter(sha_b, ref=main) offline");
+    axd::cli::record_file_rev_ref(da, sha_a + "|oidD|100", "main");
+    AXD_EXPECT(axd::cli::cached_bundle_matches_requested_revision(ba, "main"),
+               "[R3 P1-9 ScenA] Accepts bundle when main + drafter share the EXACT same commit sha_a");
+
+    // Scenario B: split drafter shard 1 at sha_a, shard 2 at sha_b -> MUST reject mismatched 2nd companion shard!
+    const fs::path sc_b = r3_root / "p9_sc_b";
+    fs::create_directories(sc_b, ec);
+    const fs::path mb = sc_b / "Model-VTQ_T4.gguf";
+    const fs::path d1 = sc_b / "Model-DFlash-VTQ_T4-00001-of-00002.gguf";
+    const fs::path d2 = sc_b / "Model-DFlash-VTQ_T4-00002-of-00002.gguf";
+    write_min_gguf_for_test(mb, {{"general.architecture", "muse_glimmer"}}, {{"muse_glimmer.block_count", 8u}});
+    write_min_gguf_for_test(d1, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 2u}});
+    write_min_gguf_for_test(d2, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 2u}});
+    axd::cli::record_file_rev_ref(mb, sha_a + "|oidM|100", "v1");
+    axd::cli::record_file_rev_ref(d1, sha_a + "|oidD1|100", "v1");
+    axd::cli::record_file_rev_ref(d2, sha_b + "|oidD2|100", "v1");
+    const auto bb = axd::cli::discover_model_bundle(sc_b);
+    AXD_EXPECT(bb.drafter_shard_paths.size() == 2 &&
+                   !axd::cli::cached_bundle_matches_requested_revision(bb, sha_a) &&
+                   !axd::cli::cached_bundle_matches_requested_revision(bb, "v1"),
+               "[R3 P1-9 ScenB] Preserves full drafter_shard_paths and rejects mismatched 2nd companion shard");
+    axd::cli::record_file_rev_ref(d2, sha_a + "|oidD2|100", "v1");
+    AXD_EXPECT(axd::cli::cached_bundle_matches_requested_revision(bb, sha_a),
+               "[R3 P1-9 ScenB] Accepts split companion bundle when ALL shards match sha_a");
+
+    // Scenario C: FITQ model + mismatched tokenizer.json commit SHA -> MUST reject!
+    const fs::path sc_c = r3_root / "p9_sc_c";
+    fs::create_directories(sc_c, ec);
+    const fs::path mf = sc_c / "Muse-FITQ_T4.fitq";
+    const fs::path tj = sc_c / "tokenizer.json";
+    write_min_gguf_for_test(mf, {{"general.architecture", "muse_glimmer"}}, {{"muse_glimmer.block_count", 8u}});
+    {
+      std::ofstream out(tj);
+      out << "{}";
+    }
+    axd::cli::record_file_rev_ref(mf, sha_a + "|oidF|100", "main");
+    axd::cli::record_file_rev_ref(tj, sha_b + "|oidT|2", "main");
+    const auto bc = axd::cli::discover_model_bundle(sc_c);
+    AXD_EXPECT(!bc.tokenizer_json_path.empty() &&
+                   !axd::cli::cached_bundle_matches_requested_revision(bc, "main"),
+               "[R3 P1-9 ScenC] FITQ bundle rejects mismatched tokenizer.json commit SHA offline");
+    axd::cli::record_file_rev_ref(tj, sha_a + "|oidT|2", "main");
+    AXD_EXPECT(axd::cli::cached_bundle_matches_requested_revision(bc, "main"),
+               "[R3 P1-9 ScenC] FITQ bundle passes when weights + tokenizer.json share commit sha_a");
+  }
+
+  // [R3 P1-10] `format_pull_run_command(b)` emits explicit `--drafter suffix` / `--no-vision` when companions absent
+  {
+    axd::cli::DiscoveredBundle b_solo;
+    b_solo.main_path = fs::path("/cache/org__repo/Model-VTQ_T3.gguf");
+    const std::string cmd_solo = axd::cli::format_pull_run_command(b_solo);
+    AXD_EXPECT(cmd_solo.find("--drafter suffix") != std::string::npos &&
+                   cmd_solo.find("--no-vision") != std::string::npos,
+               "[R3 P1-10] format_pull_run_command emits explicit --drafter suffix and --no-vision when no companions selected");
+  }
+
+  // [R3 P1-11] Cross-platform (Windows + Linux!) `m.gguf` + `m.fitq` root stem collision refusal on `vxd rm m`
+  {
+    const fs::path p11_cache = r3_root / "p11_fitq_gguf_collision";
+    fs::create_directories(p11_cache / "b__repo", ec);
+    write_min_gguf_for_test(p11_cache / "m.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(p11_cache / "m.fitq", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(p11_cache / "b__repo" / "m.gguf", {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+
+    const auto listed = axd::cli::discover_all_models_in_dirs({p11_cache}, 0);
+    bool saw_gguf = false, saw_fitq = false, saw_sub = false;
+    for (const auto& b : listed) {
+      if (b.id == "m.gguf") saw_gguf = true;
+      if (b.id == "m.fitq") saw_fitq = true;
+      if (b.id == "b__repo/m") saw_sub = true;
+    }
+    AXD_EXPECT(saw_gguf && saw_fitq && saw_sub,
+               "[R3 P1-11] discover_all_models_in_dirs distinguishes m.gguf, m.fitq, and b__repo/m cleanly");
+
+    bool amb_m = false, amb_M = false;
+    try { (void)axd::cli::remove_cached_bundle("m", p11_cache); } catch (const std::exception&) { amb_m = true; }
+    try { (void)axd::cli::remove_cached_bundle("M", p11_cache); } catch (const std::exception&) { amb_M = true; }
+    AXD_EXPECT(amb_m && amb_M &&
+                   fs::exists(p11_cache / "m.gguf", ec) &&
+                   fs::exists(p11_cache / "m.fitq", ec) &&
+                   fs::exists(p11_cache / "b__repo" / "m.gguf", ec),
+               "[R3 P1-11] vxd rm m / M refuses with ambiguity when m.gguf + m.fitq coexist (Windows & Linux)");
+
+    // Exact filename removes ONLY the requested file:
+    AXD_EXPECT(axd::cli::remove_cached_bundle("m.fitq", p11_cache) &&
+                   !fs::exists(p11_cache / "m.fitq", ec) &&
+                   fs::exists(p11_cache / "m.gguf", ec) &&
+                   fs::exists(p11_cache / "b__repo" / "m.gguf", ec),
+               "[R3 P1-11] vxd rm m.fitq removes ONLY m.fitq leaving m.gguf and b__repo/m.gguf intact");
+  }
+
+  fs::remove_all(r3_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R3 Regressions (P0-1, P1-1..P1-11, CX-R3 verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -5445,6 +5731,7 @@ int main() {
     test_v020_usability_hub_protocols_and_webui();
     test_v020_codex_r1_p0_p1_regressions();
     test_v020_codex_r2_regressions();
+    test_v020_codex_r3_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

@@ -4506,7 +4506,12 @@ struct OpenAIServer::ActiveRuntime {
     scheduler_thread_ = std::thread([this]() { this->scheduler_loop(); });
   }
 
-  ~ActiveRuntime() { stop_scheduler(); }
+  ~ActiveRuntime() {
+    try {
+      stop_scheduler();
+    } catch (...) {
+    }
+  }
 
   void stop_scheduler() {
     sched_stopper_.signal_and_join(stop_requested_, &sched_cv_, scheduler_thread_);
@@ -7107,14 +7112,20 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
     refresh_telemetry_snapshot(/*solo_running=*/false, 0);
   }
   } catch (const std::exception& e) {
-    fatal_err = e.what();
-    set_fatal_error(fatal_err);
-    std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled exception: %s\n", fatal_err.c_str());
+    try {
+      fatal_err = e.what();
+      set_fatal_error(fatal_err);
+      std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled exception: %s\n", fatal_err.c_str());
+    } catch (...) {
+    }
     stop_requested_.store(true, std::memory_order_release);
   } catch (...) {
-    fatal_err = "unknown non-std exception";
-    set_fatal_error(fatal_err);
-    std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled non-std exception\n");
+    try {
+      fatal_err = "unknown non-std exception";
+      set_fatal_error(fatal_err);
+      std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled non-std exception\n");
+    } catch (...) {
+    }
     stop_requested_.store(true, std::memory_order_release);
   }
 
@@ -7123,23 +7134,48 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
   const std::string term_msg =
       fatal_err.empty() ? std::string("Server shutting down") : ("Scheduler fatal error: " + fatal_err);
 
-  // Shutdown/fatal cleanup: wake all active & queued clients cleanly so worker threads never hang.
+  // Shutdown/fatal cleanup: wrap every teardown and request-completion step in try/catch so a secondary
+  // error (e.g. sticky CUDA/OOM fault) can NEVER escape the worker thread into `std::terminate()` (CX R3 P0-3).
   if (active_solo_req) {
-    bool already_done = false;
-    {
-      std::lock_guard<std::mutex> slk(active_solo_req->mu);
-      already_done = active_solo_req->finished;
-    }
-    if (!already_done) {
-      RequestStreamState tmp_st(active_solo_req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
-                                thought_end_tok_id_, muse_eot_tok_id_);
-      tmp_st.fail(term_status, term_text, term_msg);
+    try {
+      bool already_done = false;
+      {
+        std::lock_guard<std::mutex> slk(active_solo_req->mu);
+        already_done = active_solo_req->finished;
+      }
+      if (!already_done) {
+        RequestStreamState tmp_st(active_solo_req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
+                                  thought_end_tok_id_, muse_eot_tok_id_);
+        tmp_st.fail(term_status, term_text, term_msg);
+      }
+    } catch (...) {
+      try {
+        std::lock_guard<std::mutex> slk(active_solo_req->mu);
+        active_solo_req->error_status = term_status;
+        active_solo_req->finished = true;
+      } catch (...) {
+      }
+      active_solo_req->cv.notify_one();
     }
     active_solo_req.reset();
   }
   for (auto& as : active) {
-    as.st->fail(term_status, term_text, term_msg);
-    slot_in_use[static_cast<size_t>(as.slot_id)] = 0;
+    try {
+      as.st->fail(term_status, term_text, term_msg);
+    } catch (...) {
+      if (as.st && as.st->req) {
+        try {
+          std::lock_guard<std::mutex> slk(as.st->req->mu);
+          as.st->req->error_status = term_status;
+          as.st->req->finished = true;
+        } catch (...) {
+        }
+        as.st->req->cv.notify_one();
+      }
+    }
+    if (as.slot_id >= 0 && static_cast<size_t>(as.slot_id) < slot_in_use.size()) {
+      slot_in_use[static_cast<size_t>(as.slot_id)] = 0;
+    }
   }
   active.clear();
   active_slot_count_.store(0, std::memory_order_release);
@@ -7160,17 +7196,28 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
     pending_req_count_.store(0, std::memory_order_release);
   }
   for (auto& req : leftover) {
-    RequestStreamState tmp_st(req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
-                              thought_end_tok_id_, muse_eot_tok_id_);
-    tmp_st.fail(term_status, term_text, term_msg);
+    try {
+      RequestStreamState tmp_st(req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
+                                thought_end_tok_id_, muse_eot_tok_id_);
+      tmp_st.fail(term_status, term_text, term_msg);
+    } catch (...) {
+      try {
+        std::lock_guard<std::mutex> slk(req->mu);
+        req->error_status = term_status;
+        req->finished = true;
+      } catch (...) {
+      }
+      req->cv.notify_one();
+    }
   }
   for (auto& er : leftover_emb) {
-    {
+    try {
       std::lock_guard<std::mutex> elk(er->mu);
       er->error_status = term_status;
       er->error_status_text = std::string(term_text);
       er->error_msg = term_msg;
       er->finished = true;
+    } catch (...) {
     }
     er->cv.notify_one();
   }
@@ -7791,14 +7838,22 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
             },
             outcome, err_http, err_msg,
             [&](int prompt_tokens, int cached_prompt_tokens) -> bool {
+              // P1-7: Record prompt token counts on Start WITHOUT committing HTTP 200 headers yet;
+              // send `HTTP 200` + `message_start` lazily on the first actual delta or normal completion
+              // so pre-delta inference/OOM errors still return a proper JSON HTTP error!
               stream_input_tokens = prompt_tokens;
               stream_cached_tokens = cached_prompt_tokens;
-              return ensure_started();
+              return true;
             });
         if (!ok) {
-          if (!hdrs_sent && err_http != 499) {
-            send_json_error(csock, err_http > 0 ? err_http : 500,
-                            err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, false);
+          if (err_http != 499) {
+            if (!hdrs_sent) {
+              send_json_error(csock, err_http > 0 ? err_http : 500,
+                              err_http >= 500 ? "Internal Server Error" : "Bad Request", err_msg, cors_origin, false);
+            } else if (fmt) {
+              const std::string_view etype = (err_http >= 500 || err_http <= 0) ? "api_error" : "invalid_request_error";
+              (void)send_all(csock, fmt->emit_error(etype, err_msg.empty() ? "Stream aborted due to server error" : err_msg));
+            }
           }
           return false;
         }

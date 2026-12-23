@@ -546,7 +546,7 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
     out.sel = axd::plan::select_optimal_gpu_topology(
         mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2,
         /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p, df_vram_tp4, lora_vram_tp4,
-        required_tp_world);
+        required_tp_world, tensor_split);
     out.devices = out.sel.devices;
     axd::plan::validate_tensor_split_for_tp_world(static_cast<int>(out.devices.size()), tensor_split, cmd_name);
 
@@ -2102,7 +2102,7 @@ int cmd_run(int argc, char** argv) {
   const int req_slots_run = (max_slots_req > 0) ? std::max(concurrency, max_slots_req) : concurrency;
   const int eff_req_slots_run = (concurrency > 1 || max_slots_req > 0) ? std::clamp(req_slots_run, 1, 32) : 1;
   const int eff_req_dflash_slots_run =
-      axd::plan::resolve_effective_dflash_slots(max_slots_req, dflash_slots_req, concurrency);
+      axd::plan::resolve_effective_dflash_slots(max_slots_req, dflash_slots_req, concurrency, /*allow_auto_slots=*/false);
   base_popts.max_slots = eff_req_slots_run;
 
   const auto gtopo = resolve_gpu_topology_for_model(
@@ -2167,7 +2167,8 @@ int cmd_run(int argc, char** argv) {
                  g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
           .fits_both_gpus;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits);
+    max_ctx = axd::plan::recommend_auto_context_length(
+        bound.spec, hw, popts, drafter_for_ctx, std::max(32768, min_pf_ctx), tp2_ctx_fits, min_pf_ctx);
     popts.max_context = max_ctx;
     if (use_dflash && draft_mf) {
       comp.dflash_kv_per_slot_bytes = axd::spec::estimate_dflash_kv_per_slot_bytes(*draft_mf, max_ctx, comp.dflash_tp_world);
@@ -2253,7 +2254,7 @@ int cmd_run(int argc, char** argv) {
               target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
 
   if (!prefill_only_lens.empty()) {
-    std::vector<int32_t> warm(256, 101);
+    std::vector<int32_t> warm(static_cast<size_t>(std::max(1, std::min(256, max_ctx))), 101);
     (void)target_eng.prefill(warm, nullptr);
     for (int pf_len : prefill_only_lens) {
       if (pf_len <= 0) continue;
@@ -3071,7 +3072,7 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   base_popts.cpu_geglu_skip_ratio = lp.geglu_skip;
   const int eff_req_slots_srv = (lp.max_slots_req > 0) ? std::clamp(lp.max_slots_req, 1, 32) : 1;
   const int eff_req_dflash_slots_srv =
-      axd::plan::resolve_effective_dflash_slots(lp.max_slots_req, lp.dflash_slots_req, 1);
+      axd::plan::resolve_effective_dflash_slots(lp.max_slots_req, lp.dflash_slots_req, 1, /*allow_auto_slots=*/true);
   base_popts.max_slots = eff_req_slots_srv;
 
   const auto gtopo = resolve_gpu_topology_for_model(
@@ -3114,7 +3115,8 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
                  g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
           .fits_both_gpus;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits);
+    max_ctx = axd::plan::recommend_auto_context_length(
+        bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits);
     popts.max_context = max_ctx;
     if (use_dflash && draft_mf) {
       comp.dflash_kv_per_slot_bytes = axd::spec::estimate_dflash_kv_per_slot_bytes(*draft_mf, max_ctx, comp.dflash_tp_world);
@@ -3832,7 +3834,8 @@ int cmd_chat(int argc, char** argv) {
                  g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
           .fits_both_gpus;
     };
-    max_ctx = axd::plan::recommend_auto_context_length(bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits);
+    max_ctx = axd::plan::recommend_auto_context_length(
+        bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits);
     popts.max_context = max_ctx;
     if (comp.use_dflash && comp.draft_mf) {
       popts.drafter_vram_bytes = axd::spec::estimate_dflash_vram_bytes(*comp.draft_mf, max_ctx, comp.dflash_tp_world, 1);
