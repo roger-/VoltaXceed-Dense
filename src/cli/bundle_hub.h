@@ -124,6 +124,14 @@ DiscoveredBundle discover_model_bundle_from_paths(const std::filesystem::path& d
                                                   const std::vector<std::filesystem::path>& verified_paths,
                                                   std::string_view preferred_filter = "");
 
+// Pre-commit variant for partial-download HF pulls (R9 P1-2): validates & discovers a runnable bundle
+// from `(logical_final_path, physical_staged_or_live_path)` pairs BEFORE `commit_staged_files_atomic()`
+// mutates any live cached weights or `.vxd_rev` sidecars!
+DiscoveredBundle discover_model_bundle_from_staged_map(
+    const std::filesystem::path& dir,
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& logical_to_physical,
+    std::string_view preferred_filter = "");
+
 // Probes whether `.vxd_pull.lock` in `repo_dir` is currently locked by an active exclusive or shared
 // `RepoPullLock` handle (non-blocking OS lock test for diagnostics & concurrency tests).
 bool is_repo_pull_lock_held(const std::filesystem::path& repo_dir);

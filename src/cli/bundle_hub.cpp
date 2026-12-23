@@ -506,10 +506,11 @@ std::string normalize_family_token(std::string_view arch, std::string_view name_
   return check(nl);
 }
 
-void populate_gguf_compat_metadata(ScannedGgufEntry& e) {
+void populate_gguf_compat_metadata(ScannedGgufEntry& e, const fs::path& header_path = {}) {
   std::string gen_name;
+  const fs::path& src_path = header_path.empty() ? e.path : header_path;
   try {
-    const auto sh = vx::gguf::read_shard(e.path, 0);
+    const auto sh = vx::gguf::read_shard(src_path, 0);
     auto find_kv = [&](std::string_view k) -> const vx::gguf::Value* {
       for (const auto& [kk, vv] : sh.kv) {
         if (kk == k) return &vv;
@@ -558,16 +559,17 @@ struct DuplicateSplitGroupInfo {
   fs::path dir;
 };
 
-std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
-    const std::vector<fs::path>& paths,
+std::vector<ScannedGgufEntry> scan_gguf_entries_from_staged_map(
+    const std::vector<std::pair<fs::path, fs::path>>& logical_to_physical,
     std::vector<DuplicateSplitGroupInfo>* out_dup_groups = nullptr) {
   std::vector<ScannedGgufEntry> out;
   std::error_code ec;
 
   struct SplitGroup {
-    fs::path shard1_path;
+    fs::path shard1_logical;
+    fs::path shard1_physical;
     uint64_t total_bytes = 0;
-    std::map<int, fs::path> shard_paths;  // Exact 1-per-index shard map (detects duplicate indices!)
+    std::map<int, fs::path> shard_paths;  // Exact 1-per-index logical shard map (detects duplicate indices!)
     bool inconsistent = false;
     bool has_duplicate_shard = false;
     int dup_shard_no = 0;
@@ -577,22 +579,22 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
   // P1-4 & P2: Key split groups by `(base_stem, ext_lower, digit_width, shard_total)` so `.gguf`/`.fitq`
   // or mismatched 4-digit vs 5-digit shards sharing a stem NEVER merge into a single split group!
   std::map<std::tuple<std::string, std::string, int, int>, SplitGroup> split_groups;
-  std::vector<fs::path> single_files;
+  std::vector<std::pair<fs::path, fs::path>> single_files;
 
-  for (const auto& p : paths) {
-    if (!fs::is_regular_file(p, ec)) continue;
-    const std::string fn = vx::platform::path_to_utf8(p.filename());
+  for (const auto& [logical_p, phys_p] : logical_to_physical) {
+    if (!fs::is_regular_file(phys_p, ec)) continue;
+    const std::string fn = vx::platform::path_to_utf8(logical_p.filename());
     if (!is_supported_model_ext(to_lower_ascii(fn))) continue;
     const SplitNameInfo si = parse_split_gguf_name(fn);
-    const uint64_t fsz = fs::file_size(p, ec);
+    const uint64_t fsz = fs::file_size(phys_p, ec);
     if (si.is_split) {
       auto& g = split_groups[{si.base_stem, si.ext_lower, si.digit_width, si.shard_total}];
-      if (g.dir.empty()) g.dir = p.parent_path();
+      if (g.dir.empty()) g.dir = logical_p.parent_path();
       g.digit_width = si.digit_width;
       if (si.shard_no < 1 || si.shard_no > si.shard_total) {
         g.inconsistent = true;
       } else {
-        auto [it, inserted] = g.shard_paths.emplace(si.shard_no, p);
+        auto [it, inserted] = g.shard_paths.emplace(si.shard_no, logical_p);
         if (!inserted) {
           g.inconsistent = true;
           g.has_duplicate_shard = true;
@@ -600,26 +602,30 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
         }
       }
       g.total_bytes += fsz;
-      if (si.shard_no == 1 && g.shard1_path.empty()) g.shard1_path = p;
+      if (si.shard_no == 1 && g.shard1_logical.empty()) {
+        g.shard1_logical = logical_p;
+        g.shard1_physical = phys_p;
+      }
     } else {
-      single_files.push_back(p);
+      single_files.emplace_back(logical_p, phys_p);
     }
   }
 
-  std::sort(single_files.begin(), single_files.end());
-  for (const auto& p : single_files) {
+  std::sort(single_files.begin(), single_files.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (const auto& [logical_p, phys_p] : single_files) {
     ScannedGgufEntry e;
-    e.path = p;
-    e.shard_paths = {p};
-    e.base_name = vx::platform::path_to_utf8(p.stem());
-    std::string ext = to_lower_ascii(vx::platform::path_to_utf8(p.extension()));
+    e.path = logical_p;
+    e.shard_paths = {logical_p};
+    e.base_name = vx::platform::path_to_utf8(logical_p.stem());
+    std::string ext = to_lower_ascii(vx::platform::path_to_utf8(logical_p.extension()));
     if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
     e.ext_lower = std::move(ext);
-    e.total_bytes = fs::file_size(p, ec);
+    e.total_bytes = fs::file_size(phys_p, ec);
     e.num_shards = 1;
     e.is_split = false;
-    e.role = classify_gguf_role(p, &e.arch, &e.quant_hint);
-    populate_gguf_compat_metadata(e);
+    e.role = classify_gguf_role(phys_p, &e.arch, &e.quant_hint);
+    populate_gguf_compat_metadata(e, phys_p);
     out.push_back(std::move(e));
   }
   for (const auto& [key, g] : split_groups) {
@@ -629,13 +635,13 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
     }
     // Reject incomplete, inconsistent, or duplicate-shard-index split groups
     // (must have exact unique shards `1..shard_total` on disk!).
-    if (g.inconsistent || g.has_duplicate_shard || shard_total < 1 || g.shard1_path.empty()) continue;
+    if (g.inconsistent || g.has_duplicate_shard || shard_total < 1 || g.shard1_logical.empty()) continue;
     if (static_cast<int>(g.shard_paths.size()) != shard_total ||
         g.shard_paths.begin()->first != 1 || g.shard_paths.rbegin()->first != shard_total) {
       continue;
     }
     ScannedGgufEntry e;
-    e.path = g.shard1_path;
+    e.path = g.shard1_logical;
     e.shard_paths.reserve(static_cast<size_t>(shard_total));
     for (int idx = 1; idx <= shard_total; ++idx) {
       e.shard_paths.push_back(g.shard_paths.at(idx));
@@ -646,11 +652,20 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
     e.total_bytes = g.total_bytes;
     e.num_shards = shard_total;
     e.is_split = true;
-    e.role = classify_gguf_role(g.shard1_path, &e.arch, &e.quant_hint);
-    populate_gguf_compat_metadata(e);
+    e.role = classify_gguf_role(g.shard1_physical, &e.arch, &e.quant_hint);
+    populate_gguf_compat_metadata(e, g.shard1_physical);
     out.push_back(std::move(e));
   }
   return out;
+}
+
+std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
+    const std::vector<fs::path>& paths,
+    std::vector<DuplicateSplitGroupInfo>* out_dup_groups = nullptr) {
+  std::vector<std::pair<fs::path, fs::path>> pairs;
+  pairs.reserve(paths.size());
+  for (const auto& p : paths) pairs.emplace_back(p, p);
+  return scan_gguf_entries_from_staged_map(pairs, out_dup_groups);
 }
 
 std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(
@@ -1056,12 +1071,13 @@ bool is_fitq_filename(std::string_view fn) {
 
 // P1-6: Returns true ONLY when a FITQ model genuinely requires an external `tokenizer.json`
 // (i.e. does NOT embed `tokenizer.ggml.tokens` inside its own GGUF header!).
-bool file_requires_external_tokenizer_json(const fs::path& main_path) {
+bool file_requires_external_tokenizer_json(const fs::path& main_path, const fs::path& physical_path = {}) {
   if (main_path.empty()) return false;
   const std::string fn = vx::platform::path_to_utf8(main_path.filename());
   if (!is_fitq_filename(fn)) return false;
+  const fs::path& read_p = physical_path.empty() ? main_path : physical_path;
   try {
-    const auto sh = vx::gguf::read_shard(main_path, 0);
+    const auto sh = vx::gguf::read_shard(read_p, 0);
     for (const auto& [k, v] : sh.kv) {
       (void)v;
       if (k == "tokenizer.ggml.tokens") return false;  // Self-contained GGUF tokenizer!
@@ -2197,12 +2213,11 @@ bool is_hex_str_of_len(std::string_view s, size_t expected_len) {
 
 }  // namespace
 
-DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
-                                                  const std::vector<fs::path>& verified_paths,
-                                                  std::string_view preferred_filter) {
-  // Build candidates directly from the exact verified file paths (never re-enumerating unrelated stale shards
-  // and avoiding Windows case-preserving directory enumeration vs remote case mismatches!).
-  const auto entries = scan_gguf_entries_from_paths(verified_paths);
+DiscoveredBundle discover_model_bundle_from_staged_map(
+    const fs::path& dir,
+    const std::vector<std::pair<fs::path, fs::path>>& logical_to_physical,
+    std::string_view preferred_filter) {
+  const auto entries = scan_gguf_entries_from_staged_map(logical_to_physical);
   const ScannedGgufEntry* main_e = pick_best_main_model(entries, 0, preferred_filter);
   if (!main_e) {
     if (!preferred_filter.empty()) {
@@ -2226,12 +2241,30 @@ DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
   b.source_dir = vx::platform::path_to_utf8(dir);
   if (dr) { b.drafter_path = dr->path; b.drafter_shard_paths = dr->shard_paths; b.drafter_bytes = dr->total_bytes; }
   if (vi) { b.mmproj_path = vi->path; b.mmproj_shard_paths = vi->shard_paths; b.mmproj_bytes = vi->total_bytes; }
-  if (file_requires_external_tokenizer_json(b.main_path)) {
+  fs::path main_phys = b.main_path;
+  bool has_staged_tok_json = false;
+  for (const auto& [lp, pp] : logical_to_physical) {
+    if (lp == b.main_path) main_phys = pp;
+    if (to_lower_ascii(vx::platform::path_to_utf8(lp.filename())) == "tokenizer.json") {
+      std::error_code tec;
+      if (fs::is_regular_file(pp, tec)) has_staged_tok_json = true;
+    }
+  }
+  if (file_requires_external_tokenizer_json(b.main_path, main_phys)) {
     std::error_code tec;
     const fs::path tj = dir / "tokenizer.json";
-    if (fs::is_regular_file(tj, tec)) b.tokenizer_json_path = tj;
+    if (has_staged_tok_json || fs::is_regular_file(tj, tec)) b.tokenizer_json_path = tj;
   }
   return b;
+}
+
+DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
+                                                  const std::vector<fs::path>& verified_paths,
+                                                  std::string_view preferred_filter) {
+  std::vector<std::pair<fs::path, fs::path>> pairs;
+  pairs.reserve(verified_paths.size());
+  for (const auto& p : verified_paths) pairs.emplace_back(p, p);
+  return discover_model_bundle_from_staged_map(dir, pairs, preferred_filter);
 }
 
 std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
@@ -3088,22 +3121,42 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     staged_or_live_path[rf.local_name] = dl_tmp;
   }
 
-  // Verify via REAL GGUF header metadata (before committing!) that `:filter` includes a genuine MainModel!
-  if (!check_filter_main_model(staged_or_live_path)) {
+  // R9 P1-2: Validate BOTH `:filter` MainModel header AND full bundle discovery against the staged/live
+  // logical-to-physical map BEFORE committing ANY staged files or `.vxd_rev` sidecars! If discovery fails
+  // (e.g. unfiltered `@v2` removed main model and left only a new DFlash), clean up temps and leave `@v1` untouched!
+  auto cleanup_staged_temps = [&]() {
+    std::error_code cec;
     for (const auto& [tmp_p, dst_p] : staged_swaps) {
       (void)dst_p;
-      fs::remove(tmp_p, ec);
+      fs::remove(tmp_p, cec);
     }
-    for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
+    for (const auto& mp : temp_meta_files) fs::remove(mp, cec);
+  };
+  if (!check_filter_main_model(staged_or_live_path)) {
+    cleanup_staged_temps();
     vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
              spec.filter, spec.repo_id());
+  }
+  std::vector<std::pair<fs::path, fs::path>> precommit_map;
+  precommit_map.reserve(selected.size());
+  for (const auto& rf : selected) {
+    const fs::path logical_dst = repo_dir / vx::platform::utf8_path(rf.local_name);
+    const auto it = staged_or_live_path.find(rf.local_name);
+    precommit_map.emplace_back(logical_dst, (it != staged_or_live_path.end()) ? it->second : logical_dst);
+  }
+  DiscoveredBundle precommit_bundle;
+  try {
+    precommit_bundle = discover_model_bundle_from_staged_map(repo_dir, precommit_map, spec.filter);
+  } catch (...) {
+    cleanup_staged_temps();
+    throw;
   }
 
   // Atomically commit all verified staged files (all split shards + companions + SHA256SUMS.txt + provenance updates/invalidations)!
   commit_staged_files_atomic(staged_swaps, staged_removals);
   for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
 
-  return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+  return precommit_bundle;
 }
 
 std::vector<DiscoveredBundle> list_cached_bundles(const std::filesystem::path& cache_dir) {

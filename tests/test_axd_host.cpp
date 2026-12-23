@@ -7018,6 +7018,224 @@ void test_v020_codex_r8_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R8 Regressions (P0-3, P1-2, P1-3, P1-4, P1-5, P1-6, P1-7 + WebUI markers verified)\n");
 }
 
+void test_v020_codex_r9_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r9_root = fs::temp_directory_path() / "vxd_codex_r9_regressions";
+  fs::remove_all(r9_root, ec);
+  fs::create_directories(r9_root, ec);
+
+  // [R9 P1-2] Partial-download HF pull pre-commit discovery (`discover_model_bundle_from_staged_map`):
+  // When `@v2` replaces DFlash bytes and drops the top-level MainModel, pre-commit discovery MUST fail BEFORE
+  // committing staged `.vxd_dl` files so `@v1` DFlash weights & `.vxd_rev` stay 100% untouched & runnable offline!
+  {
+    const fs::path p12_dir = r9_root / "p1_2_partial_dl_precommit";
+    fs::create_directories(p12_dir, ec);
+    const fs::path main_v1 = p12_dir / "Target-VTQ_T4.gguf";
+    const fs::path draft_v1 = p12_dir / "Target-DFlash2.gguf";
+    write_min_gguf_for_test(main_v1, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(draft_v1, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 4u}});
+    const std::string sha_m1 = axd::cli::sha256_file_hex(main_v1);
+    const std::string sha_d1 = axd::cli::sha256_file_hex(draft_v1);
+    const uint64_t sz_m1 = fs::file_size(main_v1, ec);
+    const uint64_t sz_d1 = fs::file_size(draft_v1, ec);
+    const std::string c_v1 = "7777777777777777777777777777777777777777";
+    axd::cli::record_file_rev_ref(main_v1, c_v1 + "|" + sha_m1 + "|" + std::to_string(sz_m1), "v1");
+    axd::cli::record_file_rev_ref(draft_v1, c_v1 + "|" + sha_d1 + "|" + std::to_string(sz_d1), "v1");
+
+    // Stage a NEW `@v2` DFlash binary (different block_count -> different SHA!) with NO MainModel:
+    const fs::path draft_v2_tmp = p12_dir / "Target-DFlash2.gguf.vxd_dl";
+    write_min_gguf_for_test(draft_v2_tmp, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 6u}});
+    bool threw_no_main = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(p12_dir, {{draft_v1, draft_v2_tmp}}, "");
+    } catch (const std::exception&) {
+      threw_no_main = true;
+      fs::remove(draft_v2_tmp, ec);
+    }
+    const auto b_v1_after = axd::cli::discover_model_bundle(p12_dir);
+    AXD_EXPECT(threw_no_main && axd::cli::sha256_file_hex(draft_v1) == sha_d1 &&
+                   axd::cli::cached_bundle_matches_requested_revision(b_v1_after, "v1") &&
+                   axd::cli::cached_bundle_matches_requested_revision(b_v1_after, ""),
+               "[R9 P1-2a] Partial-download @v2 missing MainModel fails pre-commit leaving @v1 DFlash & .vxd_rev intact");
+
+    // Positive check: staged MainModel + staged DFlash `.vxd_dl` validates pre-commit and returns final logical paths!
+    const fs::path main_v2_tmp = p12_dir / "MainV2-VTQ_T4.gguf.vxd_dl";
+    write_min_gguf_for_test(main_v2_tmp, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(draft_v2_tmp, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 6u}});
+    const fs::path main_v2_dst = p12_dir / "MainV2-VTQ_T4.gguf";
+    const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
+        p12_dir, {{main_v2_dst, main_v2_tmp}, {draft_v1, draft_v2_tmp}}, "");
+    AXD_EXPECT(b_ok.main_path == main_v2_dst && b_ok.drafter_path == draft_v1,
+               "[R9 P1-2b] Pre-commit staged discovery resolves runnable MainModel + DFlash onto final logical paths");
+  }
+
+  const auto q32 = axd::model::make_preset_spec(
+      "qwen3-32b",
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+
+  // [R9 P1-4] `--tensor-split auto` evaluates real per-rank `--vram-margin-mb` budgets via `resolve_tp2_verified_split()`:
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.tp_world = 2;
+    po.drafter_vram_bytes = 1600ull * 1024 * 1024;
+    po.vram_margin_mb_override = 1024;
+    const auto vs1 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {}, false);
+    AXD_EXPECT(vs1.decision.fits_both_gpus && vs1.has_plans && vs1.decision.ratio0 <= 0.485f &&
+                   vs1.plans.rank0.total_vram_used_bytes <= vs1.plans.rank0.usable_vram_budget &&
+                   vs1.plans.rank1.total_vram_used_bytes <= vs1.plans.rank1.usable_vram_budget,
+               "[R9 P1-4a] --tensor-split auto finds feasible 47:53 split under 1600 MiB drafter + 1024 MiB margin");
+
+    // Under true integer 4+4 attention weights (1.45 GiB/rank, P1-6), `2280 MiB + 704 MiB` (`14.89 GiB` usable)
+    // rejects 45:55 (14.95 GiB) and automatically finds feasible 44:56 (14.84 GiB)!
+    po.drafter_vram_bytes = 2280ull * 1024 * 1024;
+    po.vram_margin_mb_override = 704;
+    const auto vs2_45 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {45.0f, 55.0f}, false);
+    const auto vs2_auto = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {}, false);
+    AXD_EXPECT(!vs2_45.decision.fits_both_gpus && vs2_auto.decision.fits_both_gpus && vs2_auto.has_plans &&
+                   std::abs(vs2_auto.decision.ratio0 - 0.44f) < 0.005f &&
+                   vs2_auto.plans.rank0.total_vram_used_bytes <= vs2_auto.plans.rank0.usable_vram_budget &&
+                   vs2_auto.plans.rank1.total_vram_used_bytes <= vs2_auto.plans.rank1.usable_vram_budget,
+               "[R9 P1-4b] --tensor-split auto skips failing 45:55 and finds feasible 44:56 under 2280 MiB drafter + 704 MiB margin");
+  }
+
+  // [R9 P1-5] Remove 1% symmetry clamp: `49,51` matches `48.99,51.01`, and `51,49` matches `51.01,48.99` (NOT `50,50`)!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.tp_world = 2;
+
+    po.drafter_vram_bytes = 1550ull * 1024 * 1024;
+    po.vram_margin_mb_override = 832;
+    const auto vs_49 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {49.0f, 51.0f}, false);
+    const auto vs_4899 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {48.99f, 51.01f}, false);
+    const auto vs_50_fail = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {50.0f, 50.0f}, false);
+    AXD_EXPECT(vs_49.decision.fits_both_gpus && vs_49.has_plans && vs_49.plans.asymmetric &&
+                   vs_4899.decision.fits_both_gpus && vs_4899.has_plans && !vs_50_fail.decision.fits_both_gpus &&
+                   vs_49.plans.rank0.static_ffn_vram_bytes == vs_4899.plans.rank0.static_ffn_vram_bytes &&
+                   vs_49.plans.rank0.pinned_attn_vram_bytes == vs_4899.plans.rank0.pinned_attn_vram_bytes,
+               "[R9 P1-5a] Explicit 49,51 matches 48.99,51.01 (NOT snapped to failing 50,50) under 1550 MiB drafter + 832 MiB margin");
+
+    po.drafter_vram_bytes = 1280ull * 1024 * 1024;
+    po.vram_margin_mb_override = 1024;
+    const auto vs_51 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {51.0f, 49.0f}, false);
+    const auto vs_5101 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {51.01f, 48.99f}, false);
+    const auto vs_50 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {50.0f, 50.0f}, false);
+    AXD_EXPECT(!vs_51.decision.fits_both_gpus && !vs_5101.decision.fits_both_gpus && vs_50.decision.fits_both_gpus,
+               "[R9 P1-5b] Explicit 51,49 is NOT snapped to 50,50 (fails identically to 51.01,48.99 at 1280 MiB + 1024 MiB margin)");
+  }
+
+  // [R9 P1-6] Integer-aligned Attention & FFN weight bytes: `7,9` with `--vram-margin-mb 1536` fits BOTH ranks
+  // AND reports identical Rank-0 attention bytes as `50,50` (both have 4 KV heads)!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    po.tp_world = 2;
+    po.vram_margin_mb_override = 1536;
+    const auto vs_79 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {7.0f, 9.0f}, false);
+    const auto vs_50 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {50.0f, 50.0f}, false);
+    AXD_EXPECT(vs_79.decision.fits_both_gpus && vs_79.has_plans && vs_50.decision.fits_both_gpus &&
+                   vs_79.plans.rank0.pinned_attn_vram_bytes == vs_50.plans.rank0.pinned_attn_vram_bytes &&
+                   vs_79.plans.rank0.pinned_attn_vram_bytes == vs_79.plans.rank1.pinned_attn_vram_bytes &&
+                   vs_79.plans.rank1.total_vram_used_bytes <= vs_79.plans.rank1.usable_vram_budget,
+               "[R9 P1-6] 7,9 uses integer 4+4 attention bytes matching 50,50 and fits BOTH ranks at 1536 MiB margin");
+  }
+
+  // [R9 P1-7] Symmetric 50,50 with Rank 0 = 15.58 GiB, Rank 1 = 14.00 GiB, Rank-0-only 3072 MiB drafter:
+  // Rank 0 validates on hw0 (14.27 <= 15.33 GiB) and Rank 1 on hw1 (11.27 <= 13.75 GiB) -> PASSES!
+  {
+    auto hw0 = v100;
+    auto hw1 = v100;
+    hw0.vram_free_bytes = static_cast<uint64_t>(15.58 * 1073741824.0);
+    hw1.vram_free_bytes = static_cast<uint64_t>(14.00 * 1073741824.0);
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 4;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = 3072ull * 1024 * 1024;
+    po.tp_world = 2;
+    po.tp_rank_share = 0.5;
+    const auto vs = axd::plan::resolve_tp2_verified_split(q32, hw0, hw1, po, {50.0f, 50.0f}, false);
+    auto fit_cb = [&](int cand_slots, int /*cand_df*/) -> bool {
+      axd::plan::PlanOptions cp = po;
+      cp.max_slots = cand_slots;
+      const auto r = axd::plan::resolve_tp2_verified_split(q32, hw0, hw1, cp, {50.0f, 50.0f}, false);
+      return r.decision.fits_both_gpus && r.has_plans;
+    };
+    const auto srv = axd::plan::build_serving_topology_plan(
+        q32, hw0, po, /*requested_max_slots=*/4, /*requested_dflash_slots=*/0,
+        /*has_dflash=*/false, 0, 0, /*tp_p2p_active=*/true, fit_cb);
+    AXD_EXPECT(vs.decision.fits_both_gpus && vs.has_plans && srv.max_slots == 4 &&
+                   vs.plans.rank0.total_vram_used_bytes <= vs.plans.rank0.usable_vram_budget &&
+                   vs.plans.rank1.total_vram_used_bytes <= vs.plans.rank1.usable_vram_budget,
+               "[R9 P1-7] Symmetric 50,50 with Rank-0-only 3072 MiB drafter validates Rank 0 against hw0 (15.58G) & Rank 1 against hw1 (14.00G)");
+  }
+
+  // [R9 P1-8] Planner-verified auto split ratio (e.g. 43:57 on WDDM 12G/22G) is passed explicitly into
+  // `EngineConfig::tensor_split` so `tp2_engine.cu` NEVER reverts it to 50:50 even if live CUDA reports equal 22G/22G!
+  {
+    auto hw0_wddm = v100;
+    auto hw1_wddm = v100;
+    hw0_wddm.is_wddm = true;
+    hw1_wddm.is_wddm = true;
+    hw0_wddm.vram_total_bytes = 16ull << 30;
+    hw0_wddm.vram_free_bytes = 12ull << 30;
+    hw1_wddm.vram_total_bytes = 24ull << 30;
+    hw1_wddm.vram_free_bytes = 22ull << 30;
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    po.tp_world = 2;
+    const auto vs = axd::plan::resolve_tp2_verified_split(q32, hw0_wddm, hw1_wddm, po, /*auto=*/{}, false);
+    axd::engine::EngineConfig ecfg;
+    ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(vs.decision.ratio0);
+    // Simulate CUDA reporting symmetric 22G/22G free under WDDM: explicit `ecfg.tensor_split` locks planner ratio!
+    const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 16384, 0, 3, 22ull << 30, 830.0, 22ull << 30, 830.0, ecfg.tensor_split, 0, 0, 0, false);
+    AXD_EXPECT(vs.decision.fits_both_gpus && vs.has_plans && vs.decision.ratio0 <= 0.44f &&
+                   ecfg.tensor_split.size() == 2 &&
+                   std::abs(eng_dec.ratio0 - vs.decision.ratio0) < 1e-4f,
+               "[R9 P1-8] Planner-verified auto split ratio propagates explicitly via EngineConfig so tp2_engine never reverts to 50:50");
+  }
+
+  // [R9 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("flushPendingDelMirror") != std::string::npos &&
+                   html.find("pendingDelMirror") != std::string::npos &&
+                   html.find("_fromPartialFallback") != std::string::npos &&
+                   html.find("c_rec_") != std::string::npos,
+               "[R9 WebUI] HTML embeds flushPendingDelMirror, pendingDelMirror, _fromPartialFallback, and c_rec_ rescue");
+  }
+
+  fs::remove_all(r9_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R9 Regressions (P1-2, P1-4, P1-5, P1-6, P1-7, P1-8 + WebUI markers verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -7046,6 +7264,7 @@ int main() {
     test_v020_codex_r6_regressions();
     test_v020_codex_r7_regressions();
     test_v020_codex_r8_regressions();
+    test_v020_codex_r9_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

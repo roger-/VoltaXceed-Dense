@@ -10,11 +10,15 @@
 //      Local SWA FFNs, minimizing spill bytes.
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "core/ggml_types.h"
 #include "model/dense_model.h"
 #include "probe/probe.h"
 #include "vision/vision_encoder.h"
@@ -264,50 +268,162 @@ inline uint64_t compute_tp2_rank1_extra_vram_bytes(uint64_t drafter_vram_bytes,
   return (dflash_sharded_tp2 ? drafter_vram_bytes : 0ull) + lora_vram_bytes;
 }
 
-// Single-source TP=2 integer attention/KV/FFN split shared identically by `resolve_tp2_asymmetric_split()`,
-// `build_split_plan()`, `build_tp2_rank_split_plans()`, and `tp2_engine.cu` (`kv0 + kv1 == n_head_kv`, P1-5).
+// Single-source TP=2 weight alignment + integer LM-head/attention/KV/FFN split shared identically by
+// `resolve_tp2_asymmetric_split()`, `build_split_plan()`, `build_tp2_rank_split_plans()`, and `tp2_engine.cu`
+// (`kv0 + kv1 == n_head_kv`, `h0 + h1 == n_head`, `ff0 + ff1 == n_ff`, `v0 + v1 == n_vocab`, P1-5/P1-6).
+inline constexpr bool is_trellis128_ggml_type(uint32_t t) noexcept {
+  return (t >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
+          t <= static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
+}
+
+inline constexpr int tp2_wo_align_for_type(uint32_t t) noexcept {
+  return is_trellis128_ggml_type(t) ? 128 : (t == static_cast<uint32_t>(vx::GgmlType::Q8_0) ? 32 : 1);
+}
+
+inline constexpr int tp2_ffn_unit_for_type(uint32_t t) noexcept {
+  return is_trellis128_ggml_type(t) ? 128 : 32;
+}
+
+struct Tp2VocabHeadSplit {
+  int v0 = 0;
+  int v1 = 0;
+  double f0 = 0.5;
+  double f1 = 0.5;
+};
+
+inline Tp2VocabHeadSplit compute_tp2_head_vocab_split(int n_vocab, double ratio0) noexcept {
+  Tp2VocabHeadSplit s{};
+  if (n_vocab <= 1) {
+    s.v0 = n_vocab;
+    s.v1 = n_vocab;
+    s.f0 = 1.0;
+    s.f1 = 1.0;
+    return s;
+  }
+  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  const int raw_v0 = static_cast<int>(std::lround(static_cast<double>(n_vocab) * r0));
+  const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
+  s.v0 = (n_vocab >= 16) ? std::clamp(aligned_v0, 8, n_vocab - 8) : std::clamp(raw_v0, 1, n_vocab - 1);
+  s.v1 = n_vocab - s.v0;
+  s.f0 = static_cast<double>(s.v0) / static_cast<double>(n_vocab);
+  s.f1 = 1.0 - s.f0;
+  return s;
+}
+
 struct Tp2LayerHeadSplit {
+  bool kv_sharded = false;
   int h0 = 0;
   int h1 = 0;
   int kv0 = 0;
   int kv1 = 0;
+  int ffn_unit = 128;
   int blk0 = 0;
   int blk1 = 0;
+  int ff0 = 0;
+  int ff1 = 0;
+  double attn_f0 = 0.5;
+  double attn_f1 = 0.5;
+  double ffn_f0 = 0.5;
+  double ffn_f1 = 0.5;
 };
+
+inline Tp2LayerHeadSplit compute_tp2_layer_head_split(int n_head,
+                                                      int n_head_kv,
+                                                      int head_dim,
+                                                      int n_ff,
+                                                      int wo_align,
+                                                      int ffn_unit,
+                                                      double ratio0) noexcept {
+  Tp2LayerHeadSplit s{};
+  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  const int eff_wo_align = std::max(1, wo_align);
+  const int eff_hd = std::max(1, head_dim);
+  bool sharded_kv = false;
+  if (n_head_kv >= 2 && n_head >= n_head_kv && (n_head % n_head_kv) == 0) {
+    const int gqa_group = n_head / n_head_kv;
+    int kv_unit = 1;
+    while (kv_unit <= n_head_kv && ((kv_unit * gqa_group * eff_hd) % eff_wo_align) != 0) ++kv_unit;
+    if (n_head_kv >= 2 * kv_unit && (n_head_kv % kv_unit) == 0) {
+      int kv0 = static_cast<int>(std::lround((static_cast<double>(n_head_kv) * r0) / kv_unit)) * kv_unit;
+      kv0 = std::clamp(kv0, kv_unit, n_head_kv - kv_unit);
+      s.kv_sharded = true;
+      s.kv0 = kv0;
+      s.kv1 = n_head_kv - kv0;
+      s.h0 = kv0 * gqa_group;
+      s.h1 = n_head - s.h0;
+      s.attn_f0 = static_cast<double>(s.kv0) / static_cast<double>(n_head_kv);
+      s.attn_f1 = 1.0 - s.attn_f0;
+      sharded_kv = true;
+    }
+  }
+  if (!sharded_kv) {
+    s.kv_sharded = false;
+    s.kv0 = n_head_kv;
+    s.kv1 = n_head_kv;
+    if (n_head >= 2) {
+      int h_unit = 1;
+      while (h_unit <= n_head && ((h_unit * eff_hd) % eff_wo_align) != 0) ++h_unit;
+      if (n_head >= 2 * h_unit && (n_head % h_unit) == 0) {
+        int h0 = static_cast<int>(std::lround((static_cast<double>(n_head) * r0) / h_unit)) * h_unit;
+        s.h0 = std::clamp(h0, h_unit, n_head - h_unit);
+      } else {
+        s.h0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head) * r0)), 1, n_head - 1);
+      }
+      s.h1 = n_head - s.h0;
+      s.attn_f0 = static_cast<double>(s.h0) / static_cast<double>(n_head);
+      s.attn_f1 = 1.0 - s.attn_f0;
+    } else {
+      s.h0 = n_head;
+      s.h1 = n_head;
+      s.attn_f0 = 1.0;
+      s.attn_f1 = 1.0;
+    }
+  }
+  s.ffn_unit = std::max(1, ffn_unit);
+  if (n_ff >= 2 * s.ffn_unit && (n_ff % s.ffn_unit) == 0) {
+    const int tot_blks = n_ff / s.ffn_unit;
+    s.blk0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(tot_blks) * r0)), 1, tot_blks - 1);
+    s.blk1 = tot_blks - s.blk0;
+    s.ff0 = s.blk0 * s.ffn_unit;
+    s.ff1 = s.blk1 * s.ffn_unit;
+    s.ffn_f0 = static_cast<double>(s.blk0) / static_cast<double>(tot_blks);
+    s.ffn_f1 = 1.0 - s.ffn_f0;
+  } else if (n_ff >= 2) {
+    s.ff0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(n_ff) * r0)), 1, n_ff - 1);
+    s.ff1 = n_ff - s.ff0;
+    s.blk0 = (s.ff0 + s.ffn_unit - 1) / s.ffn_unit;
+    s.blk1 = (s.ff1 + s.ffn_unit - 1) / s.ffn_unit;
+    s.ffn_f0 = static_cast<double>(s.ff0) / static_cast<double>(n_ff);
+    s.ffn_f1 = 1.0 - s.ffn_f0;
+  } else {
+    s.ff0 = n_ff;
+    s.ff1 = n_ff;
+    s.blk0 = (n_ff + s.ffn_unit - 1) / s.ffn_unit;
+    s.blk1 = s.blk0;
+    s.ffn_f0 = 1.0;
+    s.ffn_f1 = 1.0;
+  }
+  return s;
+}
+
+inline Tp2LayerHeadSplit compute_tp2_layer_head_split(const model::LayerSpec& ls, double ratio0) noexcept {
+  return compute_tp2_layer_head_split(
+      ls.n_head, ls.n_head_kv, ls.head_dim, ls.n_ff,
+      tp2_wo_align_for_type(ls.layer_attn_type), tp2_ffn_unit_for_type(ls.layer_ffn_type), ratio0);
+}
 
 inline Tp2LayerHeadSplit compute_tp2_layer_head_split(int n_head,
                                                       int n_head_kv,
                                                       int n_ff,
                                                       double ratio0) noexcept {
-  Tp2LayerHeadSplit s{};
-  const double r0 = std::clamp(ratio0, 0.10, 0.90);
-  if (n_head_kv >= 2) {
-    s.kv0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head_kv) * r0)), 1, n_head_kv - 1);
-    s.kv1 = n_head_kv - s.kv0;
-    const int gqa = std::max(1, n_head / n_head_kv);
-    if (gqa * n_head_kv == n_head) {
-      s.h0 = s.kv0 * gqa;
-      s.h1 = n_head - s.h0;
-    } else {
-      s.h0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head) * r0)), 1, std::max(1, n_head - 1));
-      s.h1 = std::max(1, n_head - s.h0);
-    }
-  } else {
-    s.kv0 = n_head_kv;
-    s.kv1 = n_head_kv;
-    s.h0 = (n_head >= 2) ? std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head) * r0)), 1, n_head - 1)
-                         : n_head;
-    s.h1 = std::max(1, n_head - s.h0);
-  }
-  const int tot_blks = (n_ff + 127) / 128;
-  if (tot_blks >= 2) {
-    s.blk0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(tot_blks) * r0)), 1, tot_blks - 1);
-    s.blk1 = tot_blks - s.blk0;
-  } else {
-    s.blk0 = tot_blks;
-    s.blk1 = tot_blks;
-  }
-  return s;
+  return compute_tp2_layer_head_split(n_head, n_head_kv, 128, n_ff, 128, 128, ratio0);
+}
+
+// Formats the planner-verified TP=2 split ratio into an explicit 2-element `EngineConfig::tensor_split`
+// vector so `tp2_engine.cu` preserves the exact planner-approved split without silently reverting to 50:50 (P1-8).
+inline std::vector<float> make_verified_tp2_engine_tensor_split(float ratio0) {
+  const float r0 = std::clamp(ratio0, 0.10f, 0.90f);
+  return {r0, 1.0f - r0};
 }
 
 // Single-source context candidate ladder shared across GPU candidate selection AND final `--ctx auto`
@@ -427,6 +543,23 @@ Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
                                              double ratio0,
                                              bool asymmetric,
                                              bool dflash_sharded_tp2);
+
+// Single-source TP=2 split search & dual-rank budget verifier shared across GPU candidate selection,
+// `vxd plan`, `--ctx auto`, `--max-slots auto`, and final serving validation (P1-4, P1-5, P1-6, P1-7):
+// evaluates candidate ratios directly through `build_tp2_rank_split_plans()` using real per-rank
+// `--vram-margin-mb` / WDDM budgets and Rank-0/Rank-1 reserves (no 512 MiB-only blind spot, no 1% snap!).
+struct Tp2VerifiedSplit {
+  Tp2SplitDecision decision;
+  Tp2RankSplitPlans plans;
+  bool has_plans = false;
+};
+
+Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
+                                            const HardwareEnvelope& hw0,
+                                            const HardwareEnvelope& hw1,
+                                            const PlanOptions& rank0_opts,
+                                            const std::vector<float>& user_split,
+                                            bool dflash_sharded_tp2);
 
 // Single source of truth for heterogeneous TP=2 asymmetric sharding shared by CLI planner and `tp2_engine.cu`.
 // Mirrors VoltaXceed-Dense's exact VTQ/FITQ/Q8_0 alignment, integer GQA sharding, 8-aligned LM head

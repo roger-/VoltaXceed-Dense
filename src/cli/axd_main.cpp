@@ -239,41 +239,23 @@ axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
     out_tp_p2p = axd::engine::prepare_tp_p2p(devices, link_mode, &tr);
     out_tp_nvlink = (tr == axd::engine::TpCommTransport::NvLinkTorq);
   }
-  if (devices.size() == 2) {
+  if (devices.size() == 2 && devices[0] != devices[1]) {
     const auto hw1 = axd::plan::envelope_from_probe(pr, devices[1]);
     double r0 = 0.5;
-    bool asym = false;
-    // P1-2: Propagate verified `dec.ratio0` from `select_optimal_gpu_topology()` directly to Rank 0's envelope
-    // so KV-head rounding boundaries (e.g. 55% = 4 heads vs 56.25% = 5 heads) NEVER drift between selection & serving!
+    // P1-2, P1-5, P1-7: Propagate exact verified ratio without 1% snapping, and NEVER collapse Rank 0 (`hw0`)
+    // onto Rank 1's smaller VRAM envelope (Rank 0 carries Rank-0 drafter/vision/head; Rank 1 is ALWAYS
+    // validated independently against `hw1` via `resolve_tp2_verified_split()` / `build_tp2_rank_split_plans()`!).
     if (verified_tp2_ratio0 > 0.0) {
       r0 = std::clamp(verified_tp2_ratio0, 0.10, 0.90);
-      asym = (std::abs(r0 - 0.5) > 0.01);
-      if (asym) {
-        auto hw = hw0;
-        hw.gddr_bw_gbs = std::min(hw0.gddr_bw_gbs, hw1.gddr_bw_gbs);
-        if (out_tp_rank_share) *out_tp_rank_share = r0;
-        return hw;
-      }
     } else if (tensor_split.size() >= 2 && tensor_split[0] > 0.0f && tensor_split[1] > 0.0f) {
       r0 = static_cast<double>(tensor_split[0]) /
            (static_cast<double>(tensor_split[0]) + static_cast<double>(tensor_split[1]));
       r0 = std::clamp(r0, 0.10, 0.90);
-      asym = (std::abs(r0 - 0.5) > 0.01);
-    } else {
-      const double f0 = static_cast<double>(hw0.vram_free_bytes);
-      const double f1 = static_cast<double>(hw1.vram_free_bytes);
-      const double fmax = std::max(f0, f1);
-      if (fmax > 0.0 && std::abs(f0 - f1) / fmax > 0.03) {
-        r0 = std::clamp(f0 / (f0 + f1), 0.10, 0.90);
-        asym = true;
-      }
     }
-    if (asym) {
-      auto hw = hw0;
-      hw.gddr_bw_gbs = std::min(hw0.gddr_bw_gbs, hw1.gddr_bw_gbs);
-      if (out_tp_rank_share) *out_tp_rank_share = r0;
-      return hw;
-    }
+    auto hw = hw0;
+    hw.gddr_bw_gbs = std::min(hw0.gddr_bw_gbs, hw1.gddr_bw_gbs);
+    if (out_tp_rank_share) *out_tp_rank_share = r0;
+    return hw;
   }
   auto hw = hw0;
   for (size_t i = 1; i < devices.size(); ++i) {
@@ -620,57 +602,24 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   return out;
 }
 
-axd::plan::Tp2SplitDecision evaluate_tp2_split_for_topology(
+// P1-3..P1-7: Single-source TP=2 split search & dual-rank verification shared across auto-ctx,
+// auto-slots, and final serving/run/chat validation: evaluates candidate ratios directly through
+// `resolve_tp2_verified_split()` using real per-rank `--vram-margin-mb` / WDDM budgets with NO 1% snap!
+axd::plan::Tp2VerifiedSplit evaluate_tp2_verified_split_for_topology(
     const ResolvedGpuTopology& gtopo,
     const axd::model::DenseModelSpec& mspec,
+    const axd::plan::PlanOptions& base_popts,
     int cand_ctx,
-    int kv_fmt,
     int slots,
-    int kv_pool_tokens,
     const std::vector<float>& tensor_split,
-    uint64_t gpu0_extra_reserve,
-    uint64_t gpu1_extra_reserve,
-    bool keep_r0_full_head) {
-  axd::plan::Tp2SplitDecision dec;
+    uint64_t cand_drafter_vram,
+    bool dflash_tp2_active) {
+  axd::plan::Tp2VerifiedSplit vs{};
   if (gtopo.devices.size() != 2 || gtopo.devices[0] == gtopo.devices[1]) {
-    dec.fits_both_gpus = true;
-    return dec;
+    vs.decision.ratio0 = 0.5f;
+    vs.decision.fits_both_gpus = true;
+    return vs;
   }
-  const auto hw0 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[0]);
-  const auto hw1 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[1]);
-  return axd::plan::resolve_tp2_asymmetric_split(
-      mspec, cand_ctx, kv_fmt, slots,
-      hw0.vram_free_bytes, hw0.gddr_bw_gbs,
-      hw1.vram_free_bytes, hw1.gddr_bw_gbs,
-      tensor_split, gpu0_extra_reserve, gpu1_extra_reserve,
-      kv_pool_tokens, keep_r0_full_head);
-}
-
-// P1-3 & P1-4: Single-source TP=2 candidate check shared across auto-ctx and auto-slots search:
-// validates BOTH Rank 0 and Rank 1 via `build_tp2_rank_split_plans()` using the actual `--vram-margin-mb` / WDDM
-// budget and exact verified `dec.ratio0` (matching `build_and_validate_final_split_plan()` 1:1!).
-bool tp2_candidate_fits_both_ranks(const ResolvedGpuTopology& gtopo,
-                                   const axd::model::DenseModelSpec& mspec,
-                                   const axd::plan::PlanOptions& base_popts,
-                                   int cand_ctx,
-                                   int kv_fmt,
-                                   int slots,
-                                   int kv_pool_tokens,
-                                   const std::vector<float>& tensor_split,
-                                   uint64_t cand_drafter_vram,
-                                   uint64_t gpu0_extra_reserve,
-                                   uint64_t gpu1_extra_reserve,
-                                   bool dflash_tp2_active,
-                                   double* out_ratio0 = nullptr) {
-  if (gtopo.devices.size() != 2 || gtopo.devices[0] == gtopo.devices[1]) {
-    if (out_ratio0) *out_ratio0 = 0.5;
-    return true;
-  }
-  const auto dec = evaluate_tp2_split_for_topology(
-      gtopo, mspec, cand_ctx, kv_fmt, slots, kv_pool_tokens, tensor_split,
-      gpu0_extra_reserve, gpu1_extra_reserve, base_popts.tp_keep_full_head_on_rank0);
-  if (out_ratio0) *out_ratio0 = static_cast<double>(dec.ratio0);
-  if (!dec.fits_both_gpus) return false;
   const auto hw0 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[0]);
   const auto hw1 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[1]);
   axd::plan::PlanOptions po = base_popts;
@@ -679,68 +628,48 @@ bool tp2_candidate_fits_both_ranks(const ResolvedGpuTopology& gtopo,
   po.drafter_vram_bytes = cand_drafter_vram;
   po.tp_world = 2;
   po.tp_rank_index = 0;
-  const bool is_asym = (std::abs(dec.ratio0 - 0.5f) > 0.01f);
-  const uint64_t exp_df0 = (po.spec_window_m > 1 || po.drafter_loaded) ? po.drafter_vram_bytes : 0ull;
-  const uint64_t exp_df1 = dflash_tp2_active ? exp_df0 : 0ull;
-  try {
-    const auto plans = axd::plan::build_tp2_rank_split_plans(
-        mspec, hw0, hw1, po, static_cast<double>(dec.ratio0), is_asym, dflash_tp2_active);
-    const bool ok0 = (plans.rank0.attn_layers_in_vram == mspec.n_layer && plans.rank0.head_in_vram &&
-                      plans.rank0.drafter_vram_bytes >= exp_df0 && plans.rank0.ffn_vram_ratio >= 0.999);
-    const bool ok1 = (plans.rank1.attn_layers_in_vram == mspec.n_layer && plans.rank1.head_in_vram &&
-                      plans.rank1.drafter_vram_bytes >= exp_df1 && plans.rank1.ffn_vram_ratio >= 0.999);
-    return ok0 && ok1;
-  } catch (const std::exception&) {
-    return false;
-  }
+  return axd::plan::resolve_tp2_verified_split(mspec, hw0, hw1, po, tensor_split, dflash_tp2_active);
 }
 
-axd::plan::Tp2SplitDecision validate_tp2_fit_or_fail(const ResolvedGpuTopology& gtopo,
+axd::plan::Tp2VerifiedSplit validate_tp2_fit_or_fail(const ResolvedGpuTopology& gtopo,
                                                      const axd::model::DenseModelSpec& mspec,
-                                                     int max_ctx,
-                                                     int kv_fmt,
-                                                     int slots,
-                                                     int kv_pool_tokens,
+                                                     const axd::plan::PlanOptions& popts,
                                                      const std::vector<float>& tensor_split,
-                                                     uint64_t gpu0_extra_reserve,
-                                                     uint64_t gpu1_extra_reserve,
-                                                     bool keep_r0_full_head,
+                                                     bool dflash_tp2_active,
                                                      std::string_view cmd_label) {
-  axd::plan::Tp2SplitDecision dec{};
-  if (gtopo.devices.size() != 2 || gtopo.devices[0] == gtopo.devices[1]) return dec;
-  dec = evaluate_tp2_split_for_topology(
-      gtopo, mspec, max_ctx, kv_fmt, slots, kv_pool_tokens, tensor_split,
-      gpu0_extra_reserve, gpu1_extra_reserve, keep_r0_full_head);
-  if (!dec.fits_both_gpus) {
+  axd::plan::Tp2VerifiedSplit vs{};
+  if (gtopo.devices.size() != 2 || gtopo.devices[0] == gtopo.devices[1]) {
+    vs.decision.ratio0 = 0.5f;
+    vs.decision.fits_both_gpus = true;
+    return vs;
+  }
+  vs = evaluate_tp2_verified_split_for_topology(
+      gtopo, mspec, popts, popts.max_context, popts.max_slots, tensor_split,
+      popts.drafter_vram_bytes, dflash_tp2_active);
+  if (!vs.decision.fits_both_gpus || !vs.has_plans) {
     const auto hw0 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[0]);
     const auto hw1 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[1]);
     const double g = 1073741824.0;
-    const char* kv_lbl = (kv_fmt == 2) ? "q4_fwht" : ((kv_fmt == 1) ? "int8" : "fp16");
-    vx::fail("{}: TP=2 model + KV (ctx={}, slots={}, kv={}, split={:.0f}:{:.0f}) exceeds per-GPU free VRAM "
+    const char* kv_lbl = popts.kv_q4_fwht ? "q4_fwht" : (popts.kv_fp8_or_q8 ? "int8" : "fp16");
+    vx::fail("{}: TP=2 model + KV (ctx={}, slots={}, kv={}, split={:.1f}:{:.1f}) exceeds per-GPU VRAM budget "
              "(GPU{}: est {:.2f} GiB / free {:.2f} GiB, GPU{}: est {:.2f} GiB / free {:.2f} GiB); "
              "try --kv-q4, smaller --ctx, or --tensor-split auto",
-             cmd_label, max_ctx, slots, kv_lbl, dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
-             gtopo.devices[0], static_cast<double>(dec.est_gpu0_bytes) / g, static_cast<double>(hw0.vram_free_bytes) / g,
-             gtopo.devices[1], static_cast<double>(dec.est_gpu1_bytes) / g, static_cast<double>(hw1.vram_free_bytes) / g);
+             cmd_label, popts.max_context, popts.max_slots, kv_lbl,
+             vs.decision.ratio0 * 100.0f, (1.0f - vs.decision.ratio0) * 100.0f,
+             gtopo.devices[0], static_cast<double>(vs.decision.est_gpu0_bytes) / g, static_cast<double>(hw0.vram_free_bytes) / g,
+             gtopo.devices[1], static_cast<double>(vs.decision.est_gpu1_bytes) / g, static_cast<double>(hw1.vram_free_bytes) / g);
   }
-  return dec;
+  return vs;
 }
 
 axd::plan::SplitPlan build_and_validate_final_split_plan(const ResolvedGpuTopology& gtopo,
                                                          const axd::model::DenseModelSpec& mspec,
                                                          const axd::plan::PlanOptions& popts,
-                                                         const axd::plan::Tp2SplitDecision& tp2_dec,
-                                                         const std::vector<float>& tensor_split,
+                                                         const axd::plan::Tp2VerifiedSplit& tp2_vs,
                                                          bool dflash_tp2_active,
                                                          std::string_view cmd_label) {
-  (void)tensor_split;
   if (gtopo.devices.size() == 2 && gtopo.devices[0] != gtopo.devices[1]) {
-    const auto hw0 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[0]);
-    const auto hw1 = axd::plan::envelope_from_probe(gtopo.pr, gtopo.devices[1]);
-    // P1-4: Honor ANY verified asymmetric `tp2_dec.ratio0` even on equal-VRAM twin GPUs (no <=3% override!).
-    const bool is_asym = (std::abs(tp2_dec.ratio0 - 0.5f) > 0.01f);
-    const auto plans = axd::plan::build_tp2_rank_split_plans(
-        mspec, hw0, hw1, popts, static_cast<double>(tp2_dec.ratio0), is_asym, dflash_tp2_active);
+    const auto& plans = tp2_vs.plans;
     validate_final_split_plan_or_fail(mspec, plans.rank0, popts, cmd_label);
     axd::plan::PlanOptions po1 = popts;
     po1.drafter_vram_bytes = dflash_tp2_active ? popts.drafter_vram_bytes : 0ull;
@@ -1166,63 +1095,41 @@ int cmd_plan(int argc, char** argv) {
   int feasible_cards = 0;
   for (const auto& hw : cards) {
     axd::plan::PlanOptions card_popts = popts;
-    const int kv_fmt_plan = card_popts.kv_q4_fwht ? 2 : (card_popts.kv_fp8_or_q8 ? 1 : 0);
-    const uint64_t df_v_plan =
-        (card_popts.spec_window_m > 1 || card_popts.drafter_loaded) ? card_popts.drafter_vram_bytes : 0ull;
-    const uint64_t g0_ex_plan = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        df_v_plan, card_popts.mmproj_vram_bytes, card_popts.mmproj_post_engine_reserve_bytes, card_popts.lora_vram_bytes);
-    const uint64_t g1_ex_plan = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-        df_v_plan, /*dflash_sharded_tp2=*/false, card_popts.lora_vram_bytes);
     auto tp2_plan_share = [&](int cand_ctx) -> double {
       if (card_popts.tp_world != 2) return 0.5;
-      const auto dec = axd::plan::resolve_tp2_asymmetric_split(
-          mspec, cand_ctx, kv_fmt_plan, card_popts.max_slots,
-          hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
-          tensor_split, g0_ex_plan, g1_ex_plan, card_popts.kv_pool_tokens,
-          card_popts.tp_keep_full_head_on_rank0);
-      return static_cast<double>(dec.ratio0);
+      axd::plan::PlanOptions po = card_popts;
+      po.max_context = cand_ctx;
+      return static_cast<double>(
+          axd::plan::resolve_tp2_verified_split(mspec, hw, hw, po, tensor_split, /*dflash_sharded_tp2=*/false)
+              .decision.ratio0);
     };
     auto tp2_plan_fits = [&](int cand_ctx) -> bool {
       if (card_popts.tp_world != 2) return true;
-      const auto dec = axd::plan::resolve_tp2_asymmetric_split(
-          mspec, cand_ctx, kv_fmt_plan, card_popts.max_slots,
-          hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
-          tensor_split, g0_ex_plan, g1_ex_plan, card_popts.kv_pool_tokens,
-          card_popts.tp_keep_full_head_on_rank0);
-      if (!dec.fits_both_gpus) return false;
       axd::plan::PlanOptions po = card_popts;
       po.max_context = cand_ctx;
-      const bool is_asym = (std::abs(dec.ratio0 - 0.5f) > 0.01f);
-      try {
-        const auto plans = axd::plan::build_tp2_rank_split_plans(
-            mspec, hw, hw, po, static_cast<double>(dec.ratio0), is_asym, /*dflash_sharded_tp2=*/false);
-        return plans.rank0.attn_layers_in_vram == mspec.n_layer && plans.rank0.head_in_vram &&
-               plans.rank0.drafter_vram_bytes >= df_v_plan && plans.rank0.ffn_vram_ratio >= 0.999 &&
-               plans.rank1.attn_layers_in_vram == mspec.n_layer && plans.rank1.head_in_vram &&
-               plans.rank1.ffn_vram_ratio >= 0.999;
-      } catch (const std::exception&) {
-        return false;
-      }
+      const auto vs = axd::plan::resolve_tp2_verified_split(
+          mspec, hw, hw, po, tensor_split, /*dflash_sharded_tp2=*/false);
+      return vs.decision.fits_both_gpus && vs.has_plans;
     };
     auto build_card_plan = [&]() -> axd::plan::SplitPlan {
       if (card_popts.tp_world == 2) {
-        const auto dec = axd::plan::resolve_tp2_asymmetric_split(
-            mspec, card_popts.max_context, kv_fmt_plan, card_popts.max_slots,
-            hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
-            tensor_split, g0_ex_plan, g1_ex_plan, card_popts.kv_pool_tokens,
-            card_popts.tp_keep_full_head_on_rank0);
-        if (!dec.fits_both_gpus) {
+        const auto vs = axd::plan::resolve_tp2_verified_split(
+            mspec, hw, hw, card_popts, tensor_split, /*dflash_sharded_tp2=*/false);
+        if (!vs.decision.fits_both_gpus || !vs.has_plans) {
+          if (!tensor_split.empty()) {
+            // Re-run `build_tp2_rank_split_plans` to surface the exact per-GPU VRAM budget message if exceeded:
+            (void)axd::plan::build_tp2_rank_split_plans(
+                mspec, hw, hw, card_popts, static_cast<double>(vs.decision.ratio0),
+                /*asymmetric=*/true, /*dflash_sharded_tp2=*/false);
+          }
           const double g = 1073741824.0;
-          vx::fail("vxd plan: TP=2 split ({:.0f}:{:.0f}) at ctx={}, slots={} exceeds per-GPU VRAM "
+          vx::fail("vxd plan: TP=2 split ({:.1f}:{:.1f}) at ctx={}, slots={} exceeds per-GPU VRAM budget "
                    "(GPU0 est {:.2f} GiB, GPU1 est {:.2f} GiB vs free {:.2f} GiB/GPU)",
-                   dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
+                   vs.decision.ratio0 * 100.0f, (1.0f - vs.decision.ratio0) * 100.0f,
                    card_popts.max_context, card_popts.max_slots,
-                   dec.est_gpu0_bytes / g, dec.est_gpu1_bytes / g, hw.vram_free_bytes / g);
+                   vs.decision.est_gpu0_bytes / g, vs.decision.est_gpu1_bytes / g, hw.vram_free_bytes / g);
         }
-        const bool is_asym = (std::abs(dec.ratio0 - 0.5f) > 0.01f);
-        const auto plans = axd::plan::build_tp2_rank_split_plans(
-            mspec, hw, hw, card_popts, static_cast<double>(dec.ratio0), is_asym, /*dflash_sharded_tp2=*/false);
-        return plans.rank0;
+        return vs.plans.rank0;
       }
       return axd::plan::build_split_plan(mspec, hw, card_popts);
     };
@@ -2303,24 +2210,18 @@ int cmd_run(int argc, char** argv) {
     auto tp2_ctx_share = [&](int cand_ctx) -> double {
       if (devices.size() != 2 || devices[0] == devices[1]) return 0.5;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
-      const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-          df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-      const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-      return static_cast<double>(evaluate_tp2_split_for_topology(
-                                     gtopo, bound.spec, cand_ctx, kv_fmt, tp2_probe_slots, kv_pool_tokens, tensor_split,
-                                     g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
-                                     .ratio0);
+      return static_cast<double>(evaluate_tp2_verified_split_for_topology(
+                                     gtopo, bound.spec, popts, cand_ctx, tp2_probe_slots, tensor_split,
+                                     df_v, dflash_tp2_active)
+                                     .decision.ratio0);
     };
     auto tp2_ctx_fits = [&](int cand_ctx) -> bool {
       if (min_pf_ctx > 0 && cand_ctx < min_pf_ctx) return false;
       if (devices.size() != 2 || devices[0] == devices[1]) return true;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
-      const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-          df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-      const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-      return tp2_candidate_fits_both_ranks(
-          gtopo, bound.spec, popts, cand_ctx, kv_fmt, tp2_probe_slots, kv_pool_tokens, tensor_split,
-          df_v, g0_ex, g1_ex, dflash_tp2_active);
+      const auto vs = evaluate_tp2_verified_split_for_topology(
+          gtopo, bound.spec, popts, cand_ctx, tp2_probe_slots, tensor_split, df_v, dflash_tp2_active);
+      return vs.decision.fits_both_gpus && vs.has_plans;
     };
     max_ctx = axd::plan::recommend_auto_context_length(
         bound.spec, hw, popts, drafter_for_ctx, std::max(32768, min_pf_ctx), tp2_ctx_fits, min_pf_ctx, tp2_ctx_share);
@@ -2342,13 +2243,10 @@ int cmd_run(int argc, char** argv) {
         (use_dflash && draft_mf && cand_df_slots > 0)
             ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, cand_df_slots)
             : comp.drafter_vram_reserve;
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-    return static_cast<double>(evaluate_tp2_split_for_topology(
-                                   gtopo, bound.spec, max_ctx, kv_fmt, cand_slots, kv_pool_tokens, tensor_split,
-                                   g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
-                                   .ratio0);
+    return static_cast<double>(evaluate_tp2_verified_split_for_topology(
+                                   gtopo, bound.spec, popts, max_ctx, cand_slots, tensor_split,
+                                   df_v, dflash_tp2_active)
+                                   .decision.ratio0);
   };
   auto tp_slot_fit_check_run = [&](int cand_slots, int cand_df_slots) -> bool {
     if (devices.size() != 2 || devices[0] == devices[1]) return true;
@@ -2356,19 +2254,13 @@ int cmd_run(int argc, char** argv) {
         (use_dflash && draft_mf && cand_df_slots > 0)
             ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, cand_df_slots)
             : comp.drafter_vram_reserve;
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-    return tp2_candidate_fits_both_ranks(
-        gtopo, bound.spec, popts, max_ctx, kv_fmt, cand_slots, kv_pool_tokens, tensor_split,
-        df_v, g0_ex, g1_ex, dflash_tp2_active);
+    const auto vs = evaluate_tp2_verified_split_for_topology(
+        gtopo, bound.spec, popts, max_ctx, cand_slots, tensor_split, df_v, dflash_tp2_active);
+    return vs.decision.fits_both_gpus && vs.has_plans;
   };
   if (devices.size() == 2 && devices[0] != devices[1]) {
     const int probe_sl = std::max(1, (concurrency > 1 || max_slots_req > 0) ? req_slots_run : 1);
-    const double pr0 = tp_slot_share_run(probe_sl, eff_req_dflash_slots_run);
-    if (std::abs(pr0 - 0.5) > 0.01) {
-      popts.tp_rank_share = pr0;
-    }
+    popts.tp_rank_share = tp_slot_share_run(probe_sl, eff_req_dflash_slots_run);
   }
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts,
@@ -2384,17 +2276,12 @@ int cmd_run(int argc, char** argv) {
           : comp.drafter_vram_reserve;
   popts.max_slots = eff_slots;
   popts.drafter_vram_bytes = drafter_vram_reserve;
-  axd::plan::Tp2SplitDecision final_tp2_dec_run{};
+  axd::plan::Tp2VerifiedSplit final_tp2_vs_run{};
   if (devices.size() == 2) {
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        drafter_vram_reserve, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-        drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
-    final_tp2_dec_run = validate_tp2_fit_or_fail(gtopo, bound.spec, max_ctx, kv_fmt, eff_slots, kv_pool_tokens, tensor_split,
-                                                 g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0, "vxd run");
+    final_tp2_vs_run = validate_tp2_fit_or_fail(gtopo, bound.spec, popts, tensor_split, dflash_tp2_active, "vxd run");
   }
   const auto splan = build_and_validate_final_split_plan(
-      gtopo, bound.spec, popts, final_tp2_dec_run, tensor_split, dflash_tp2_active, "vxd run");
+      gtopo, bound.spec, popts, final_tp2_vs_run, dflash_tp2_active, "vxd run");
   std::printf("[TOPOLOGY] %s | %s\n", gtopo.sel.reason.c_str(), srv_topo.summary.c_str());
   const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
@@ -2410,6 +2297,10 @@ int cmd_run(int argc, char** argv) {
     ecfg.keep_full_head_on_rank0 = use_dflash && !dflash_tp2_active;
     ecfg.keep_full_head_if_no_p2p = use_dflash;
     if (devices.size() == 2) {
+      // P1-8: Propagate planner-verified split ratio explicitly so `tp2_engine.cu` NEVER reverts to 50:50!
+      if (devices[0] != devices[1]) {
+        ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(final_tp2_vs_run.decision.ratio0);
+      }
       ecfg.tp2_dflash_sharded = dflash_tp2_active;
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
           drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
@@ -3295,23 +3186,17 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
     auto tp2_ctx_share = [&](int cand_ctx) -> double {
       if (devices.size() != 2 || devices[0] == devices[1]) return 0.5;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
-      const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-          df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-      const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-      return static_cast<double>(evaluate_tp2_split_for_topology(
-                                     gtopo, bound.spec, cand_ctx, lp.kv_fmt, tp2_probe_slots, lp.kv_pool_tokens, lp.tensor_split,
-                                     g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
-                                     .ratio0);
+      return static_cast<double>(evaluate_tp2_verified_split_for_topology(
+                                     gtopo, bound.spec, popts, cand_ctx, tp2_probe_slots, lp.tensor_split,
+                                     df_v, dflash_tp2_active)
+                                     .decision.ratio0);
     };
     auto tp2_ctx_fits = [&](int cand_ctx) -> bool {
       if (devices.size() != 2 || devices[0] == devices[1]) return true;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
-      const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-          df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-      const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-      return tp2_candidate_fits_both_ranks(
-          gtopo, bound.spec, popts, cand_ctx, lp.kv_fmt, tp2_probe_slots, lp.kv_pool_tokens, lp.tensor_split,
-          df_v, g0_ex, g1_ex, dflash_tp2_active);
+      const auto vs = evaluate_tp2_verified_split_for_topology(
+          gtopo, bound.spec, popts, cand_ctx, tp2_probe_slots, lp.tensor_split, df_v, dflash_tp2_active);
+      return vs.decision.fits_both_gpus && vs.has_plans;
     };
     max_ctx = axd::plan::recommend_auto_context_length(
         bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits, 0, tp2_ctx_share);
@@ -3336,13 +3221,10 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
         (use_dflash && draft_mf && cand_df_slots > 0)
             ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, cand_df_slots)
             : comp.drafter_vram_reserve;
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-    return static_cast<double>(evaluate_tp2_split_for_topology(
-                                   gtopo, bound.spec, max_ctx, lp.kv_fmt, cand_slots, lp.kv_pool_tokens, lp.tensor_split,
-                                   g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
-                                   .ratio0);
+    return static_cast<double>(evaluate_tp2_verified_split_for_topology(
+                                   gtopo, bound.spec, popts, max_ctx, cand_slots, lp.tensor_split,
+                                   df_v, dflash_tp2_active)
+                                   .decision.ratio0);
   };
   auto tp_slot_fit_check_srv = [&](int cand_slots, int cand_df_slots) -> bool {
     if (devices.size() != 2 || devices[0] == devices[1]) return true;
@@ -3350,19 +3232,13 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
         (use_dflash && draft_mf && cand_df_slots > 0)
             ? axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, comp.dflash_tp_world, cand_df_slots)
             : comp.drafter_vram_reserve;
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_v, dflash_tp2_active, popts.lora_vram_bytes);
-    return tp2_candidate_fits_both_ranks(
-        gtopo, bound.spec, popts, max_ctx, lp.kv_fmt, cand_slots, lp.kv_pool_tokens, lp.tensor_split,
-        df_v, g0_ex, g1_ex, dflash_tp2_active);
+    const auto vs = evaluate_tp2_verified_split_for_topology(
+        gtopo, bound.spec, popts, max_ctx, cand_slots, lp.tensor_split, df_v, dflash_tp2_active);
+    return vs.decision.fits_both_gpus && vs.has_plans;
   };
   if (devices.size() == 2 && devices[0] != devices[1]) {
     const int probe_sl = (lp.max_slots_req > 0) ? lp.max_slots_req : 1;
-    const double pr0 = tp_slot_share_srv(probe_sl, eff_req_dflash_slots_srv);
-    if (std::abs(pr0 - 0.5) > 0.01) {
-      popts.tp_rank_share = pr0;
-    }
+    popts.tp_rank_share = tp_slot_share_srv(probe_sl, eff_req_dflash_slots_srv);
   }
   const auto srv_topo = axd::plan::build_serving_topology_plan(
       bound.spec, hw, popts, lp.max_slots_req, lp.dflash_slots_req,
@@ -3376,17 +3252,12 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
           : comp.drafter_vram_reserve;
   popts.max_slots = eff_slots;
   popts.drafter_vram_bytes = drafter_vram_reserve;
-  axd::plan::Tp2SplitDecision final_tp2_dec_srv{};
+  axd::plan::Tp2VerifiedSplit final_tp2_vs_srv{};
   if (devices.size() == 2) {
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        drafter_vram_reserve, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-        drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
-    final_tp2_dec_srv = validate_tp2_fit_or_fail(gtopo, bound.spec, max_ctx, lp.kv_fmt, eff_slots, lp.kv_pool_tokens, lp.tensor_split,
-                                                 g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0, "vxd serve");
+    final_tp2_vs_srv = validate_tp2_fit_or_fail(gtopo, bound.spec, popts, lp.tensor_split, dflash_tp2_active, "vxd serve");
   }
   const auto splan = build_and_validate_final_split_plan(
-      gtopo, bound.spec, popts, final_tp2_dec_srv, lp.tensor_split, dflash_tp2_active, "vxd serve");
+      gtopo, bound.spec, popts, final_tp2_vs_srv, dflash_tp2_active, "vxd serve");
   std::printf("[TOPOLOGY] %s | %s\n", gtopo.sel.reason.c_str(), srv_topo.summary.c_str());
   const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
@@ -3402,6 +3273,10 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
     ecfg.keep_full_head_on_rank0 = use_dflash && !dflash_tp2_active;
     ecfg.keep_full_head_if_no_p2p = use_dflash;
     if (devices.size() == 2) {
+      // P1-8: Propagate planner-verified split ratio explicitly so `tp2_engine.cu` NEVER reverts to 50:50!
+      if (devices[0] != devices[1]) {
+        ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(final_tp2_vs_srv.decision.ratio0);
+      }
       ecfg.tp2_dflash_sharded = dflash_tp2_active;
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
           drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
@@ -4057,25 +3932,17 @@ int cmd_chat(int argc, char** argv) {
     auto tp2_ctx_share = [&](int cand_ctx) -> double {
       if (devices.size() != 2 || devices[0] == devices[1]) return 0.5;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
-      const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-          df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-      const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-          df_v, comp.dflash_tp2_active, popts.lora_vram_bytes);
-      return static_cast<double>(evaluate_tp2_split_for_topology(
-                                     gtopo, bound.spec, cand_ctx, kv_fmt, 1, 0, tensor_split,
-                                     g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0)
-                                     .ratio0);
+      return static_cast<double>(evaluate_tp2_verified_split_for_topology(
+                                     gtopo, bound.spec, popts, cand_ctx, 1, tensor_split,
+                                     df_v, comp.dflash_tp2_active)
+                                     .decision.ratio0);
     };
     auto tp2_ctx_fits = [&](int cand_ctx) -> bool {
       if (devices.size() != 2 || devices[0] == devices[1]) return true;
       const uint64_t df_v = drafter_for_ctx(cand_ctx);
-      const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-          df_v, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-      const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-          df_v, comp.dflash_tp2_active, popts.lora_vram_bytes);
-      return tp2_candidate_fits_both_ranks(
-          gtopo, bound.spec, popts, cand_ctx, kv_fmt, 1, 0, tensor_split,
-          df_v, g0_ex, g1_ex, comp.dflash_tp2_active);
+      const auto vs = evaluate_tp2_verified_split_for_topology(
+          gtopo, bound.spec, popts, cand_ctx, 1, tensor_split, df_v, comp.dflash_tp2_active);
+      return vs.decision.fits_both_gpus && vs.has_plans;
     };
     max_ctx = axd::plan::recommend_auto_context_length(
         bound.spec, hw, popts, drafter_for_ctx, 32768, tp2_ctx_fits, 0, tp2_ctx_share);
@@ -4086,17 +3953,12 @@ int cmd_chat(int argc, char** argv) {
     std::printf("[CTX] Auto-selected --ctx %d on %s\n", max_ctx, hw.gpu_name.c_str());
   }
 
-  axd::plan::Tp2SplitDecision final_tp2_dec_chat{};
+  axd::plan::Tp2VerifiedSplit final_tp2_vs_chat{};
   if (devices.size() == 2) {
-    const uint64_t g0_ex = axd::plan::compute_tp2_rank0_extra_vram_bytes(
-        popts.drafter_vram_bytes, mm_budget.mandatory_vram_bytes, mm_budget.post_engine_reserve, popts.lora_vram_bytes);
-    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-        popts.drafter_vram_bytes, comp.dflash_tp2_active, popts.lora_vram_bytes);
-    final_tp2_dec_chat = validate_tp2_fit_or_fail(gtopo, bound.spec, max_ctx, kv_fmt, 1, 0, tensor_split,
-                                                  g0_ex, g1_ex, popts.tp_keep_full_head_on_rank0, "vxd chat");
+    final_tp2_vs_chat = validate_tp2_fit_or_fail(gtopo, bound.spec, popts, tensor_split, comp.dflash_tp2_active, "vxd chat");
   }
   const auto splan = build_and_validate_final_split_plan(
-      gtopo, bound.spec, popts, final_tp2_dec_chat, tensor_split, comp.dflash_tp2_active, "vxd chat");
+      gtopo, bound.spec, popts, final_tp2_vs_chat, comp.dflash_tp2_active, "vxd chat");
   std::printf("[TOPOLOGY] %s\n", gtopo.sel.reason.c_str());
 
   axd::engine::EngineConfig ecfg;
@@ -4109,6 +3971,10 @@ int cmd_chat(int argc, char** argv) {
     ecfg.keep_full_head_on_rank0 = comp.use_dflash && !comp.dflash_tp2_active;
     ecfg.keep_full_head_if_no_p2p = comp.use_dflash;
     if (devices.size() == 2) {
+      // P1-8: Propagate planner-verified split ratio explicitly so `tp2_engine.cu` NEVER reverts to 50:50!
+      if (devices[0] != devices[1]) {
+        ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(final_tp2_vs_chat.decision.ratio0);
+      }
       ecfg.tp2_dflash_sharded = comp.dflash_tp2_active;
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
           popts.drafter_vram_bytes, comp.dflash_tp2_active, popts.lora_vram_bytes);

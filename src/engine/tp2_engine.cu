@@ -1150,7 +1150,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
         split_r0 = dec.ratio0;
       }
-      if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
+      if (std::abs(split_r0 - 0.5f) > 1e-4f || !cfg.tensor_split.empty()) {
         std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
                     rk[0].dev, static_cast<double>(split_r0) * 100.0,
                     rk[1].dev, static_cast<double>(1.0f - split_r0) * 100.0,
@@ -1181,53 +1181,36 @@ struct HybridDenseEngine::Tp2Impl::State {
         if (ls.n_head_kv > 1 && (ls.n_head % ls.n_head_kv) != 0) {
           vx::fail("Tp2Impl: layer {} n_head={} must be divisible by n_head_kv={}", l, ls.n_head, ls.n_head_kv);
         }
-        const int wo_align = is_trellis128_type(lw.wo.type)
-                                 ? 128
-                                 : (lw.wo.type == static_cast<uint32_t>(vx::GgmlType::Q8_0) ? 32 : 1);
-        bool sharded_kv = false;
-        if (ls.n_head_kv >= 2) {
-          const int gqa_group = ls.n_head / ls.n_head_kv;
-          int kv_unit = 1;
-          while (kv_unit <= ls.n_head_kv && ((kv_unit * gqa_group * ls.head_dim) % wo_align) != 0) ++kv_unit;
-          if (ls.n_head_kv >= 2 * kv_unit && (ls.n_head_kv % kv_unit) == 0) {
-            int kv0 = static_cast<int>(std::lround((ls.n_head_kv * static_cast<double>(split_r0)) / kv_unit)) * kv_unit;
-            kv0 = std::clamp(kv0, kv_unit, ls.n_head_kv - kv_unit);
-            sg.kv_sharded = true;
-            sg.kv0 = kv0;
-            sg.kv1 = ls.n_head_kv - kv0;
-            sg.h0 = kv0 * gqa_group;
-            sg.h1 = ls.n_head - sg.h0;
-            sharded_kv = true;
-          }
+        const int wo_align = plan::tp2_wo_align_for_type(lw.wo.type);
+        const int ffn_unit = plan::tp2_ffn_unit_for_type(lw.ffn_down.type);
+        if (ls.n_ff < 2 * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
+          vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP=2",
+                   l, ls.n_ff, 2 * ffn_unit, ffn_unit);
         }
-        if (!sharded_kv) {
+        // P1-6: Single-source aligned head/KV/FFN split shared identically with `dense_planner.cpp`!
+        const auto hs = plan::compute_tp2_layer_head_split(
+            ls.n_head, ls.n_head_kv, ls.head_dim, ls.n_ff, wo_align, ffn_unit, static_cast<double>(split_r0));
+        if (!hs.kv_sharded) {
           int h_unit = 1;
           while (h_unit <= ls.n_head && ((h_unit * ls.head_dim) % wo_align) != 0) ++h_unit;
           if (ls.n_head < 2 * h_unit || (ls.n_head % h_unit) != 0) {
             vx::fail("Tp2Impl: layer {} n_head={} * head_dim={} cannot be split cleanly with alignment {}",
                      l, ls.n_head, ls.head_dim, wo_align);
           }
-          int h0 = static_cast<int>(std::lround((ls.n_head * static_cast<double>(split_r0)) / h_unit)) * h_unit;
-          h0 = std::clamp(h0, h_unit, ls.n_head - h_unit);
-          sg.kv_sharded = false;
-          sg.kv0 = ls.n_head_kv;
-          sg.kv1 = ls.n_head_kv;
-          sg.h0 = h0;
-          sg.h1 = ls.n_head - h0;
         }
+        sg.kv_sharded = hs.kv_sharded;
+        sg.kv0 = hs.kv0;
+        sg.kv1 = hs.kv1;
+        sg.h0 = hs.h0;
+        sg.h1 = hs.h1;
         const int q0 = sg.h0 * ls.head_dim;
         const int q1 = sg.h1 * ls.head_dim;
         if (is_trellis128_type(lw.wo.type) && ((q0 % 128) != 0 || (q1 % 128) != 0)) {
           vx::fail("Tp2Impl: layer {} q_local=({}, {}) must be multiples of 128 for VTQ/FITQ Wo sharding", l, q0, q1);
         }
-        sg.ffn_unit = is_trellis128_type(lw.ffn_down.type) ? 128 : 32;
-        if (ls.n_ff < 2 * sg.ffn_unit || (ls.n_ff % sg.ffn_unit) != 0) {
-          vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP=2",
-                   l, ls.n_ff, 2 * sg.ffn_unit, sg.ffn_unit);
-        }
-        const int tot_blks = ls.n_ff / sg.ffn_unit;
-        sg.blk0 = std::clamp(static_cast<int>(std::lround(tot_blks * static_cast<double>(split_r0))), 1, tot_blks - 1);
-        sg.blk1 = tot_blks - sg.blk0;
+        sg.ffn_unit = hs.ffn_unit;
+        sg.blk0 = hs.blk0;
+        sg.blk1 = hs.blk1;
       } else {
         if (ls.n_head < world || (ls.n_head % world) != 0) {
           vx::fail("Tp2Impl: layer {} n_head={} must be divisible by TP={}", l, ls.n_head, world);
