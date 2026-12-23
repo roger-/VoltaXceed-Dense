@@ -1098,7 +1098,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
 
     // Resolve symmetric or heterogeneous asymmetric TP=2 split ratio `split_r0` via shared `resolve_tp2_asymmetric_split`
-    // using the EXACT same per-rank extra VRAM reserves as the planner (`compute_tp2_rank0/1_extra_vram_bytes`, P1-6):
+    // using the EXACT same per-rank extra VRAM reserves and user `--vram-margin-mb` margin as the planner (R8 P1-6, R10 P1-4):
     const uint64_t lora_res =
         cfg.lora_stack ? cfg.lora_stack->estimate_vram_bytes(world, 512, &spec) : 0ull;
     const uint64_t gpu0_extra_res = plan::compute_tp2_rank0_extra_vram_bytes(
@@ -1107,6 +1107,8 @@ struct HybridDenseEngine::Tp2Impl::State {
         cfg.tp2_rank1_extra_vram_explicit
             ? cfg.tp2_rank1_extra_vram_bytes
             : plan::compute_tp2_rank1_extra_vram_bytes(plan.drafter_vram_bytes, cfg.tp2_dflash_sharded, lora_res);
+    const int64_t engine_vram_margin_b =
+        static_cast<int64_t>(plan::compute_effective_vram_margin_bytes(plan.hw, plan.opts));
     float split_r0 = 0.5f;
     if (world == 2) {
       const bool same_dev = (rk[0].dev == rk[1].dev);
@@ -1114,7 +1116,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         if (!cfg.tensor_split.empty()) {
           split_r0 = plan::resolve_tp2_asymmetric_split(
                          spec, cfg.max_context, kv_fmt, num_slots, 0, 0.0, 0, 0.0, cfg.tensor_split,
-                         gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head)
+                         gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head, engine_vram_margin_b)
                          .ratio0;
         }
       } else {
@@ -1137,18 +1139,18 @@ struct HybridDenseEngine::Tp2Impl::State {
         const auto dec = plan::resolve_tp2_asymmetric_split(
             spec, cfg.max_context, kv_fmt, num_slots, static_cast<uint64_t>(free0), bw0,
             static_cast<uint64_t>(free1), bw1, cfg.tensor_split, gpu0_extra_res, gpu1_extra_res,
-            eff_kv_pool_tokens, keep_r0_full_head);
+            eff_kv_pool_tokens, keep_r0_full_head, engine_vram_margin_b);
         if (!dec.fits_both_gpus) {
           const double g = 1073741824.0;
           const char* kv_lbl = (kv_fmt == 2) ? "q4_fwht" : ((kv_fmt == 1) ? "int8" : "fp16");
-          vx::fail("Tp2Impl: model + KV (ctx={}, slots={}, kv={}, split={:.0f}:{:.0f}) exceeds per-GPU free VRAM "
+          vx::fail("Tp2Impl: model + KV (ctx={}, slots={}, kv={}, split={:.1f}:{:.1f}) exceeds per-GPU free VRAM "
                    "(GPU{}: est {:.2f} GiB / free {:.2f} GiB, GPU{}: est {:.2f} GiB / free {:.2f} GiB); "
                    "try --kv-q4, smaller --ctx, or --tensor-split auto",
                    cfg.max_context, num_slots, kv_lbl, dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
                    rk[0].dev, static_cast<double>(dec.est_gpu0_bytes) / g, static_cast<double>(free0) / g,
                    rk[1].dev, static_cast<double>(dec.est_gpu1_bytes) / g, static_cast<double>(free1) / g);
         }
-        split_r0 = dec.ratio0;
+        split_r0 = plan::canonical_tp2_ratio0(static_cast<double>(dec.ratio0));
       }
       if (std::abs(split_r0 - 0.5f) > 1e-4f || !cfg.tensor_split.empty()) {
         std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
@@ -1454,15 +1456,10 @@ struct HybridDenseEngine::Tp2Impl::State {
     // Parallel initialization & weight upload across all `world` GPUs!
     auto vocab_shard = [&](int r, int& out_off, int& out_rows) {
       if (world == 2) {
-        int v0 = spec.n_vocab;
-        if (spec.n_vocab > 1) {
-          const int raw_v0 = static_cast<int>(std::lround(spec.n_vocab * static_cast<double>(split_r0)));
-          const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
-          v0 = (spec.n_vocab >= 16) ? std::clamp(aligned_v0, 8, spec.n_vocab - 8)
-                                    : std::clamp(raw_v0, 1, spec.n_vocab - 1);
-        }
-        out_off = (r == 0) ? 0 : v0;
-        out_rows = (r == 0) ? v0 : (spec.n_vocab - v0);
+        // R10 maintenance: share single-source 8-aligned LM-head split with `dense_planner.h`!
+        const auto vs = plan::compute_tp2_head_vocab_split(spec.n_vocab, static_cast<double>(split_r0));
+        out_off = (r == 0) ? 0 : vs.v0;
+        out_rows = (r == 0) ? vs.v0 : vs.v1;
         return;
       }
       if (spec.n_vocab < 8 * world) {

@@ -246,11 +246,10 @@ axd::plan::HardwareEnvelope select_tp_envelope(const vx::probe::Result& pr,
     // onto Rank 1's smaller VRAM envelope (Rank 0 carries Rank-0 drafter/vision/head; Rank 1 is ALWAYS
     // validated independently against `hw1` via `resolve_tp2_verified_split()` / `build_tp2_rank_split_plans()`!).
     if (verified_tp2_ratio0 > 0.0) {
-      r0 = std::clamp(verified_tp2_ratio0, 0.10, 0.90);
+      r0 = static_cast<double>(axd::plan::canonical_tp2_ratio0(verified_tp2_ratio0));
     } else if (tensor_split.size() >= 2 && tensor_split[0] > 0.0f && tensor_split[1] > 0.0f) {
-      r0 = static_cast<double>(tensor_split[0]) /
-           (static_cast<double>(tensor_split[0]) + static_cast<double>(tensor_split[1]));
-      r0 = std::clamp(r0, 0.10, 0.90);
+      r0 = static_cast<double>(axd::plan::canonical_tp2_ratio0(
+          static_cast<double>(tensor_split[0]), static_cast<double>(tensor_split[1])));
     }
     auto hw = hw0;
     hw.gddr_bw_gbs = std::min(hw0.gddr_bw_gbs, hw1.gddr_bw_gbs);

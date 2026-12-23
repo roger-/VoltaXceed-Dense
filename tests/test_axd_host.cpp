@@ -6404,6 +6404,9 @@ void test_v020_codex_r5_regressions() {
     nv.dev_a = 1; nv.dev_b = 2; nv.p2p_supported = true; nv.nvlink_active = true; nv.nvlink_lanes = 2; nv.p2p_bi_gbs = 50.0;
     // Empty `tensor_split` (`--tensor-split auto`): 2x16GB pair exceeds total usable VRAM once 1690 MiB vision reserve is applied,
     // so selection MUST reject {1, 2} and pick fitting 1x32GB (device 0, tp_world=1)!
+    // Note: bump `po.mmproj_post_engine_reserve_bytes` to 2048 MiB so even with R10 P1-3 half-percent FFN block
+    // search and R10 P1-4 real 256 MiB non-WDDM margin, the 2x16GB pair truly exceeds physical usable VRAM!
+    po.mmproj_post_engine_reserve_bytes = 2048ull << 20;
     const auto sel = axd::plan::select_optimal_gpu_topology(
         m30, devs, {nv}, po, 0, 0, true, 0, axd::plan::DrafterTopologyKind::None, false, 0, 0,
         0, /*tensor_split=*/{}, /*auto_ctx=*/false, 0);
@@ -6737,14 +6740,16 @@ void test_v020_codex_r7_regressions() {
     po.tp_keep_full_head_on_rank0 = true;
     const auto final_plans = axd::plan::build_tp2_rank_split_plans(
         q32, hw0, hw1, po, sel.tp2_rank0_share, sel.tp2_asym_split, /*dflash_sharded_tp2=*/false);
+    // With R10 P1-3 FFN-block search + P1-4 real non-WDDM 256 MiB margin, `auto` finds the closest feasible ratio
+    // to 50% (e.g. `53.5:46.5` or `55:45`) that fits BOTH ranks cleanly (and is strictly asymmetric > 50%!).
     AXD_EXPECT(sel.tp_world == 2 && sel.devices.size() == 2 && sel.devices[0] == 0 && sel.devices[1] == 1 &&
-                   sel.tp2_asym_split && std::abs(sel.tp2_rank0_share - 0.55) <= 0.015 &&
+                   sel.tp2_asym_split && sel.tp2_rank0_share > 0.51 && sel.tp2_rank0_share <= 0.60 &&
                    final_plans.asymmetric &&
                    final_plans.rank0.total_vram_used_bytes <= final_plans.rank0.usable_vram_budget &&
                    final_plans.rank0.attn_layers_in_vram == q32.n_layer && final_plans.rank0.ffn_vram_ratio >= 0.999 &&
                    final_plans.rank1.total_vram_used_bytes <= final_plans.rank1.usable_vram_budget &&
                    final_plans.rank1.attn_layers_in_vram == q32.n_layer && final_plans.rank1.ffn_vram_ratio >= 0.999,
-               "[R7 P1-2] Propagated TP2 55:45 split passes BOTH select_optimal_gpu_topology() AND final build_tp2_rank_split_plans()");
+               "[R7 P1-2] Propagated TP2 asymmetric split passes BOTH select_optimal_gpu_topology() AND final build_tp2_rank_split_plans()");
   }
 
   // [R7 WebUI HTML static markers] Verify P0-1, P0-2, P0-3, P2 markers present
@@ -6942,11 +6947,13 @@ void test_v020_codex_r8_regressions() {
     po.tp_world = 2;
     const auto plans = axd::plan::build_tp2_rank_split_plans(
         q32, v100, v100, po, sel.tp2_rank0_share, sel.tp2_asym_split, /*dflash_sharded_tp2=*/false);
-    AXD_EXPECT(sel.tp_world == 2 && sel.tp2_asym_split && std::abs(sel.tp2_rank0_share - 0.45) <= 0.015 &&
+    // With R10 P1-3 FFN-block search + P1-4 real non-WDDM 256 MiB margin, `auto` finds the most balanced feasible
+    // asymmetric ratio (`< 50%`, e.g. `45.5:54.5`..`48.5:51.5`) that fits BOTH twin 16GB V100s!
+    AXD_EXPECT(sel.tp_world == 2 && sel.tp2_asym_split && sel.tp2_rank0_share >= 0.43 && sel.tp2_rank0_share < 0.495 &&
                    plans.asymmetric &&
                    plans.rank0.total_vram_used_bytes <= plans.rank0.usable_vram_budget &&
                    plans.rank1.total_vram_used_bytes <= plans.rank1.usable_vram_budget,
-               "[R8 P1-4] Equal-VRAM twin V100-16G with 2280 MiB Rank-0 drafter applies asymmetric 45:55 TP=2 split");
+               "[R8 P1-4] Equal-VRAM twin V100-16G with 2280 MiB Rank-0 drafter applies optimal asymmetric TP=2 split");
   }
 
   // [R8 P1-5] Exact Codex R8 repro: Qwen3-32B (8 KV heads) with `--tensor-split 7,9` ->
@@ -7236,6 +7243,239 @@ void test_v020_codex_r9_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R9 Regressions (P1-2, P1-4, P1-5, P1-6, P1-7, P1-8 + WebUI markers verified)\n");
 }
 
+void test_v020_codex_r10_regressions() {
+  namespace fs = std::filesystem;
+  const fs::path r10_root = fs::temp_directory_path() / "vxd_r10_reg_tests";
+  std::error_code ec;
+  fs::remove_all(r10_root, ec);
+  fs::create_directories(r10_root, ec);
+
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+  const auto q32 = axd::model::make_preset_spec(
+      "qwen3-32b", static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+  const auto muse30 = axd::model::make_preset_spec(
+      "muse-glimmer-30b", static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+
+  // [R10 P1-1] TP=2 vision memory must NOT double-count optional auto/hybrid vision VRAM already
+  // included in `plans_out.rank0.mmproj_vram_bytes`! `auto`, `hybrid`, and `vram` modes must ALL fit!
+  {
+    const uint64_t mmproj_sz = 668669952ull;
+    for (auto vmode : {axd::vision::VisionOffloadMode::Auto,
+                       axd::vision::VisionOffloadMode::Hybrid,
+                       axd::vision::VisionOffloadMode::Vram}) {
+      const auto mb = axd::plan::estimate_vision_vram_budget(mmproj_sz, vmode, -1);
+      axd::plan::PlanOptions po;
+      po.max_context = 32768;
+      po.max_slots = 30;
+      po.kv_fp8_or_q8 = false;
+      po.kv_q4_fwht = false;
+      po.spec_window_m = 1;
+      po.drafter_vram_bytes = 0;
+      po.tp_world = 2;
+      po.mmproj_vram_bytes = mb.mandatory_vram_bytes;
+      po.mmproj_optional_vram_bytes = mb.optional_vram_bytes;
+      po.mmproj_offload_activation_bytes = mb.offload_activation_bytes;
+      po.mmproj_post_engine_reserve_bytes = mb.post_engine_reserve;
+      const auto vs = axd::plan::resolve_tp2_verified_split(muse30, v100, v100, po, {50.0f, 50.0f}, false);
+      AXD_EXPECT(vs.decision.fits_both_gpus && vs.has_plans &&
+                     vs.plans.rank0.total_vram_used_bytes <= vs.plans.rank0.usable_vram_budget,
+                 "[R10 P1-1] TP2 Muse-Glimmer-30B vision mode (auto/hybrid/vram) fits identically without double-counting");
+    }
+  }
+
+  // [R10 P1-2] Canonical single-precision ratio normalization: `52.25,47.75`, `209,191`, and `0.5225,0.4775`
+  // MUST normalize to the exact same `float`, producing identical FFN block splits and identical fit outcome
+  // across planner AND engine!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = 1280ull * 1024 * 1024;
+    po.vram_margin_mb_override = 832;
+    po.tp_world = 2;
+    const auto vs_a = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {52.25f, 47.75f}, false);
+    const auto vs_b = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {209.0f, 191.0f}, false);
+    const auto vs_c = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {0.5225f, 0.4775f}, false);
+    const auto hs_a = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(vs_a.decision.ratio0));
+    const auto hs_b = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(vs_b.decision.ratio0));
+    const auto hs_c = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(vs_c.decision.ratio0));
+    const auto eng_vec = axd::plan::make_verified_tp2_engine_tensor_split(vs_a.decision.ratio0);
+    const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 16384, 0, 3, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        v100.vram_free_bytes, v100.gddr_bw_gbs, eng_vec, po.drafter_vram_bytes, 0, 0, false, 832ll << 20);
+    const auto hs_eng = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(eng_dec.ratio0));
+    AXD_EXPECT(vs_a.decision.ratio0 == vs_b.decision.ratio0 && vs_b.decision.ratio0 == vs_c.decision.ratio0 &&
+                   vs_a.decision.fits_both_gpus == vs_b.decision.fits_both_gpus &&
+                   vs_b.decision.fits_both_gpus == vs_c.decision.fits_both_gpus &&
+                   hs_a.blk0 == hs_b.blk0 && hs_b.blk0 == hs_c.blk0 && hs_a.blk0 == hs_eng.blk0,
+               "[R10 P1-2] 52.25,47.75 / 209,191 / 0.5225,0.4775 and EngineConfig handoff yield 100% identical block splits & fit");
+  }
+
+  // [R10 P1-3] `--tensor-split auto` enumerates discrete FFN-block boundaries (not just 1% steps) and
+  // finds `47.5:52.5` (95/105 blocks) when both `47:53` and `48:52` fail!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 7;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = 576ull * 1024 * 1024;
+    po.vram_margin_mb_override = 1024;
+    po.tp_world = 2;
+    const auto vs_47 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {47.0f, 53.0f}, false);
+    const auto vs_48 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {48.0f, 52.0f}, false);
+    const auto vs_auto = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {}, false);
+    AXD_EXPECT(!vs_47.decision.fits_both_gpus && !vs_48.decision.fits_both_gpus &&
+                   vs_auto.decision.fits_both_gpus && vs_auto.has_plans &&
+                   std::abs(vs_auto.decision.ratio0 - 0.475f) < 1e-4f,
+               "[R10 P1-3] --tensor-split auto discovers half-percent FFN block boundary 47.5:52.5 when 47:53 & 48:52 fail");
+  }
+
+  // [R10 P1-4] `--vram-margin-mb 128` (< 512 MiB) MUST NOT be rejected by a fixed 512 MiB floor inside
+  // `resolve_tp2_asymmetric_split()` — both explicit `50,50` and `auto` succeed!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 4;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    po.vram_margin_mb_override = 128;
+    po.tp_world = 2;
+    const auto vs_50 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {50.0f, 50.0f}, false);
+    const auto vs_auto = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {}, false);
+    const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 16384, 0, 4, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        v100.vram_free_bytes, v100.gddr_bw_gbs, {50.0f, 50.0f}, 0, 0, 0, false, 128ll << 20);
+    AXD_EXPECT(vs_50.decision.fits_both_gpus && vs_50.has_plans &&
+                   vs_auto.decision.fits_both_gpus && vs_auto.has_plans &&
+                   eng_dec.fits_both_gpus,
+               "[R10 P1-4] --vram-margin-mb 128 succeeds for 50,50, auto, and engine resolver (no fixed 512 MiB floor)");
+  }
+
+  // [R10 P1-5] External-tokenizer FITQ `@v2` missing `tokenizer.json` MUST fail pre-commit discovery instead
+  // of silently falling back to a stale `@v1` `tokenizer.json` sitting in `dir`!
+  {
+    const fs::path p15_dir = r10_root / "p15_fitq_tok";
+    fs::create_directories(p15_dir, ec);
+    const fs::path fitq_v1 = p15_dir / "Muse-FITQ_T4.fitq";
+    const fs::path tok_v1 = p15_dir / "tokenizer.json";
+    write_min_gguf_for_test(fitq_v1, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    { std::ofstream f(tok_v1); f << "{\"version\":\"1.0\"}"; }
+    const fs::path fitq_v2_tmp = p15_dir / "Muse-FITQ_T4.fitq.vxd_dl";
+    write_min_gguf_for_test(fitq_v2_tmp, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+
+    // `@v2` map omits `tokenizer.json` even though stale `@v1` `tokenizer.json` exists in `p15_dir`:
+    bool threw_missing_tok = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(p15_dir, {{fitq_v1, fitq_v2_tmp}}, "");
+    } catch (const std::exception&) {
+      threw_missing_tok = true;
+    }
+    AXD_EXPECT(threw_missing_tok,
+               "[R10 P1-5a] FITQ @v2 missing tokenizer.json fails pre-commit discovery instead of reusing stale @v1 tokenizer.json");
+
+    // When `tokenizer.json` IS in the verified `@v2` staged map, discovery succeeds cleanly!
+    const fs::path tok_v2_tmp = p15_dir / "tokenizer.json.vxd_dl";
+    { std::ofstream f(tok_v2_tmp); f << "{\"version\":\"2.0\"}"; }
+    const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
+        p15_dir, {{fitq_v1, fitq_v2_tmp}, {tok_v1, tok_v2_tmp}}, "");
+    AXD_EXPECT(b_ok.main_path == fitq_v1 && b_ok.tokenizer_json_path == tok_v1,
+               "[R10 P1-5b] FITQ @v2 including verified tokenizer.json in staged map passes pre-commit discovery");
+  }
+
+  // [R10 P1-6] Corrupt / unsupported-version GGUF `@v2` MUST fail strict header validation in pre-commit
+  // discovery BEFORE `commit_staged_files_atomic()` can overwrite `@v1`!
+  {
+    const fs::path p16_dir = r10_root / "p16_bad_gguf";
+    fs::create_directories(p16_dir, ec);
+    const fs::path main_v1 = p16_dir / "Model-VTQ_T4.gguf";
+    write_min_gguf_for_test(main_v1, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    const std::string v1_sha = axd::cli::sha256_file_hex(main_v1);
+
+    // Case A: Corrupt / non-GGUF bytes staged as `@v2`:
+    const fs::path bad_magic_tmp = p16_dir / "Model-VTQ_T4.gguf.vxd_dl";
+    {
+      std::ofstream f(bad_magic_tmp, std::ios::binary);
+      const char junk[64] = "NOT_A_VALID_GGUF_HEADER_CORRUPT_DATA";
+      f.write(junk, sizeof(junk));
+    }
+    bool threw_bad_magic = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(p16_dir, {{main_v1, bad_magic_tmp}}, "");
+    } catch (const std::exception&) {
+      threw_bad_magic = true;
+    }
+    AXD_EXPECT(threw_bad_magic && axd::cli::sha256_file_hex(main_v1) == v1_sha,
+               "[R10 P1-6a] Corrupt GGUF @v2 fails strict pre-commit header check preserving @v1 untouched");
+
+    // Case B: Unsupported GGUF version (e.g. version=99) staged as `@v2`:
+    const fs::path bad_ver_tmp = p16_dir / "Model-VTQ_T4.v99.vxd_dl";
+    {
+      std::ofstream f(bad_ver_tmp, std::ios::binary);
+      const uint32_t magic = 0x46554747u;  // "GGUF"
+      const uint32_t ver = 99u;
+      const uint64_t zero = 0ull;
+      f.write(reinterpret_cast<const char*>(&magic), 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+    }
+    bool threw_bad_ver = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(p16_dir, {{main_v1, bad_ver_tmp}}, "");
+    } catch (const std::exception&) {
+      threw_bad_ver = true;
+    }
+    AXD_EXPECT(threw_bad_ver && axd::cli::sha256_file_hex(main_v1) == v1_sha,
+               "[R10 P1-6b] Unsupported GGUF version @v2 fails strict pre-commit header check preserving @v1 untouched");
+
+    // Case C: Split model where shard 1 is valid GGUF but shard 2 is corrupt MUST ALSO fail pre-commit!
+    const fs::path sh1_dst = p16_dir / "Split-VTQ_T4-00001-of-00002.gguf";
+    const fs::path sh2_dst = p16_dir / "Split-VTQ_T4-00002-of-00002.gguf";
+    const fs::path sh1_tmp = p16_dir / "Split-VTQ_T4-00001-of-00002.gguf.vxd_dl";
+    const fs::path sh2_tmp = p16_dir / "Split-VTQ_T4-00002-of-00002.gguf.vxd_dl";
+    write_min_gguf_for_test(sh1_tmp, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    {
+      std::ofstream f(sh2_tmp, std::ios::binary);
+      const char junk[32] = "CORRUPT_SHARD_2";
+      f.write(junk, sizeof(junk));
+    }
+    bool threw_bad_sh2 = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(p16_dir, {{sh1_dst, sh1_tmp}, {sh2_dst, sh2_tmp}}, "");
+    } catch (const std::exception&) {
+      threw_bad_sh2 = true;
+    }
+    AXD_EXPECT(threw_bad_sh2,
+               "[R10 P1-6c] Split model with corrupt shard 2 fails strict pre-commit header validation");
+  }
+
+  // [R10 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("invalidatedFbKeys") != std::string::npos &&
+                   html.find("allocateRescueChatId") != std::string::npos &&
+                   html.find("applyRedirectedRescueSave") != std::string::npos &&
+                   html.find("redirectedChatId") != std::string::npos,
+               "[R10 WebUI] HTML embeds invalidatedFbKeys, allocateRescueChatId, and redirected rescue save merge");
+  }
+
+  fs::remove_all(r10_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R10 Regressions (P1-1, P1-2, P1-3, P1-4, P1-5, P1-6 + WebUI markers verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -7265,6 +7505,7 @@ int main() {
     test_v020_codex_r7_regressions();
     test_v020_codex_r8_regressions();
     test_v020_codex_r9_regressions();
+    test_v020_codex_r10_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

@@ -2217,6 +2217,34 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
     const fs::path& dir,
     const std::vector<std::pair<fs::path, fs::path>>& logical_to_physical,
     std::string_view preferred_filter) {
+  std::unordered_map<std::string, fs::path> phys_by_logical;
+  phys_by_logical.reserve(logical_to_physical.size());
+  fs::path staged_tok_logical;
+  fs::path staged_tok_phys;
+  for (const auto& [lp, pp] : logical_to_physical) {
+    phys_by_logical[vx::platform::path_to_utf8(lp)] = pp;
+    if (to_lower_ascii(vx::platform::path_to_utf8(lp.filename())) == "tokenizer.json") {
+      std::error_code tec;
+      if (fs::is_regular_file(pp, tec)) {
+        staged_tok_logical = lp;
+        staged_tok_phys = pp;
+      }
+    }
+  }
+  auto physical_for_logical = [&](const fs::path& lp) -> fs::path {
+    const auto it = phys_by_logical.find(vx::platform::path_to_utf8(lp));
+    return (it != phys_by_logical.end()) ? it->second : lp;
+  };
+  auto require_valid_gguf_header = [&](const fs::path& lp, std::string_view role_label) {
+    const fs::path pp = physical_for_logical(lp);
+    try {
+      (void)vx::gguf::read_shard(pp, 0);
+    } catch (const std::exception& e) {
+      vx::fail("vxd pull: {} '{}' failed strict GGUF header validation before commit: {}",
+               role_label, vx::platform::path_to_utf8(lp.filename()), e.what());
+    }
+  };
+
   const auto entries = scan_gguf_entries_from_staged_map(logical_to_physical);
   const ScannedGgufEntry* main_e = pick_best_main_model(entries, 0, preferred_filter);
   if (!main_e) {
@@ -2226,8 +2254,26 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
     }
     vx::fail("No runnable MainModel GGUF found in '{}'", vx::platform::path_to_utf8(dir));
   }
+  // R10 P1-6: Enforce strict GGUF header validation (magic, supported version, valid KV/tensor header)
+  // on the selected main model AND every shard BEFORE `commit_staged_files_atomic()` can overwrite `@v1`!
+  if (main_e->shard_paths.empty()) {
+    require_valid_gguf_header(main_e->path, "main model");
+  } else {
+    for (const auto& sp : main_e->shard_paths) {
+      require_valid_gguf_header(sp, "main model shard");
+    }
+  }
+
   const ScannedGgufEntry* dr = pick_best_drafter(entries, *main_e, 0);
   const ScannedGgufEntry* vi = pick_best_vision(entries, *main_e);
+  if (dr) {
+    if (dr->shard_paths.empty()) require_valid_gguf_header(dr->path, "drafter");
+    else for (const auto& sp : dr->shard_paths) require_valid_gguf_header(sp, "drafter shard");
+  }
+  if (vi) {
+    if (vi->shard_paths.empty()) require_valid_gguf_header(vi->path, "vision mmproj");
+    else for (const auto& sp : vi->shard_paths) require_valid_gguf_header(sp, "vision mmproj shard");
+  }
 
   DiscoveredBundle b;
   b.id = main_e->base_name;
@@ -2241,19 +2287,16 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
   b.source_dir = vx::platform::path_to_utf8(dir);
   if (dr) { b.drafter_path = dr->path; b.drafter_shard_paths = dr->shard_paths; b.drafter_bytes = dr->total_bytes; }
   if (vi) { b.mmproj_path = vi->path; b.mmproj_shard_paths = vi->shard_paths; b.mmproj_bytes = vi->total_bytes; }
-  fs::path main_phys = b.main_path;
-  bool has_staged_tok_json = false;
-  for (const auto& [lp, pp] : logical_to_physical) {
-    if (lp == b.main_path) main_phys = pp;
-    if (to_lower_ascii(vx::platform::path_to_utf8(lp.filename())) == "tokenizer.json") {
-      std::error_code tec;
-      if (fs::is_regular_file(pp, tec)) has_staged_tok_json = true;
-    }
-  }
+  const fs::path main_phys = physical_for_logical(b.main_path);
+  // R10 P1-5: When the selected main model requires an external `tokenizer.json` (FITQ without embedded
+  // `tokenizer.ggml.tokens`), REQUIRE `tokenizer.json` to exist strictly in the verified `logical_to_physical`
+  // map for THIS revision — NEVER fall back to a stale `@v1` `tokenizer.json` sitting on disk!
   if (file_requires_external_tokenizer_json(b.main_path, main_phys)) {
-    std::error_code tec;
-    const fs::path tj = dir / "tokenizer.json";
-    if (has_staged_tok_json || fs::is_regular_file(tj, tec)) b.tokenizer_json_path = tj;
+    if (staged_tok_logical.empty() || staged_tok_phys.empty()) {
+      vx::fail("vxd pull: external-tokenizer model '{}' requires 'tokenizer.json' in the verified revision bundle",
+               vx::platform::path_to_utf8(b.main_path.filename()));
+    }
+    b.tokenizer_json_path = staged_tok_logical;
   }
   return b;
 }

@@ -284,6 +284,34 @@ inline constexpr int tp2_ffn_unit_for_type(uint32_t t) noexcept {
   return is_trellis128_ggml_type(t) ? 128 : 32;
 }
 
+// Canonical single-precision TP=2 split ratio normalization (R10 P1-2):
+// Ensures `52.25,47.75`, `209,191`, and `0.5225,0.4775` all normalize ONCE to the EXACT SAME `float`
+// value used across `compute_tp2_layer_head_split()`, `compute_tp2_head_vocab_split()`,
+// `resolve_tp2_asymmetric_split()`, `build_split_plan()`, `EngineConfig::tensor_split`, and `tp2_engine.cu`!
+inline float canonical_tp2_ratio0(double w0, double w1) noexcept {
+  if (!(w0 > 0.0) || !(w1 > 0.0) || !std::isfinite(w0) || !std::isfinite(w1)) return 0.5f;
+  const double raw = std::clamp(w0 / (w0 + w1), 0.10, 0.90);
+  // Quantize to 1e-6 precision BEFORE `float` conversion so equivalent weight spellings
+  // (e.g. `52.25,47.75` vs `209,191` vs `0.5225,0.4775` parsed as float32) map to the EXACT same `float`!
+  const double q = std::round(raw * 1000000.0) / 1000000.0;
+  return std::clamp(static_cast<float>(q), 0.10f, 0.90f);
+}
+
+inline float canonical_tp2_ratio0(double r0) noexcept {
+  if (!std::isfinite(r0)) return 0.5f;
+  const double clamped = std::clamp(r0, 0.10, 0.90);
+  const double q = std::round(clamped * 1000000.0) / 1000000.0;
+  return std::clamp(static_cast<float>(q), 0.10f, 0.90f);
+}
+
+// Single-source per-GPU usable VRAM margin calculation shared by `build_split_plan()`,
+// `resolve_tp2_asymmetric_split()`, `resolve_tp2_verified_split()`, and `tp2_engine.cu` (R10 P1-4).
+inline uint64_t compute_effective_vram_margin_bytes(const HardwareEnvelope& hw, const PlanOptions& opts) noexcept {
+  return (opts.vram_margin_mb_override >= 0)
+             ? (static_cast<uint64_t>(opts.vram_margin_mb_override) * 1024ull * 1024ull)
+             : (hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024));
+}
+
 struct Tp2VocabHeadSplit {
   int v0 = 0;
   int v1 = 0;
@@ -300,7 +328,7 @@ inline Tp2VocabHeadSplit compute_tp2_head_vocab_split(int n_vocab, double ratio0
     s.f1 = 1.0;
     return s;
   }
-  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  const double r0 = static_cast<double>(canonical_tp2_ratio0(ratio0));
   const int raw_v0 = static_cast<int>(std::lround(static_cast<double>(n_vocab) * r0));
   const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
   s.v0 = (n_vocab >= 16) ? std::clamp(aligned_v0, 8, n_vocab - 8) : std::clamp(raw_v0, 1, n_vocab - 1);
@@ -335,7 +363,7 @@ inline Tp2LayerHeadSplit compute_tp2_layer_head_split(int n_head,
                                                       int ffn_unit,
                                                       double ratio0) noexcept {
   Tp2LayerHeadSplit s{};
-  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  const double r0 = static_cast<double>(canonical_tp2_ratio0(ratio0));
   const int eff_wo_align = std::max(1, wo_align);
   const int eff_hd = std::max(1, head_dim);
   bool sharded_kv = false;
@@ -422,7 +450,7 @@ inline Tp2LayerHeadSplit compute_tp2_layer_head_split(int n_head,
 // Formats the planner-verified TP=2 split ratio into an explicit 2-element `EngineConfig::tensor_split`
 // vector so `tp2_engine.cu` preserves the exact planner-approved split without silently reverting to 50:50 (P1-8).
 inline std::vector<float> make_verified_tp2_engine_tensor_split(float ratio0) {
-  const float r0 = std::clamp(ratio0, 0.10f, 0.90f);
+  const float r0 = canonical_tp2_ratio0(static_cast<double>(ratio0));
   return {r0, 1.0f - r0};
 }
 
@@ -565,6 +593,8 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
 // Mirrors VoltaXceed-Dense's exact VTQ/FITQ/Q8_0 alignment, integer GQA sharding, 8-aligned LM head
 // (with optional full Rank-0 head for TP=1 DFlash sharing), exact FP16/INT8/Q4-FWHT KV cache bytes,
 // replicated norms/PLE, activation workspace, TP=2 comm buffers, and per-GPU reserves.
+// Optional `vram_margin_bytes` (`-1` = default 512 MiB) lets callers pass the exact user `--vram-margin-mb`
+// / WDDM margin without hitting a fixed 512 MiB floor (R10 P1-4).
 Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model,
                                               int max_context,
                                               int kv_fmt,
@@ -577,7 +607,8 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model
                                               uint64_t gpu0_extra_reserve = 0,
                                               uint64_t gpu1_extra_reserve = 0,
                                               int kv_pool_tokens = 0,
-                                              bool keep_r0_full_head = false);
+                                              bool keep_r0_full_head = false,
+                                              int64_t vram_margin_bytes = -1);
 
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 

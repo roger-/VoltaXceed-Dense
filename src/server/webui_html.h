@@ -567,20 +567,54 @@ function applyFallbackEntriesOverlay(byId, tombstones, markSaveFailed, orderOut)
     }
   }
 }
-// R8 P0-1/P1-1 + R9 P0-1: Replay pending `vxd_fb_*` entries for ONE chat inside an active IDB `readwrite` tx.
+function readIdbIndexObj(raw){
+  if (raw && Array.isArray(raw.ids)){
+    return {
+      key: "index",
+      ids: raw.ids.slice(),
+      tombstones: Object.assign({}, raw.tombstones || {}),
+      invalidatedFbKeys: Object.assign({}, raw.invalidatedFbKeys || {}),
+      rescuedFrom: Object.assign({}, raw.rescuedFrom || {})
+    };
+  }
+  return { key: "index", ids: [], tombstones: {}, invalidatedFbKeys: {}, rescuedFrom: {} };
+}
+function allocateRescueChatId(curIdx, origChatId){
+  const existing = curIdx.rescuedFrom && curIdx.rescuedFrom[origChatId];
+  if (existing && !curIdx.tombstones[existing]) return existing;
+  const base = "c_rec_" + origChatId;
+  if (!curIdx.tombstones[base] && !curIdx.ids.includes(base)) return base;
+  let seq = 2;
+  while (curIdx.tombstones[base + "_" + seq] || curIdx.ids.includes(base + "_" + seq)) seq++;
+  return base + "_" + seq;
+}
+function isFbEntryInvalidatedForDeletedChat(curIdx, e){
+  if (!e || !e.key) return true;
+  if (curIdx.invalidatedFbKeys && curIdx.invalidatedFbKeys[e.key]) return true;
+  try {
+    if (localStorage.getItem(e.key) === null) return true;
+  } catch {}
+  return false;
+}
+// R8 P0-1/P1-1 + R9 P0-1 + R10 P0-1/P0-2: Replay pending `vxd_fb_*` entries for ONE chat inside an active IDB `readwrite` tx.
 // - Explicit fallback `del` skips prior saves and deletes directly.
-// - If IDB already tombstoned `e.chatId` (e.g. `recordDelMirror` failed while BroadcastChannel was absent),
-//   NEVER silently drop user-saved turns! Rescue them into a non-conflicting `c_rec_<chatId>` chat in IDB
-//   (keeping `e.chatId` tombstoned) and ONLY push `e.key` to `committedKeys` AFTER the IDB put succeeds!
+// - If IDB already tombstoned `e.chatId`:
+//   * Check INSIDE the IDB tx whether `e.key` was already invalidated by the delete transaction or already removed
+//     from `localStorage` (prevents resurrecting pre-delete fallback snapshots as `"Q1 (Recovered)"`!).
+//   * Otherwise (genuine post-delete outage turn when delete mirror/BroadcastChannel couldn't reach this tab),
+//     rescue into a non-tombstoned rescue chat ID (NEVER deleting any existing tombstone on a previously deleted rescue chat!),
+//     record `rescuedIdsByOrigChat.set(e.chatId, rescueId)` so an active `saveChat()` can merge `A2`/`Q3` in the SAME tx,
+//     and push `e.key` to `committedKeys` ONLY inside `onsuccess` after IDB put succeeds!
 function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onDone, failTx){
   const committedKeys = [];
+  const rescuedIdsByOrigChat = new Map();
   const delWinsByChat = new Map();
   for (const e of entries){
     if (e.kind === "del") delWinsByChat.set(e.chatId, Math.max(delWinsByChat.get(e.chatId) || 0, e.ts || Date.now()));
   }
   const processNext = i => {
     if (i >= entries.length){
-      onDone(curIdx, committedKeys);
+      onDone(curIdx, committedKeys, rescuedIdsByOrigChat);
       return;
     }
     const e = entries[i];
@@ -598,13 +632,18 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
       return;
     }
     if (curIdx.tombstones[e.chatId]){
+      if (isFbEntryInvalidatedForDeletedChat(curIdx, e)){
+        committedKeys.push(e.key);
+        processNext(i + 1);
+        return;
+      }
       const hasSavedTurns = Array.isArray(e.rec.messages) && e.rec.messages.length > 0;
       if (!hasSavedTurns){
         committedKeys.push(e.key);
         processNext(i + 1);
         return;
       }
-      const rescueId = "c_rec_" + e.chatId;
+      const rescueId = rescuedIdsByOrigChat.get(e.chatId) || allocateRescueChatId(curIdx, e.chatId);
       const gRec = chatStore.get(rescueId);
       gRec.onerror = () => failTx(gRec.error);
       gRec.onsuccess = () => {
@@ -622,7 +661,8 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
         const pRec = chatStore.put(rescued);
         pRec.onerror = () => failTx(pRec.error);
         pRec.onsuccess = () => {
-          delete curIdx.tombstones[rescueId];
+          rescuedIdsByOrigChat.set(e.chatId, rescueId);
+          curIdx.rescuedFrom[e.chatId] = rescueId;
           curIdx.ids = [rescueId].concat(curIdx.ids.filter(id => id !== rescueId && !curIdx.tombstones[id]));
           committedKeys.push(e.key);
           processNext(i + 1);
@@ -663,15 +703,19 @@ async function reconcileFallbackWritesToIdb(){
   }
   let okCount = 0;
   let allOk = true;
-  for (const [, chatEntries] of byChat.entries()){
+  for (const [chatId, chatEntries] of byChat.entries()){
     const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
       const idxReq = metaStore.get("index");
       idxReq.onerror = () => failTx(idxReq.error);
       idxReq.onsuccess = () => {
-        const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
-          ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
-          : { key: "index", ids: [], tombstones: {} };
-        replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, chatEntries, (finalIdx, committedKeys) => {
+        const curIdx = readIdbIndexObj(idxReq.result);
+        // R10 P0-1: Re-read fallback entries INSIDE the active IDB tx so keys removed by a concurrent delete
+        // while waiting for the tx lock are NEVER rescued as stale pre-delete snapshots!
+        const liveEntries = readFallbackEntries().filter(e => e.chatId === chatId);
+        const replayList = liveEntries.length ? liveEntries : chatEntries.filter(e => {
+          try { return localStorage.getItem(e.key) !== null; } catch { return false; }
+        });
+        replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, replayList, (finalIdx, committedKeys) => {
           const putIdx = metaStore.put(finalIdx);
           putIdx.onerror = () => failTx(putIdx.error);
           putIdx.onsuccess = () => setRes(committedKeys);
@@ -733,9 +777,7 @@ function migrateLegacyChatsOnce(){
           const idxReq = metaStore.get("index");
           idxReq.onerror = () => failTx(idxReq.error);
           idxReq.onsuccess = () => {
-            const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
-              ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
-              : { key: "index", ids: [], tombstones: {} };
+            const curIdx = readIdbIndexObj(idxReq.result);
             for (const tk of Object.keys(lsIdx.tombstones || {})){
               curIdx.tombstones[tk] = Math.max(curIdx.tombstones[tk] || 0, lsIdx.tombstones[tk] || 0);
             }
@@ -875,9 +917,7 @@ async function loadChatsFromStoreAsync(){
     migReq.onerror = () => failTx(migReq.error);
     allReq.onerror = () => failTx(allReq.error);
     idxReq.onsuccess = () => {
-      if (idxReq.result && Array.isArray(idxReq.result.ids)){
-        idxVal = { ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) };
-      }
+      idxVal = readIdbIndexObj(idxReq.result);
       gotIdx = true; finish();
     };
     migReq.onsuccess = () => { migDone = Boolean(migReq.result && migReq.result.done); gotMig = true; finish(); };
@@ -1103,6 +1143,38 @@ function removeDeletedChatFromUi(chatId, opts){
   }
   return { createdBlank };
 }
+function applyRedirectedRescueSave(origChat, origCid, rec){
+  const rescueId = String(rec.id);
+  const run = activeRuns.get(origCid);
+  if (run){
+    activeRuns.delete(origCid);
+    activeRuns.set(rescueId, run);
+  }
+  if (editingState && editingState.chatId === origCid) editingState.chatId = rescueId;
+  if (chatDrafts.has(origCid)){
+    const d = chatDrafts.get(origCid);
+    chatDrafts.delete(origCid);
+    if (!chatDrafts.has(rescueId)) chatDrafts.set(rescueId, d);
+  }
+  origChat.id = rescueId;
+  origChat.title = rec.title;
+  origChat.messages = rec.messages;
+  origChat.deletedMsgIds = rec.deletedMsgIds;
+  origChat.rev = rec.rev;
+  origChat.updatedAt = rec.updatedAt;
+  origChat.persistedIds = rec.messages.map(m => m.id).filter(Boolean);
+  origChat.unsavedIds = [];
+  origChat.pendingEditDeleteIds = [];
+  origChat.saveFailed = false;
+  origChat.saveErrorMsg = "";
+  origChat._bootFromLs = false;
+  chats = chats.filter(x => x.id !== origCid && x.id !== rescueId);
+  chats.unshift(origChat);
+  if (activeChatId === origCid) activeChatId = rescueId;
+  refreshLoadBanner();
+  notifyOtherTabs(rescueId);
+  return { ok: true, rev: rec.rev, redirectedChatId: rescueId };
+}
 function applyTombstonedChat(chatId){
   removeDeletedChatFromUi(chatId);
   return { ok: false, reason: "deleted" };
@@ -1113,18 +1185,51 @@ async function saveChat(chat, opts){
   const o = opts || {};
   pendingSaveChats.add(cid);
   try {
-  // P1-1: Scope IDB fallback replay strictly to THIS `targetChatId` so an unrelated unrecoverable huge
-  // fallback chat hitting IDB quota can NEVER block saving `chat`!
-  const fbEntries = readFallbackEntries().filter(e => e.chatId === cid);
+  // P1-1 & R10 P0-1/P0-2: Scope IDB fallback replay strictly to THIS `targetChatId`, reading live fallback
+  // entries INSIDE the active IDB `readwrite` tx! If `cid` was tombstoned AND fallback turns were rescued
+  // (either by this replay or earlier into an active non-tombstoned `rescuedFrom[cid]`), merge the current
+  // `saveChat()`'s new messages (`A2` or `Q3`!) directly into `rescueId` inside the SAME IDB transaction!
   const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
     const idxReq = metaStore.get("index");
     idxReq.onerror = () => failTx(idxReq.error);
     idxReq.onsuccess = () => {
-      const idx = (idxReq.result && Array.isArray(idxReq.result.ids))
-        ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
-        : { key: "index", ids: [], tombstones: {} };
-      replayFallbackEntriesInIdbTx(chatStore, metaStore, idx, fbEntries, (idxAfterFb, committedKeys) => {
+      const idx = readIdbIndexObj(idxReq.result);
+      const fbEntries = readFallbackEntries().filter(e => e.chatId === cid);
+      replayFallbackEntriesInIdbTx(chatStore, metaStore, idx, fbEntries, (idxAfterFb, committedKeys, rescuedMap) => {
         if (idxAfterFb.tombstones[cid]){
+          const priorRescue = idxAfterFb.rescuedFrom && idxAfterFb.rescuedFrom[cid];
+          const rescueId = rescuedMap.get(cid) || ((priorRescue && !idxAfterFb.tombstones[priorRescue]) ? priorRescue : null);
+          if (rescueId){
+            const gRec = chatStore.get(rescueId);
+            gRec.onerror = () => failTx(gRec.error);
+            gRec.onsuccess = () => {
+              const storedRec = gRec.result ? serializeChatRecord(gRec.result) : null;
+              const srcChat = Object.assign({}, chat, {
+                id: rescueId,
+                title: (chat.title && !chat.title.endsWith(" (Recovered)"))
+                  ? (chat.title + " (Recovered)")
+                  : (chat.title || (storedRec && storedRec.title) || "Recovered Chat")
+              });
+              const mergedRec = computeMergedRecord(srcChat, storedRec, {
+                candidateMessages: o.candidateMessages || chat.messages,
+                ownedIds: o.ownedIds || [],
+                baseIds: null,
+                deletedMsgIds: o.deletedMsgIds || []
+              });
+              const pChat = chatStore.put(mergedRec);
+              pChat.onerror = () => failTx(pChat.error);
+              pChat.onsuccess = () => {
+                idxAfterFb.rescuedFrom[cid] = rescueId;
+                const nextIds = [rescueId];
+                for (const id of idxAfterFb.ids) if (id !== rescueId && !idxAfterFb.tombstones[id]) nextIds.push(id);
+                idxAfterFb.ids = nextIds;
+                const pIdx = metaStore.put(idxAfterFb);
+                pIdx.onerror = () => failTx(pIdx.error);
+                pIdx.onsuccess = () => setRes({ deleted: false, redirected: true, rec: mergedRec, committedKeys });
+              };
+            };
+            return;
+          }
           if (committedKeys.length){
             const pIdxDel = metaStore.put(idxAfterFb);
             pIdxDel.onerror = () => failTx(pIdxDel.error);
@@ -1159,6 +1264,7 @@ async function saveChat(chat, opts){
         removeCommittedFallbackKeys(txRes.value.committedKeys);
       }
       if (txRes.value && txRes.value.deleted) return applyTombstonedChat(cid);
+      if (txRes.value && txRes.value.redirected) return applyRedirectedRescueSave(chat, cid, txRes.value.rec);
       return applySaveSuccess(chat, txRes.value.rec);
     }
     return applySaveQuotaFailure(chat, o);
@@ -1235,34 +1341,44 @@ async function saveChat(chat, opts){
   }
 }
 function saveChats(opts){ return saveChat(activeChat(), opts); }
-async function deleteChatFromStorage(chatId){
+)HTML";
+
+    static constexpr std::string_view kPart2f = R"HTML(async function deleteChatFromStorage(chatId){
   const cid = String(chatId);
-  const ownFbKeys = readFallbackEntries().filter(e => e.chatId === cid).map(e => e.key);
   const now = Date.now();
-  // P1-1: NEVER replay pending `vxd_fb_save_*` entries during deletion! Delete directly in IDB, clean up
+  // P1-1 & R10 P0-1: NEVER replay pending `vxd_fb_save_*` entries during deletion! Delete directly in IDB,
+  // record ALL pre-existing fallback keys for `cid` in `idx.invalidatedFbKeys` INSIDE the IDB delete tx so
+  // concurrent Tab B recovery can NEVER resurrect pre-delete fallback snapshots as `"(Recovered)"`, clean up
   // THIS chat's fallback keys, and mirror the deletion tombstone to `vxd_del_mirror` + `BroadcastChannel` (P0-2).
   const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
     const idxReq = metaStore.get("index");
     idxReq.onerror = () => failTx(idxReq.error);
     idxReq.onsuccess = () => {
-      const idx = (idxReq.result && Array.isArray(idxReq.result.ids))
-        ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
-        : { key: "index", ids: [], tombstones: {} };
+      const idx = readIdbIndexObj(idxReq.result);
+      const ownFbKeys = readFallbackEntries().filter(e => e.chatId === cid).map(e => e.key);
       idx.ids = idx.ids.filter(id => id !== cid);
       idx.tombstones[cid] = now;
+      for (const fk of ownFbKeys) idx.invalidatedFbKeys[fk] = now;
+      if (idx.rescuedFrom){
+        for (const orig of Object.keys(idx.rescuedFrom)){
+          if (idx.rescuedFrom[orig] === cid) delete idx.rescuedFrom[orig];
+        }
+      }
       const cutoff = now - 30 * 86400 * 1000;
       for (const k of Object.keys(idx.tombstones)) if (idx.tombstones[k] < cutoff) delete idx.tombstones[k];
+      for (const k of Object.keys(idx.invalidatedFbKeys)) if (idx.invalidatedFbKeys[k] < cutoff) delete idx.invalidatedFbKeys[k];
       const dReq = chatStore.delete(cid);
       dReq.onerror = () => failTx(dReq.error);
       dReq.onsuccess = () => {
         const pIdx = metaStore.put(idx);
         pIdx.onerror = () => failTx(pIdx.error);
-        pIdx.onsuccess = () => setRes(true);
+        pIdx.onsuccess = () => setRes(ownFbKeys);
       };
     };
   });
   if (!txRes.useFallback){
     if (txRes.ok){
+      const ownFbKeys = Array.isArray(txRes.value) ? txRes.value : [];
       if (ownFbKeys.length) removeCommittedFallbackKeys(ownFbKeys);
       recordDelMirror(cid, now);
       notifyOtherTabs(cid, "chat_deleted", now);
@@ -1877,7 +1993,7 @@ async function ensureSelectedModelLoaded(targetId, signal){
 async function runAssistantTurn(opts){
   const o = opts || {};
   const myGen = chatGen;
-  const targetChatId = o.targetChatId || activeChatId;
+  let targetChatId = o.targetChatId || activeChatId;
   let runToken = o.runToken || null;
   let ctrl = null;
   if (runToken){
@@ -2119,6 +2235,7 @@ async function runAssistantTurn(opts){
               baseIds: liveChat.persistedIds,
               deletedMsgIds: [regenOldMsgId]
             });
+            if (saveRes && saveRes.redirectedChatId) targetChatId = saveRes.redirectedChatId;
             if (!saveRes.ok && saveRes.reason === "quota"){
               // Keep regenerated answer visible in memory with per-chat warning, without losing old stored answer!
             }
@@ -2134,11 +2251,12 @@ async function runAssistantTurn(opts){
             const pIdx = parentUserMsgId ? liveChat.messages.findIndex(m => m.id === parentUserMsgId) : -1;
             liveChat.messages.splice(pIdx >= 0 ? pIdx + 1 : liveChat.messages.length, 0, aMsg);
           }
-          await saveChat(liveChat, {
+          const saveRes = await saveChat(liveChat, {
             candidateMessages: liveChat.messages,
             ownedIds: [aMsg.id],
             baseIds: liveChat.persistedIds
           });
+          if (saveRes && saveRes.redirectedChatId) targetChatId = saveRes.redirectedChatId;
         }
       }
     } finally {
@@ -2161,8 +2279,10 @@ async function runAssistantTurn(opts){
   if (pendingSaveChats.has(activeChatId)) return;
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
+  const origPromptText = promptEl.value;
+  const origImages = pendingImages.slice();
   const targetChat = activeChat();
-  const targetChatId = targetChat.id;
+  let targetChatId = targetChat.id;
   if (activeRuns.has(targetChatId) || pendingSaveChats.has(targetChatId)) return;
   // P0-1: Claim per-chat run ownership BEFORE initial user save so concurrent Regenerate/Edit/Send cannot race!
   const ctrl = new AbortController();
@@ -2183,7 +2303,7 @@ async function runAssistantTurn(opts){
       draftMessages = targetChat.messages.slice();
     }
     if (!targetChat.title) targetChat.title = (text || "Image chat").slice(0, 34);
-    const uMsg = { id: makeMsgId(), role: "user", text, images: pendingImages.slice() };
+    const uMsg = { id: makeMsgId(), role: "user", text, images: origImages.slice() };
     draftMessages.push(uMsg);
     targetChat.messages = draftMessages;
     chatDrafts.delete(targetChatId);
@@ -2199,10 +2319,29 @@ async function runAssistantTurn(opts){
       baseIds: targetChat.persistedIds,
       deletedMsgIds: removedIds
     });
+    if (saveRes && saveRes.redirectedChatId) targetChatId = saveRes.redirectedChatId;
     renderSidebar();
     if (activeChatId === targetChatId) renderChat();
+    if (!saveRes.ok && saveRes.reason === "deleted"){
+      // R10 P0-2: Preserve user's unsent draft when a genuine deletion aborts send so typed text/images aren't wiped!
+      // Restore ONLY when the active chat after removal is a newly created blank chat (never leak deleted Chat A's
+      // prompt into an unrelated existing Chat B's composer, preserving R6 P0-2 isolation!).
+      const curAfterDel = activeChat();
+      const isBlankAfterDel = curAfterDel && (!curAfterDel.messages || !curAfterDel.messages.length) && !curAfterDel.title;
+      if (isBlankAfterDel){
+        if (!promptEl.value && origPromptText){
+          promptEl.value = origPromptText;
+          promptEl.style.height = "auto";
+          promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+        }
+        if (!pendingImages.length && origImages.length){
+          pendingImages = origImages.slice();
+          renderImageStrip();
+        }
+      }
+      return;
+    }
     if (ctrl.signal.aborted) return;
-    if (!saveRes.ok && saveRes.reason === "deleted") return;
     handedOff = true;
     return runAssistantTurn({ targetChatId, targetUserMsgId: uMsg.id, runToken });
   } finally {
@@ -2296,12 +2435,13 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string out;
-    out.reserve(kPart1.size() + kPart2.size() + kPart2e.size() + kPart2c.size() + kPart2d.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart4b.size() + kPart5.size());
+    out.reserve(kPart1.size() + kPart2.size() + kPart2e.size() + kPart2c.size() + kPart2d.size() + kPart2f.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart4b.size() + kPart5.size());
     out.append(kPart1);
     out.append(kPart2);
     out.append(kPart2e);
     out.append(kPart2c);
     out.append(kPart2d);
+    out.append(kPart2f);
     out.append(kPart2b);
     out.append(kPart3);
     out.append(kPart4);
