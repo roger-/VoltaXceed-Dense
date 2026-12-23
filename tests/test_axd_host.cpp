@@ -7310,17 +7310,18 @@ void test_v020_codex_r10_regressions() {
     const auto eng_vec = axd::plan::make_verified_tp2_engine_tensor_split(vs_a.decision.ratio0);
     const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
         q32, 16384, 0, 3, v100.vram_free_bytes, v100.gddr_bw_gbs,
-        v100.vram_free_bytes, v100.gddr_bw_gbs, eng_vec, po.drafter_vram_bytes, 0, 0, false, 832ll << 20);
+        v100.vram_free_bytes, v100.gddr_bw_gbs, eng_vec, po.drafter_vram_bytes, 0, 0, false,
+        832ll << 20, 832ll << 20, po.prefill_chunk_tokens, po.spec_window_m);
     const auto hs_eng = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(eng_dec.ratio0));
     AXD_EXPECT(vs_a.decision.ratio0 == vs_b.decision.ratio0 && vs_b.decision.ratio0 == vs_c.decision.ratio0 &&
-                   vs_a.decision.fits_both_gpus == vs_b.decision.fits_both_gpus &&
-                   vs_b.decision.fits_both_gpus == vs_c.decision.fits_both_gpus &&
+                   vs_a.decision.fits_both_gpus && vs_b.decision.fits_both_gpus && vs_c.decision.fits_both_gpus &&
+                   eng_dec.fits_both_gpus &&
                    hs_a.blk0 == hs_b.blk0 && hs_b.blk0 == hs_c.blk0 && hs_a.blk0 == hs_eng.blk0,
-               "[R10 P1-2] 52.25,47.75 / 209,191 / 0.5225,0.4775 and EngineConfig handoff yield 100% identical block splits & fit");
+               "[R10 P1-2 + R11 P1-1] 52.25,47.75 / 209,191 / 0.5225,0.4775 and EngineConfig handoff yield 100% identical block splits AND eng_dec.fits_both_gpus==true");
   }
 
   // [R10 P1-3] `--tensor-split auto` enumerates discrete FFN-block boundaries (not just 1% steps) and
-  // finds `47.5:52.5` (95/105 blocks) when both `47:53` and `48:52` fail!
+  // finds `47.5:52.5` (95/105 blocks) when both `47:53` and `48:52` fail — AND engine check agrees (`eng_dec.fits_both_gpus == true`)!
   {
     axd::plan::PlanOptions po;
     po.max_context = 8192;
@@ -7335,10 +7336,15 @@ void test_v020_codex_r10_regressions() {
     const auto vs_47 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {47.0f, 53.0f}, false);
     const auto vs_48 = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {48.0f, 52.0f}, false);
     const auto vs_auto = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {}, false);
+    const auto eng_vec = axd::plan::make_verified_tp2_engine_tensor_split(vs_auto.decision.ratio0);
+    const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 8192, 0, 7, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        v100.vram_free_bytes, v100.gddr_bw_gbs, eng_vec, po.drafter_vram_bytes, 0, 0, false,
+        1024ll << 20, 1024ll << 20, po.prefill_chunk_tokens, po.spec_window_m);
     AXD_EXPECT(!vs_47.decision.fits_both_gpus && !vs_48.decision.fits_both_gpus &&
-                   vs_auto.decision.fits_both_gpus && vs_auto.has_plans &&
+                   vs_auto.decision.fits_both_gpus && vs_auto.has_plans && eng_dec.fits_both_gpus &&
                    std::abs(vs_auto.decision.ratio0 - 0.475f) < 1e-4f,
-               "[R10 P1-3] --tensor-split auto discovers half-percent FFN block boundary 47.5:52.5 when 47:53 & 48:52 fail");
+               "[R10 P1-3 + R11 P1-1] --tensor-split auto discovers 47.5:52.5 and engine resolver agrees fits_both_gpus==true");
   }
 
   // [R10 P1-4] `--vram-margin-mb 128` (< 512 MiB) MUST NOT be rejected by a fixed 512 MiB floor inside
@@ -7476,6 +7482,151 @@ void test_v020_codex_r10_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R10 Regressions (P1-1, P1-2, P1-3, P1-4, P1-5, P1-6 + WebUI markers verified)\n");
 }
 
+void test_v020_codex_r11_regressions() {
+  namespace fs = std::filesystem;
+  const fs::path r11_root = fs::temp_directory_path() / "vxd_r11_reg_tests";
+  std::error_code ec;
+  fs::remove_all(r11_root, ec);
+  fs::create_directories(r11_root, ec);
+
+  const auto t4 = axd::plan::make_preset_card("t4-16g");
+  const auto rtx3090 = axd::plan::make_preset_card("rtx3090-24g");
+  const auto q32 = axd::model::make_preset_spec(
+      "qwen3-32b", static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+  const auto gemma31 = axd::model::make_preset_spec(
+      "gemma4-31b", static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+
+  // [R11 P1-2] Exact Codex R11 repro: Gemma4-31B on 2x T4-16G, ctx=16384, 11 slots, default drafter (1380 MiB) & margin:
+  // Exhaustive `(k + 0.5) / N` rounding-transition midpoint enumeration MUST find the valid intermediate
+  // FFN-79 / KV-7 interval (`~46.8:53.2`) AND both planner & engine check MUST agree (`fits_both_gpus == true`)!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 11;
+    po.drafter_vram_bytes = 1380ull * 1024 * 1024;
+    po.tp_world = 2;
+    const auto vs_47 = axd::plan::resolve_tp2_verified_split(gemma31, t4, t4, po, {47.0f, 53.0f}, false);
+    const auto vs_78 = axd::plan::resolve_tp2_verified_split(gemma31, t4, t4, po, {78.0f, 90.0f}, false);
+    const auto vs_79 = axd::plan::resolve_tp2_verified_split(gemma31, t4, t4, po, {79.0f, 89.0f}, false);
+    const auto vs_auto = axd::plan::resolve_tp2_verified_split(gemma31, t4, t4, po, {}, false);
+    const int kv_fmt = po.kv_q4_fwht ? 2 : (po.kv_fp8_or_q8 ? 1 : 0);
+    const int64_t m_t4 = static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(t4, po));
+    const auto eng_vec = axd::plan::make_verified_tp2_engine_tensor_split(vs_auto.decision.ratio0);
+    const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
+        gemma31, 16384, kv_fmt, 11, t4.vram_free_bytes, t4.gddr_bw_gbs, t4.vram_free_bytes, t4.gddr_bw_gbs,
+        eng_vec, po.drafter_vram_bytes, 0, 0, false, m_t4, m_t4, po.prefill_chunk_tokens, po.spec_window_m);
+    const auto hs_loc = axd::plan::compute_tp2_layer_head_split(
+        gemma31.layers[0], static_cast<double>(vs_auto.decision.ratio0));
+    AXD_EXPECT(!vs_47.decision.fits_both_gpus && !vs_78.decision.fits_both_gpus && !vs_79.decision.fits_both_gpus &&
+                   vs_auto.decision.fits_both_gpus && vs_auto.has_plans && eng_dec.fits_both_gpus &&
+                   hs_loc.blk0 == 79 && hs_loc.kv0 == 7,
+               "[R11 P1-2] Gemma4-31B 2xT4-16G ctx=16384 11-slots --tensor-split auto discovers FFN=79 / KV=7 midpoint & engine agrees");
+  }
+
+  // [R11 P1-1 & P1-3] Exact Codex R11 heterogeneous GPU repro:
+  // Rank 0 = RTX 3090 WDDM (default margin 832 MiB), Rank 1 = T4 TCC (free 15,700 MiB, default margin 256 MiB),
+  // Qwen3-32B, ctx=12288, 5 slots, FP16 KV, no drafter, 50,50 -> BOTH planner AND engine check pass with per-rank margins!
+  {
+    auto hw0 = rtx3090;
+    hw0.is_wddm = true;
+    auto hw1 = t4;
+    hw1.is_wddm = false;
+    hw1.vram_total_bytes = 16ull << 30;
+    hw1.vram_free_bytes = 15700ull * 1024 * 1024;
+    axd::plan::PlanOptions po;
+    po.max_context = 12288;
+    po.max_slots = 5;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    po.tp_world = 2;
+    const auto vs = axd::plan::resolve_tp2_verified_split(q32, hw0, hw1, po, {50.0f, 50.0f}, false);
+    const int64_t m0 = static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(hw0, po));
+    const int64_t m1 = static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(hw1, po));
+    const auto eng_vec = axd::plan::make_verified_tp2_engine_tensor_split(vs.decision.ratio0);
+    const auto eng_dec = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 12288, 0, 5, hw0.vram_free_bytes, hw0.gddr_bw_gbs, hw1.vram_free_bytes, hw1.gddr_bw_gbs,
+        eng_vec, 0, 0, 0, false, m0, m1, po.prefill_chunk_tokens, po.spec_window_m);
+    AXD_EXPECT(m0 == (832ll << 20) && m1 == (256ll << 20) &&
+                   vs.decision.fits_both_gpus && vs.has_plans && eng_dec.fits_both_gpus &&
+                   eng_dec.est_gpu0_bytes == vs.plans.rank0.total_vram_used_bytes &&
+                   eng_dec.est_gpu1_bytes == vs.plans.rank1.total_vram_used_bytes,
+               "[R11 P1-1/P1-3] Heterogeneous RTX 3090 WDDM (832 MiB) + T4 TCC (256 MiB) planner & engine agree byte-for-byte with per-rank margins");
+  }
+
+  // [R11 P1-4] Unfiltered multi-model HF pre-commit validation MUST validate EVERY model/shard in the commit set
+  // (NOT only the largest `pick_best_main_model()`!):
+  {
+    const fs::path p14_dir = r11_root / "p14_multimodel";
+    fs::create_directories(p14_dir, ec);
+    const fs::path big_t5 = p14_dir / "BigModel-VTQ_T5.gguf";
+    const fs::path small_fitq = p14_dir / "SmallModel-FITQ_T3.fitq";
+    const fs::path small_bad = p14_dir / "SmallBroken-VTQ_T3.gguf";
+    const fs::path tok_v1 = p14_dir / "tokenizer.json";
+    // Write a larger valid T5 GGUF (pad tail with 4 KiB) so `pick_best_main_model()` picks `BigModel-VTQ_T5.gguf`:
+    write_min_gguf_for_test(big_t5, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    {
+      std::ofstream pad(big_t5, std::ios::binary | std::ios::app);
+      std::string zeros(4096, '\0');
+      pad.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+    write_min_gguf_for_test(small_fitq, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    { std::ofstream tf(tok_v1); tf << "{\"version\":\"1.0\"}"; }
+
+    // Case A: `@v2` has valid BigModel-VTQ_T5.gguf + valid SmallModel-FITQ_T3.fitq, but OMITS `tokenizer.json`
+    // (stale `@v1` `tokenizer.json` exists in `p14_dir`!) -> MUST throw before commit!
+    bool threw_small_fitq_missing_tok = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(
+          p14_dir, {{big_t5, big_t5}, {small_fitq, small_fitq}}, "");
+    } catch (const std::exception&) {
+      threw_small_fitq_missing_tok = true;
+    }
+    AXD_EXPECT(threw_small_fitq_missing_tok,
+               "[R11 P1-4a] Multi-model pre-commit rejects smaller FITQ missing tokenizer.json even when larger T5 GGUF is valid");
+
+    // Case B: `@v2` has valid BigModel-VTQ_T5.gguf + corrupt SmallBroken-VTQ_T3.gguf -> MUST throw before commit!
+    {
+      std::ofstream bf(small_bad, std::ios::binary);
+      const char junk[64] = "CORRUPT_SMALL_GGUF_HEADER";
+      bf.write(junk, sizeof(junk));
+    }
+    bool threw_small_corrupt = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(
+          p14_dir, {{big_t5, big_t5}, {small_bad, small_bad}}, "");
+    } catch (const std::exception&) {
+      threw_small_corrupt = true;
+    }
+    AXD_EXPECT(threw_small_corrupt,
+               "[R11 P1-4b] Multi-model pre-commit rejects smaller corrupt GGUF even when larger T5 GGUF is valid");
+
+    // Case C: When BigModel-VTQ_T5.gguf + SmallModel-FITQ_T3.fitq + verified tokenizer.json are all present -> succeeds!
+    const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
+        p14_dir, {{big_t5, big_t5}, {small_fitq, small_fitq}, {tok_v1, tok_v1}}, "");
+    AXD_EXPECT(b_ok.main_path == big_t5,
+               "[R11 P1-4c] Multi-model pre-commit succeeds when ALL staged models and required tokenizer.json are valid");
+  }
+
+  // [R11 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("migrateChatIdInMemory") != std::string::npos &&
+                   html.find("preSendOtherChatIds") != std::string::npos &&
+                   html.find("relatedIds") != std::string::npos &&
+                   html.find("curTargetId") != std::string::npos,
+               "[R11 WebUI] HTML embeds migrateChatIdInMemory, preSendOtherChatIds, relatedIds delete invalidation, and curTargetId");
+  }
+
+  fs::remove_all(r11_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R11 Regressions (P1-1, P1-2, P1-3, P1-4 + WebUI markers verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -7506,6 +7657,7 @@ int main() {
     test_v020_codex_r8_regressions();
     test_v020_codex_r9_regressions();
     test_v020_codex_r10_regressions();
+    test_v020_codex_r11_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

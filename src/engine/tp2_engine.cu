@@ -1098,7 +1098,8 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
 
     // Resolve symmetric or heterogeneous asymmetric TP=2 split ratio `split_r0` via shared `resolve_tp2_asymmetric_split`
-    // using the EXACT same per-rank extra VRAM reserves and user `--vram-margin-mb` margin as the planner (R8 P1-6, R10 P1-4):
+    // using the EXACT same per-rank extra VRAM reserves, workspace/KV formula, and PER-RANK VRAM margins as the
+    // planner (`compute_effective_vram_margin_bytes`, R8 P1-6, R10 P1-4, R11 P1-1 & P1-3):
     const uint64_t lora_res =
         cfg.lora_stack ? cfg.lora_stack->estimate_vram_bytes(world, 512, &spec) : 0ull;
     const uint64_t gpu0_extra_res = plan::compute_tp2_rank0_extra_vram_bytes(
@@ -1107,8 +1108,12 @@ struct HybridDenseEngine::Tp2Impl::State {
         cfg.tp2_rank1_extra_vram_explicit
             ? cfg.tp2_rank1_extra_vram_bytes
             : plan::compute_tp2_rank1_extra_vram_bytes(plan.drafter_vram_bytes, cfg.tp2_dflash_sharded, lora_res);
-    const int64_t engine_vram_margin_b =
+    const int64_t margin0_b =
         static_cast<int64_t>(plan::compute_effective_vram_margin_bytes(plan.hw, plan.opts));
+    const int64_t margin1_b =
+        (cfg.tp2_rank1_vram_margin_bytes >= 0) ? cfg.tp2_rank1_vram_margin_bytes : margin0_b;
+    const int eff_prefill_chunk = std::max(1, plan.opts.prefill_chunk_tokens);
+    const int eff_spec_window = std::max(32, plan.opts.spec_window_m);
     float split_r0 = 0.5f;
     if (world == 2) {
       const bool same_dev = (rk[0].dev == rk[1].dev);
@@ -1116,12 +1121,14 @@ struct HybridDenseEngine::Tp2Impl::State {
         if (!cfg.tensor_split.empty()) {
           split_r0 = plan::resolve_tp2_asymmetric_split(
                          spec, cfg.max_context, kv_fmt, num_slots, 0, 0.0, 0, 0.0, cfg.tensor_split,
-                         gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head, engine_vram_margin_b)
+                         gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head,
+                         margin0_b, margin1_b, eff_prefill_chunk, eff_spec_window)
                          .ratio0;
         }
       } else {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         int clk0 = 0, bus0 = 0, clk1 = 0, bus1 = 0;
+        int tcc1 = -1;
         if (cudaSetDevice(rk[0].dev) == cudaSuccess) {
           (void)cudaMemGetInfo(&free0, &tot0);
           (void)cudaDeviceGetAttribute(&clk0, cudaDevAttrMemoryClockRate, rk[0].dev);
@@ -1131,15 +1138,28 @@ struct HybridDenseEngine::Tp2Impl::State {
           (void)cudaMemGetInfo(&free1, &tot1);
           (void)cudaDeviceGetAttribute(&clk1, cudaDevAttrMemoryClockRate, rk[1].dev);
           (void)cudaDeviceGetAttribute(&bus1, cudaDevAttrGlobalMemoryBusWidth, rk[1].dev);
+          (void)cudaDeviceGetAttribute(&tcc1, cudaDevAttrTccDriver, rk[1].dev);
         }
         (void)cudaGetLastError();
+
+        // If caller did not explicitly pass `tp2_rank1_vram_margin_bytes` and no `--vram-margin-mb` override
+        // was set, derive Rank 1's own WDDM vs TCC margin directly from CUDA device attribute `cudaDevAttrTccDriver`!
+        int64_t eff_margin1_b = margin1_b;
+        if (cfg.tp2_rank1_vram_margin_bytes < 0 && plan.opts.vram_margin_mb_override < 0 && tcc1 >= 0) {
+          plan::HardwareEnvelope hw1_probe = plan.hw;
+          hw1_probe.is_wddm = (tcc1 == 0);
+#if !defined(_WIN32)
+          hw1_probe.is_wddm = false;
+#endif
+          eff_margin1_b = static_cast<int64_t>(plan::compute_effective_vram_margin_bytes(hw1_probe, plan.opts));
+        }
 
         const double bw0 = (clk0 > 0 && bus0 > 0) ? (2.0 * static_cast<double>(clk0) * (static_cast<double>(bus0) / 8.0) / 1e6) : 0.0;
         const double bw1 = (clk1 > 0 && bus1 > 0) ? (2.0 * static_cast<double>(clk1) * (static_cast<double>(bus1) / 8.0) / 1e6) : 0.0;
         const auto dec = plan::resolve_tp2_asymmetric_split(
             spec, cfg.max_context, kv_fmt, num_slots, static_cast<uint64_t>(free0), bw0,
             static_cast<uint64_t>(free1), bw1, cfg.tensor_split, gpu0_extra_res, gpu1_extra_res,
-            eff_kv_pool_tokens, keep_r0_full_head, engine_vram_margin_b);
+            eff_kv_pool_tokens, keep_r0_full_head, margin0_b, eff_margin1_b, eff_prefill_chunk, eff_spec_window);
         if (!dec.fits_both_gpus) {
           const double g = 1073741824.0;
           const char* kv_lbl = (kv_fmt == 2) ? "q4_fwht" : ((kv_fmt == 1) ? "int8" : "fp16");

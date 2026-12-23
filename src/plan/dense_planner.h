@@ -590,11 +590,9 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
                                             bool dflash_sharded_tp2);
 
 // Single source of truth for heterogeneous TP=2 asymmetric sharding shared by CLI planner and `tp2_engine.cu`.
-// Mirrors VoltaXceed-Dense's exact VTQ/FITQ/Q8_0 alignment, integer GQA sharding, 8-aligned LM head
-// (with optional full Rank-0 head for TP=1 DFlash sharing), exact FP16/INT8/Q4-FWHT KV cache bytes,
-// replicated norms/PLE, activation workspace, TP=2 comm buffers, and per-GPU reserves.
-// Optional `vram_margin_bytes` (`-1` = default 512 MiB) lets callers pass the exact user `--vram-margin-mb`
-// / WDDM margin without hitting a fixed 512 MiB floor (R10 P1-4).
+// Uses the EXACT SAME aligned head/KV/FFN/LM-head splits, KV cache sizing, workspace formula, and per-rank
+// VRAM margins (`vram_margin0_bytes`, `vram_margin1_bytes`) as `build_split_plan()` so planner and CUDA engine
+// agree 100% on every split and heterogeneous GPU pair (R11 P1-1, P1-2, P1-3).
 Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model,
                                               int max_context,
                                               int kv_fmt,
@@ -608,7 +606,10 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model
                                               uint64_t gpu1_extra_reserve = 0,
                                               int kv_pool_tokens = 0,
                                               bool keep_r0_full_head = false,
-                                              int64_t vram_margin_bytes = -1);
+                                              int64_t vram_margin0_bytes = -1,
+                                              int64_t vram_margin1_bytes = -1,
+                                              int prefill_chunk_tokens = 512,
+                                              int spec_window_m = 32);
 
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 

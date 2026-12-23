@@ -509,8 +509,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                2ull * sizeof(int32_t));
   const int vocab_local =
       (tp > 1 && !opts.tp_keep_full_head_on_rank0)
-          ? (asym_tp ? std::clamp(static_cast<int>(std::lround(m.n_vocab * rank_share)), 1, std::max(1, m.n_vocab - 1))
-                     : ((m.n_vocab + tp - 1) / tp))
+          ? ((tp == 2)
+                 ? ([&]() {
+                     const auto vs = compute_tp2_head_vocab_split(m.n_vocab, tp2_r0_for_split);
+                     return (opts.tp_rank_index == 1) ? vs.v1 : vs.v0;
+                   }())
+                 : (asym_tp ? std::clamp(static_cast<int>(std::lround(m.n_vocab * rank_share)), 1, std::max(1, m.n_vocab - 1))
+                            : ((m.n_vocab + tp - 1) / tp)))
           : m.n_vocab;
   const uint64_t logits_ws_bytes =
       static_cast<uint64_t>(std::max(32, opts.spec_window_m)) * static_cast<uint64_t>(vocab_local) * sizeof(float);
@@ -1924,6 +1929,235 @@ Tp2KvLayout compute_tp2_kv_layout(const model::DenseModelSpec& m,
   return ly;
 }
 
+namespace {
+
+// R11 P1-2: Mathematically exhaustive TP=2 rounding-transition midpoint enumerator in `[0.15, 0.85]`.
+// `compute_tp2_layer_head_split()` & `compute_tp2_head_vocab_split()` change discrete integer splits ONLY at
+// half-integer `lround()` boundaries `(k + 0.5) / N` across distinct FFN-block counts, KV-head/Q-head group counts,
+// and vocab/8 bins. Evaluating one midpoint per adjacent transition interval guarantees 100% coverage of EVERY
+// feasible `(kv0, blk0)` combination (e.g. Gemma4-31B `46.8:53.2` = 79 FFN blocks + 7 KV heads)!
+std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseModelSpec& model, double target_r) {
+  constexpr double kLo = 0.15;
+  constexpr double kHi = 0.85;
+  std::vector<double> bounds;
+  bounds.reserve(512);
+  bounds.push_back(kLo);
+  bounds.push_back(kHi);
+
+  std::vector<int> seen_ff_blks;
+  std::vector<int> seen_kv_units;
+  std::vector<int> seen_h_units;
+  for (int l = 0; l < model.n_layer; ++l) {
+    const auto& ls = model.layers[static_cast<size_t>(l)];
+    const int fu = tp2_ffn_unit_for_type(ls.layer_ffn_type);
+    if (ls.n_ff >= 2 * fu && (ls.n_ff % fu) == 0) {
+      const int tb = ls.n_ff / fu;
+      if (std::find(seen_ff_blks.begin(), seen_ff_blks.end(), tb) == seen_ff_blks.end()) seen_ff_blks.push_back(tb);
+    }
+    const int wo_align = tp2_wo_align_for_type(ls.layer_attn_type);
+    const int eff_hd = std::max(1, ls.head_dim);
+    bool sharded_kv = false;
+    if (ls.n_head_kv >= 2 && ls.n_head >= ls.n_head_kv && (ls.n_head % ls.n_head_kv) == 0) {
+      const int gqa = ls.n_head / ls.n_head_kv;
+      int kv_u = 1;
+      while (kv_u <= ls.n_head_kv && ((kv_u * gqa * eff_hd) % wo_align) != 0) ++kv_u;
+      if (ls.n_head_kv >= 2 * kv_u && (ls.n_head_kv % kv_u) == 0) {
+        const int n_kv_groups = ls.n_head_kv / kv_u;
+        if (std::find(seen_kv_units.begin(), seen_kv_units.end(), n_kv_groups) == seen_kv_units.end()) {
+          seen_kv_units.push_back(n_kv_groups);
+        }
+        sharded_kv = true;
+      }
+    }
+    if (!sharded_kv && ls.n_head >= 2) {
+      int h_u = 1;
+      while (h_u <= ls.n_head && ((h_u * eff_hd) % wo_align) != 0) ++h_u;
+      const int n_h_groups = (ls.n_head >= 2 * h_u && (ls.n_head % h_u) == 0) ? (ls.n_head / h_u) : ls.n_head;
+      if (std::find(seen_h_units.begin(), seen_h_units.end(), n_h_groups) == seen_h_units.end()) {
+        seen_h_units.push_back(n_h_groups);
+      }
+    }
+  }
+  auto add_lround_boundaries = [&](int denom) {
+    if (denom < 2) return;
+    const int k_lo = std::max(0, static_cast<int>(std::floor(kLo * static_cast<double>(denom) - 0.5)));
+    const int k_hi = std::min(denom - 1, static_cast<int>(std::ceil(kHi * static_cast<double>(denom) - 0.5)));
+    for (int k = k_lo; k <= k_hi; ++k) {
+      const double t = (static_cast<double>(k) + 0.5) / static_cast<double>(denom);
+      if (t > kLo + 1e-7 && t < kHi - 1e-7) bounds.push_back(t);
+    }
+  };
+  for (int tb : seen_ff_blks) add_lround_boundaries(tb);
+  for (int nk : seen_kv_units) add_lround_boundaries(nk);
+  for (int nh : seen_h_units) add_lround_boundaries(nh);
+
+  std::sort(bounds.begin(), bounds.end());
+  std::vector<double> uniq_bounds;
+  uniq_bounds.reserve(bounds.size());
+  for (double t : bounds) {
+    if (uniq_bounds.empty() || (t - uniq_bounds.back()) > 1e-7) uniq_bounds.push_back(t);
+  }
+
+  std::vector<float> cands;
+  cands.reserve(uniq_bounds.size() + 72);
+  // Include exact integer percentages 15..85% first so clean ratios like `50.0%` or `47.5%` are preferred when tied:
+  for (int pct = 15; pct <= 85; ++pct) {
+    cands.push_back(canonical_tp2_ratio0(static_cast<double>(pct) / 100.0));
+  }
+  for (size_t i = 0; i + 1 < uniq_bounds.size(); ++i) {
+    const double mid = 0.5 * (uniq_bounds[i] + uniq_bounds[i + 1]);
+    cands.push_back(canonical_tp2_ratio0(mid));
+  }
+  std::sort(cands.begin(), cands.end());
+  cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+  std::stable_sort(cands.begin(), cands.end(), [&](float a, float b) {
+    const double da = std::abs(static_cast<double>(a) - target_r);
+    const double db = std::abs(static_cast<double>(b) - target_r);
+    if (std::abs(da - db) > 1e-7) return da < db;
+    return a < b;
+  });
+
+  // Deduplicate exact identical `(kv0, blk0)` geometry across distinct layer shapes (keeping the candidate closest
+  // to BW-optimal `target_r` for each unique integer split tuple!). Note: vocab rows only vary by ~38 KB across
+  // sub-0.1% shifts inside the same `(kv0, blk0)` interval so keeping the midpoint closest to `target_r` is exact.
+  std::vector<int> repr_layers;
+  for (int l = 0; l < model.n_layer; ++l) {
+    const auto& ls = model.layers[static_cast<size_t>(l)];
+    bool dup_shape = false;
+    for (int rl : repr_layers) {
+      const auto& rs = model.layers[static_cast<size_t>(rl)];
+      if (rs.n_head == ls.n_head && rs.n_head_kv == ls.n_head_kv && rs.head_dim == ls.head_dim &&
+          rs.n_ff == ls.n_ff && rs.layer_attn_type == ls.layer_attn_type && rs.layer_ffn_type == ls.layer_ffn_type) {
+        dup_shape = true;
+        break;
+      }
+    }
+    if (!dup_shape) repr_layers.push_back(l);
+  }
+  std::vector<std::vector<int>> seen_sigs;
+  std::vector<float> filtered;
+  seen_sigs.reserve(cands.size());
+  filtered.reserve(cands.size());
+  for (float r0_f : cands) {
+    std::vector<int> sig;
+    sig.reserve(repr_layers.size() * 2);
+    for (int rl : repr_layers) {
+      const auto hs = compute_tp2_layer_head_split(model.layers[static_cast<size_t>(rl)], static_cast<double>(r0_f));
+      sig.push_back(hs.kv0);
+      sig.push_back(hs.blk0);
+    }
+    if (std::find(seen_sigs.begin(), seen_sigs.end(), sig) == seen_sigs.end()) {
+      seen_sigs.push_back(std::move(sig));
+      filtered.push_back(r0_f);
+    }
+  }
+  return filtered;
+}
+
+// R11 P1-1: Single-source exact TP=2 per-rank VRAM calculation matching `build_split_plan()` byte-for-byte
+// (weights + exact KV cache + exact activation/logits/global-KV-scratch/TP-P2P/PLE workspace + extra reserves)!
+std::pair<uint64_t, uint64_t> compute_tp2_pair_vram_bytes(const model::DenseModelSpec& m,
+                                                          int max_context,
+                                                          int kv_fmt,
+                                                          int max_slots,
+                                                          double r0_raw,
+                                                          uint64_t gpu0_extra_reserve,
+                                                          uint64_t gpu1_extra_reserve,
+                                                          int kv_pool_tokens,
+                                                          bool keep_r0_full_head,
+                                                          int prefill_chunk_tokens,
+                                                          int spec_window_m) {
+  const int ctx = std::max(64, max_context);
+  const int slots = std::clamp(max_slots, 1, 32);
+  const int eff_kv_fmt = std::clamp(kv_fmt, 0, 2);
+  const double elem_bytes = (eff_kv_fmt == 2) ? 0.515625 : ((eff_kv_fmt == 1) ? 1.03125 : 2.0);
+  const int eff_chunk = std::max(1, prefill_chunk_tokens);
+  const int eff_spec_m = std::max(32, spec_window_m);
+  const int global_pool_tokens = (kv_pool_tokens > 0) ? std::max(ctx, kv_pool_tokens) : (ctx * slots);
+
+  const double r0 = static_cast<double>(canonical_tp2_ratio0(r0_raw));
+  uint64_t b0 = m.bytes_norms + m.bytes_ple_vram;
+  uint64_t b1 = m.bytes_norms + m.bytes_ple_vram;
+
+  // 8-aligned LM head split (Rank 0 retains full head when `keep_r0_full_head` is true):
+  const auto vs = compute_tp2_head_vocab_split(m.n_vocab, r0);
+  b0 += keep_r0_full_head ? m.bytes_head
+                          : static_cast<uint64_t>(std::llround(static_cast<double>(m.bytes_head) * vs.f0));
+  b1 += static_cast<uint64_t>(std::llround(static_cast<double>(m.bytes_head) * vs.f1));
+
+  int max_q0 = 0, max_kv0 = 0, max_ff0 = 0;
+  int max_q1 = 0, max_kv1 = 0, max_ff1 = 0;
+  bool any_attn_gate = false;
+  uint64_t glob_scratch_kv0 = 0;
+  uint64_t glob_scratch_kv1 = 0;
+
+  for (int l = 0; l < m.n_layer; ++l) {
+    const auto& ls = m.layers[static_cast<size_t>(l)];
+    const auto hs = compute_tp2_layer_head_split(ls, r0);
+    const uint64_t la = (static_cast<size_t>(l) < m.layer_attn_bytes.size()) ? m.layer_attn_bytes[static_cast<size_t>(l)] : 0ull;
+    b0 += static_cast<uint64_t>(std::llround(static_cast<double>(la) * hs.attn_f0));
+    b1 += static_cast<uint64_t>(std::llround(static_cast<double>(la) * hs.attn_f1));
+
+    const uint64_t lf = (static_cast<size_t>(l) < m.layer_ffn_bytes.size()) ? m.layer_ffn_bytes[static_cast<size_t>(l)] : 0ull;
+    b0 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * hs.ffn_f0));
+    b1 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * hs.ffn_f1));
+
+    const int kv_dim0 = hs.kv0 * ls.head_dim;
+    const int kv_dim1 = hs.kv1 * ls.head_dim;
+    max_q0 = std::max(max_q0, hs.h0 * ls.head_dim);
+    max_q1 = std::max(max_q1, hs.h1 * ls.head_dim);
+    max_kv0 = std::max(max_kv0, kv_dim0);
+    max_kv1 = std::max(max_kv1, kv_dim1);
+    max_ff0 = std::max(max_ff0, hs.ff0);
+    max_ff1 = std::max(max_ff1, hs.ff1);
+    if (ls.has_attn_gate) any_attn_gate = true;
+
+    const int swa_alloc_toks =
+        ls.is_sliding ? compute_swa_kv_alloc_tokens(ls.sliding_window, ctx, eff_chunk, eff_spec_m) : 0;
+    const uint64_t eff_tokens_total =
+        ls.is_sliding ? (static_cast<uint64_t>(swa_alloc_toks) * static_cast<uint64_t>(slots))
+                      : static_cast<uint64_t>(global_pool_tokens);
+    b0 += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens_total) * 2.0 * kv_dim0 * elem_bytes));
+    b1 += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens_total) * 2.0 * kv_dim1 * elem_bytes));
+
+    if (!ls.is_sliding) {
+      glob_scratch_kv0 += static_cast<uint64_t>(
+          std::ceil(static_cast<double>(eff_spec_m + 8) * 2.0 * kv_dim0 * elem_bytes));
+      glob_scratch_kv1 += static_cast<uint64_t>(
+          std::ceil(static_cast<double>(eff_spec_m + 8) * 2.0 * kv_dim1 * elem_bytes));
+    }
+  }
+
+  const uint64_t mb_ws = static_cast<uint64_t>(eff_chunk);
+  const uint64_t tp_p2p_ws = 64ull * 1024 * 1024;
+  const uint64_t ple_ws_bytes =
+      (m.ple_dim > 0 && m.bytes_ple_vram > 0)
+          ? (mb_ws *
+             (2ull * static_cast<uint64_t>(m.n_layer) * static_cast<uint64_t>(m.ple_dim) +
+              static_cast<uint64_t>(m.ple_dim)) * sizeof(float))
+          : 0ull;
+  auto calc_ws = [&](int mq, int mkv, int mff, int v_loc, uint64_t g_scr) -> uint64_t {
+    const int mk = std::max({m.n_embd, mq, mff});
+    const uint64_t mnb = static_cast<uint64_t>((mk + 127) / 128);
+    const uint64_t act_ws =
+        mb_ws * (4ull * static_cast<uint64_t>(m.n_embd) * sizeof(float) +
+                 static_cast<uint64_t>(any_attn_gate ? 3 : 2) * static_cast<uint64_t>(mq) * sizeof(float) +
+                 2ull * static_cast<uint64_t>(mkv) * sizeof(float) +
+                 2ull * static_cast<uint64_t>(mff) * sizeof(float) +
+                 mnb * 128ull * 2ull + 2ull * sizeof(int32_t));
+    const uint64_t logits_ws = static_cast<uint64_t>(eff_spec_m) * static_cast<uint64_t>(v_loc) * sizeof(float);
+    return std::max<uint64_t>(264ull * 1024 * 1024, act_ws + logits_ws + g_scr + 64ull * 1024 * 1024) +
+           tp_p2p_ws + ple_ws_bytes;
+  };
+  const int v_loc0 = keep_r0_full_head ? m.n_vocab : vs.v0;
+  const int v_loc1 = vs.v1;
+  b0 += calc_ws(max_q0, max_kv0, max_ff0, v_loc0, glob_scratch_kv0) + gpu0_extra_reserve;
+  b1 += calc_ws(max_q1, max_kv1, max_ff1, v_loc1, glob_scratch_kv1) + gpu1_extra_reserve;
+  return {b0, b1};
+}
+
+}  // namespace
+
 Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
                                               int max_context,
                                               int kv_fmt,
@@ -1937,70 +2171,23 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
                                               uint64_t gpu1_extra_reserve,
                                               int kv_pool_tokens,
                                               bool keep_r0_full_head,
-                                              int64_t vram_margin_bytes) {
-  const int ctx = std::max(128, max_context);
-  const int slots = std::max(1, max_slots);
-  const int eff_kv_fmt = std::clamp(kv_fmt, 0, 2);
-  const Tp2KvLayout kv_ly = compute_tp2_kv_layout(m, ctx, slots, kv_pool_tokens, 512, 32);
-
-  // Exact per-GPU VRAM estimator sharing the EXACT SAME `compute_tp2_head_vocab_split()` &
-  // `compute_tp2_layer_head_split()` as `build_split_plan()` and `tp2_engine.cu` (P1-6)!
+                                              int64_t vram_margin0_bytes,
+                                              int64_t vram_margin1_bytes,
+                                              int prefill_chunk_tokens,
+                                              int spec_window_m) {
   auto estimate_pair = [&](double r0_raw) -> std::pair<uint64_t, uint64_t> {
-    const double r0 = static_cast<double>(canonical_tp2_ratio0(r0_raw));
-    uint64_t b0 = m.bytes_norms + m.bytes_ple_vram;
-    uint64_t b1 = m.bytes_norms + m.bytes_ple_vram;
-
-    // 8-aligned LM head split (Rank 0 retains full head when `keep_r0_full_head` is true):
-    const auto vs = compute_tp2_head_vocab_split(m.n_vocab, r0);
-    b0 += keep_r0_full_head ? m.bytes_head
-                            : static_cast<uint64_t>(std::llround(static_cast<double>(m.bytes_head) * vs.f0));
-    b1 += static_cast<uint64_t>(std::llround(static_cast<double>(m.bytes_head) * vs.f1));
-
-    for (int l = 0; l < m.n_layer; ++l) {
-      const auto& ls = m.layers[static_cast<size_t>(l)];
-      const auto hs = compute_tp2_layer_head_split(ls, r0);
-      const uint64_t la = (static_cast<size_t>(l) < m.layer_attn_bytes.size()) ? m.layer_attn_bytes[static_cast<size_t>(l)] : 0ull;
-      b0 += static_cast<uint64_t>(std::llround(static_cast<double>(la) * hs.attn_f0));
-      b1 += static_cast<uint64_t>(std::llround(static_cast<double>(la) * hs.attn_f1));
-
-      const uint64_t lf = (static_cast<size_t>(l) < m.layer_ffn_bytes.size()) ? m.layer_ffn_bytes[static_cast<size_t>(l)] : 0ull;
-      b0 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * hs.ffn_f0));
-      b1 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * hs.ffn_f1));
-
-      // Exact KV cache bytes matching `tp2_engine.cu` lines 1020-1040:
-      const uint64_t kv_toks =
-          ls.is_sliding
-              ? (static_cast<uint64_t>(compute_swa_kv_alloc_tokens(ls.sliding_window, ctx, 512, 32)) *
-                 static_cast<uint64_t>(slots))
-              : static_cast<uint64_t>(kv_ly.glob_kv_cap_tokens);
-      auto kv_bytes_for_heads = [&](int n_kv_h) -> uint64_t {
-        const uint64_t dim = static_cast<uint64_t>(n_kv_h) * static_cast<uint64_t>(ls.head_dim);
-        uint64_t per_tok = 0;
-        if (eff_kv_fmt == 2) {
-          per_tok = dim / 2ull + static_cast<uint64_t>(n_kv_h) * 2ull;  // Q4-FWHT packed + fp16 head scale
-        } else if (eff_kv_fmt == 1) {
-          per_tok = dim + static_cast<uint64_t>(n_kv_h) * 2ull;         // INT8 + fp16 head scale
-        } else {
-          per_tok = dim * 2ull;                                         // FP16
-        }
-        return kv_toks * per_tok * 2ull;  // K + V
-      };
-      b0 += kv_bytes_for_heads(hs.kv0);
-      b1 += kv_bytes_for_heads(hs.kv1);
-    }
-
-    // Per-rank activation workspace + TP=2 P2P comm buffers + per-GPU reserves (drafter/vision/LoRA):
-    const uint64_t ws_and_tp = 384ull << 20;
-    b0 += ws_and_tp + gpu0_extra_reserve;
-    b1 += ws_and_tp + gpu1_extra_reserve;
-    return {b0, b1};
+    return compute_tp2_pair_vram_bytes(
+        m, max_context, kv_fmt, max_slots, r0_raw, gpu0_extra_reserve, gpu1_extra_reserve,
+        kv_pool_tokens, keep_r0_full_head, prefill_chunk_tokens, spec_window_m);
   };
 
-  // R10 P1-4: Honor explicit caller `vram_margin_bytes` (`>= 0`, e.g. `--vram-margin-mb 128`) instead of
-  // hardcoding a 512 MiB floor that rejects valid plans! Default `-1` preserves legacy 512 MiB standalone guard.
-  const uint64_t margin = (vram_margin_bytes >= 0) ? static_cast<uint64_t>(vram_margin_bytes) : (512ull << 20);
-  const uint64_t usable0 = (gpu0_free_bytes > margin) ? (gpu0_free_bytes - margin) : gpu0_free_bytes;
-  const uint64_t usable1 = (gpu1_free_bytes > margin) ? (gpu1_free_bytes - margin) : gpu1_free_bytes;
+  // R10 P1-4 + R11 P1-3: Apply exact PER-RANK margins (`margin0`, `margin1`) independently!
+  // If only `vram_margin0_bytes >= 0` is supplied (`vram_margin1_bytes < 0`), apply `margin0` to both ranks;
+  // when both are supplied (e.g. RTX 3090 WDDM 832 MiB on Rank 0 + T4 TCC 256 MiB on Rank 1), each rank uses its own!
+  const uint64_t margin0 = (vram_margin0_bytes >= 0) ? static_cast<uint64_t>(vram_margin0_bytes) : (512ull << 20);
+  const uint64_t margin1 = (vram_margin1_bytes >= 0) ? static_cast<uint64_t>(vram_margin1_bytes) : margin0;
+  const uint64_t usable0 = (gpu0_free_bytes > margin0) ? (gpu0_free_bytes - margin0) : (gpu0_free_bytes / 2);
+  const uint64_t usable1 = (gpu1_free_bytes > margin1) ? (gpu1_free_bytes - margin1) : (gpu1_free_bytes / 2);
 
   Tp2SplitDecision dec{};
   if (!user_split.empty()) {
@@ -2033,38 +2220,34 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
                               : std::clamp(r_bw, 0.15, 0.85);
 
   if (gpu0_free_bytes == 0 || gpu1_free_bytes == 0) {
-    const auto [e0, e1] = estimate_pair(target_r);
-    dec.ratio0 = static_cast<float>(target_r);
+    const float canon_t = canonical_tp2_ratio0(target_r);
+    const auto [e0, e1] = estimate_pair(static_cast<double>(canon_t));
+    dec.ratio0 = canon_t;
     dec.est_gpu0_bytes = e0;
     dec.est_gpu1_bytes = e1;
     dec.fits_both_gpus = true;
     return dec;
   }
 
-  // Search fine grid in `[0.15, 0.85]` for the ratio closest to `target_r` (BW-optimal) that fits BOTH GPUs
-  // (including weights + KV cache + workspace + extra reserves!). If none fits both, minimize peak utilization ratio.
+  // R11 P1-2: Search exhaustive `(k + 0.5) / N` rounding-transition midpoints sorted by distance from `target_r`:
+  const auto cands = enumerate_exhaustive_tp2_candidate_ratios(m, target_r);
   bool found_feasible = false;
-  double best_feas_r = target_r;
-  double best_feas_dist = 1e9;
+  float best_feas_r = canonical_tp2_ratio0(target_r);
   uint64_t best_feas_e0 = 0, best_feas_e1 = 0;
 
-  double best_fallback_r = std::clamp(r_vram, 0.15, 0.85);
+  float best_fallback_r = canonical_tp2_ratio0(std::clamp(r_vram, 0.15, 0.85));
   double best_fallback_peak = 1e9;
   uint64_t best_fb_e0 = 0, best_fb_e1 = 0;
 
-  for (int pct = 15; pct <= 85; ++pct) {
-    const double cand = static_cast<double>(pct) / 100.0;
-    const auto [e0, e1] = estimate_pair(cand);
+  for (float cand : cands) {
+    const auto [e0, e1] = estimate_pair(static_cast<double>(cand));
     const bool ok = (e0 <= usable0) && (e1 <= usable1);
-    if (ok) {
-      const double dist = std::abs(cand - target_r);
-      if (!found_feasible || dist < best_feas_dist) {
-        found_feasible = true;
-        best_feas_dist = dist;
-        best_feas_r = cand;
-        best_feas_e0 = e0;
-        best_feas_e1 = e1;
-      }
+    if (ok && !found_feasible) {
+      found_feasible = true;
+      best_feas_r = cand;
+      best_feas_e0 = e0;
+      best_feas_e1 = e1;
+      break;
     }
     const double u0 = usable0 > 0 ? (static_cast<double>(e0) / static_cast<double>(usable0)) : 1e6;
     const double u1 = usable1 > 0 ? (static_cast<double>(e1) / static_cast<double>(usable1)) : 1e6;
@@ -2078,12 +2261,12 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
   }
 
   if (found_feasible) {
-    dec.ratio0 = static_cast<float>(best_feas_r);
+    dec.ratio0 = best_feas_r;
     dec.est_gpu0_bytes = best_feas_e0;
     dec.est_gpu1_bytes = best_feas_e1;
     dec.fits_both_gpus = true;
   } else {
-    dec.ratio0 = static_cast<float>(best_fallback_r);
+    dec.ratio0 = best_fallback_r;
     dec.est_gpu0_bytes = best_fb_e0;
     dec.est_gpu1_bytes = best_fb_e1;
     dec.fits_both_gpus = false;
@@ -2148,19 +2331,22 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
   const uint64_t g0_ex = compute_tp2_rank0_extra_vram_bytes(
       exp_df0, rank0_opts.mmproj_vram_bytes, rank0_opts.mmproj_post_engine_reserve_bytes, rank0_opts.lora_vram_bytes);
   const uint64_t g1_ex = compute_tp2_rank1_extra_vram_bytes(exp_df0, dflash_sharded_tp2, rank0_opts.lora_vram_bytes);
-  const int64_t eff_margin_b = static_cast<int64_t>(std::min(
-      compute_effective_vram_margin_bytes(hw0, rank0_opts),
-      compute_effective_vram_margin_bytes(hw1, rank0_opts)));
+  // R11 P1-3: Compute PER-RANK effective VRAM margins independently (e.g. RTX 3090 WDDM 832 MiB vs T4 TCC 256 MiB)!
+  const int64_t margin0_b = static_cast<int64_t>(compute_effective_vram_margin_bytes(hw0, rank0_opts));
+  const int64_t margin1_b = static_cast<int64_t>(compute_effective_vram_margin_bytes(hw1, rank0_opts));
 
   auto evaluate_candidate = [&](float r0_f, Tp2SplitDecision& dec_out, Tp2RankSplitPlans& plans_out) -> bool {
     const float canon_r0 = canonical_tp2_ratio0(static_cast<double>(r0_f));
     const std::vector<float> split_pair = make_verified_tp2_engine_tensor_split(canon_r0);
-    // R10 P1-4: Pass real per-rank margin (NOT hardcoded 512 MiB!) and treat `build_tp2_rank_split_plans()`
-    // as the authoritative VRAM budget judge so `--vram-margin-mb 128` succeeds identically across planner & engine!
+    // R11 P1-1 & P1-3: `resolve_tp2_asymmetric_split()` now uses the EXACT SAME workspace/KV/reserve formula and
+    // per-rank margins as `build_tp2_rank_split_plans()` AND `tp2_engine.cu`! Enforce BOTH checks strictly so
+    // the planner can NEVER approve a split that `tp2_engine.cu` would reject at runtime!
     dec_out = resolve_tp2_asymmetric_split(
         model, rank0_opts.max_context, kv_fmt, slots,
         hw0.vram_free_bytes, hw0.gddr_bw_gbs, hw1.vram_free_bytes, hw1.gddr_bw_gbs,
-        split_pair, g0_ex, g1_ex, rank0_opts.kv_pool_tokens, rank0_opts.tp_keep_full_head_on_rank0, eff_margin_b);
+        split_pair, g0_ex, g1_ex, rank0_opts.kv_pool_tokens, rank0_opts.tp_keep_full_head_on_rank0,
+        margin0_b, margin1_b, rank0_opts.prefill_chunk_tokens, rank0_opts.spec_window_m);
+    if (!dec_out.fits_both_gpus) return false;
     try {
       plans_out = build_tp2_rank_split_plans(
           model, hw0, hw1, rank0_opts, static_cast<double>(canon_r0), /*asymmetric=*/true, dflash_sharded_tp2);
@@ -2217,93 +2403,10 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
                               ? 0.5
                               : std::clamp(r_bw, 0.15, 0.85);
 
-  // R10 P1-3: Enumerate ALL discrete integer FFN-block & KV-head split candidates in `[0.15, 0.85]`
-  // (plus integer percentages 15..85%), deduplicated by `(kv0, blk0)` geometry across distinct layer shapes,
-  // and sorted by ascending distance from BW-optimal `target_r` so half-percent block boundaries like `47.5:52.5`
-  // are ALWAYS discovered!
-  std::vector<float> cand_ratios;
-  cand_ratios.reserve(320);
-  for (int pct = 15; pct <= 85; ++pct) {
-    cand_ratios.push_back(canonical_tp2_ratio0(static_cast<double>(pct) / 100.0));
-  }
-  // Collect distinct `(n_ff / ffn_unit)` and `n_head_kv` denominators from model layers:
-  std::vector<int> seen_ff_blks;
-  std::vector<int> seen_kv_heads;
-  for (int l = 0; l < model.n_layer; ++l) {
-    const auto& ls = model.layers[static_cast<size_t>(l)];
-    const int fu = tp2_ffn_unit_for_type(ls.layer_ffn_type);
-    if (ls.n_ff >= 2 * fu && (ls.n_ff % fu) == 0) {
-      const int tb = ls.n_ff / fu;
-      if (std::find(seen_ff_blks.begin(), seen_ff_blks.end(), tb) == seen_ff_blks.end()) {
-        seen_ff_blks.push_back(tb);
-      }
-    }
-    if (ls.n_head_kv >= 2 &&
-        std::find(seen_kv_heads.begin(), seen_kv_heads.end(), ls.n_head_kv) == seen_kv_heads.end()) {
-      seen_kv_heads.push_back(ls.n_head_kv);
-    }
-  }
-  for (int tb : seen_ff_blks) {
-    const int b_lo = std::max(1, static_cast<int>(std::floor(0.15 * static_cast<double>(tb))));
-    const int b_hi = std::min(tb - 1, static_cast<int>(std::ceil(0.85 * static_cast<double>(tb))));
-    for (int b0 = b_lo; b0 <= b_hi; ++b0) {
-      const double r = static_cast<double>(b0) / static_cast<double>(tb);
-      if (r >= 0.15 - 1e-6 && r <= 0.85 + 1e-6) {
-        cand_ratios.push_back(canonical_tp2_ratio0(static_cast<double>(b0), static_cast<double>(tb - b0)));
-      }
-    }
-  }
-  for (int kvh : seen_kv_heads) {
-    for (int k0 = 1; k0 < kvh; ++k0) {
-      const double r = static_cast<double>(k0) / static_cast<double>(kvh);
-      if (r >= 0.15 - 1e-6 && r <= 0.85 + 1e-6) {
-        cand_ratios.push_back(canonical_tp2_ratio0(static_cast<double>(k0), static_cast<double>(kvh - k0)));
-      }
-    }
-  }
-  std::sort(cand_ratios.begin(), cand_ratios.end());
-  cand_ratios.erase(std::unique(cand_ratios.begin(), cand_ratios.end()), cand_ratios.end());
-  std::stable_sort(cand_ratios.begin(), cand_ratios.end(), [&](float a, float b) {
-    const double da = std::abs(static_cast<double>(a) - target_r);
-    const double db = std::abs(static_cast<double>(b) - target_r);
-    if (std::abs(da - db) > 1e-7) return da < db;
-    return a < b;
-  });
-
-  // Deduplicate exact identical `(kv0, blk0)` across unique layer shapes (still keeping the candidate closest to
-  // `target_r` for each distinct integer geometry!):
-  std::vector<int> repr_layers;
-  for (int l = 0; l < model.n_layer; ++l) {
-    const auto& ls = model.layers[static_cast<size_t>(l)];
-    bool dup_shape = false;
-    for (int rl : repr_layers) {
-      const auto& rs = model.layers[static_cast<size_t>(rl)];
-      if (rs.n_head == ls.n_head && rs.n_head_kv == ls.n_head_kv && rs.head_dim == ls.head_dim &&
-          rs.n_ff == ls.n_ff && rs.layer_attn_type == ls.layer_attn_type && rs.layer_ffn_type == ls.layer_ffn_type) {
-        dup_shape = true;
-        break;
-      }
-    }
-    if (!dup_shape) repr_layers.push_back(l);
-  }
-  auto geom_sig = [&](float r0_f) -> std::vector<int> {
-    std::vector<int> sig;
-    sig.reserve(repr_layers.size() * 2 + 1);
-    sig.push_back(compute_tp2_head_vocab_split(model.n_vocab, static_cast<double>(r0_f)).v0);
-    for (int rl : repr_layers) {
-      const auto hs = compute_tp2_layer_head_split(model.layers[static_cast<size_t>(rl)], static_cast<double>(r0_f));
-      sig.push_back(hs.kv0);
-      sig.push_back(hs.blk0);
-    }
-    return sig;
-  };
-  std::vector<std::vector<int>> tried_sigs;
-  tried_sigs.reserve(cand_ratios.size());
-
+  // R11 P1-2: Evaluate EVERY unique `(kv0, blk0)` rounding-transition interval midpoint in `[0.15, 0.85]`,
+  // ordered by ascending distance from BW-optimal `target_r`:
+  const auto cand_ratios = enumerate_exhaustive_tp2_candidate_ratios(model, target_r);
   for (float cand : cand_ratios) {
-    auto sig = geom_sig(cand);
-    if (std::find(tried_sigs.begin(), tried_sigs.end(), sig) != tried_sigs.end()) continue;
-    tried_sigs.push_back(std::move(sig));
     Tp2SplitDecision dec_c{};
     Tp2RankSplitPlans plans_c{};
     if (evaluate_candidate(cand, dec_c, plans_c)) {
@@ -2319,7 +2422,8 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
   out.decision = resolve_tp2_asymmetric_split(
       model, rank0_opts.max_context, kv_fmt, slots,
       hw0.vram_free_bytes, hw0.gddr_bw_gbs, hw1.vram_free_bytes, hw1.gddr_bw_gbs,
-      {}, g0_ex, g1_ex, rank0_opts.kv_pool_tokens, rank0_opts.tp_keep_full_head_on_rank0, eff_margin_b);
+      {}, g0_ex, g1_ex, rank0_opts.kv_pool_tokens, rank0_opts.tp_keep_full_head_on_rank0,
+      margin0_b, margin1_b, rank0_opts.prefill_chunk_tokens, rank0_opts.spec_window_m);
   out.decision.fits_both_gpus = false;
   out.has_plans = false;
   return out;

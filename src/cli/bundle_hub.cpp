@@ -2245,7 +2245,22 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
     }
   };
 
-  const auto entries = scan_gguf_entries_from_staged_map(logical_to_physical);
+  // R10 P1-6 + R11 P1-4: Validate EVERY staged/retained model & shard file in `logical_to_physical` BEFORE
+  // `commit_staged_files_atomic()` can overwrite `@v1` (NOT just `pick_best_main_model()`!), so an unfiltered
+  // multi-model pull can NEVER commit a corrupt smaller GGUF/FITQ or an external-tokenizer FITQ missing
+  // `tokenizer.json` for THIS revision!
+  for (const auto& [lp, pp] : logical_to_physical) {
+    const std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(lp.filename()));
+    if (!is_supported_model_ext(fn_low)) continue;
+    require_valid_gguf_header(lp, "staged model");
+  }
+
+  std::vector<DuplicateSplitGroupInfo> dup_groups;
+  const auto entries = scan_gguf_entries_from_staged_map(logical_to_physical, &dup_groups);
+  if (!dup_groups.empty()) {
+    vx::fail("vxd pull: duplicate split shard index {:05d} in staged bundle '{}'",
+             dup_groups[0].dup_shard_no, dup_groups[0].base_stem);
+  }
   const ScannedGgufEntry* main_e = pick_best_main_model(entries, 0, preferred_filter);
   if (!main_e) {
     if (!preferred_filter.empty()) {
@@ -2254,26 +2269,23 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
     }
     vx::fail("No runnable MainModel GGUF found in '{}'", vx::platform::path_to_utf8(dir));
   }
-  // R10 P1-6: Enforce strict GGUF header validation (magic, supported version, valid KV/tensor header)
-  // on the selected main model AND every shard BEFORE `commit_staged_files_atomic()` can overwrite `@v1`!
-  if (main_e->shard_paths.empty()) {
-    require_valid_gguf_header(main_e->path, "main model");
-  } else {
-    for (const auto& sp : main_e->shard_paths) {
-      require_valid_gguf_header(sp, "main model shard");
+
+  // R10 P1-5 + R11 P1-4: Enforce that EVERY MainModel entry in the commit set requiring an external
+  // `tokenizer.json` (e.g. a smaller FITQ quantization alongside a larger GGUF) has `tokenizer.json`
+  // strictly present in `logical_to_physical` for THIS revision — NEVER reusing stale `@v1` `tokenizer.json`!
+  for (const auto& e : entries) {
+    if (e.role != GgufRole::MainModel) continue;
+    const fs::path ep = physical_for_logical(e.path);
+    if (file_requires_external_tokenizer_json(e.path, ep)) {
+      if (staged_tok_logical.empty() || staged_tok_phys.empty()) {
+        vx::fail("vxd pull: external-tokenizer model '{}' requires 'tokenizer.json' in the verified revision bundle",
+                 vx::platform::path_to_utf8(e.path.filename()));
+      }
     }
   }
 
   const ScannedGgufEntry* dr = pick_best_drafter(entries, *main_e, 0);
   const ScannedGgufEntry* vi = pick_best_vision(entries, *main_e);
-  if (dr) {
-    if (dr->shard_paths.empty()) require_valid_gguf_header(dr->path, "drafter");
-    else for (const auto& sp : dr->shard_paths) require_valid_gguf_header(sp, "drafter shard");
-  }
-  if (vi) {
-    if (vi->shard_paths.empty()) require_valid_gguf_header(vi->path, "vision mmproj");
-    else for (const auto& sp : vi->shard_paths) require_valid_gguf_header(sp, "vision mmproj shard");
-  }
 
   DiscoveredBundle b;
   b.id = main_e->base_name;
@@ -2288,14 +2300,7 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
   if (dr) { b.drafter_path = dr->path; b.drafter_shard_paths = dr->shard_paths; b.drafter_bytes = dr->total_bytes; }
   if (vi) { b.mmproj_path = vi->path; b.mmproj_shard_paths = vi->shard_paths; b.mmproj_bytes = vi->total_bytes; }
   const fs::path main_phys = physical_for_logical(b.main_path);
-  // R10 P1-5: When the selected main model requires an external `tokenizer.json` (FITQ without embedded
-  // `tokenizer.ggml.tokens`), REQUIRE `tokenizer.json` to exist strictly in the verified `logical_to_physical`
-  // map for THIS revision — NEVER fall back to a stale `@v1` `tokenizer.json` sitting on disk!
   if (file_requires_external_tokenizer_json(b.main_path, main_phys)) {
-    if (staged_tok_logical.empty() || staged_tok_phys.empty()) {
-      vx::fail("vxd pull: external-tokenizer model '{}' requires 'tokenizer.json' in the verified revision bundle",
-               vx::platform::path_to_utf8(b.main_path.filename()));
-    }
     b.tokenizer_json_path = staged_tok_logical;
   }
   return b;
