@@ -261,28 +261,35 @@ inline uint64_t compute_tp2_rank1_extra_vram_bytes(uint64_t drafter_vram_bytes,
   return (dflash_sharded_tp2 ? drafter_vram_bytes : 0ull) + lora_vram_bytes;
 }
 
+// Single-source context candidate ladder shared across GPU candidate selection AND final `--ctx auto`
+// recommendation (descending tiers from `upper` down to `128`, clamped to `[max(128, min_required_ctx), upper]`, P1-6).
+std::vector<int> build_auto_ctx_probe_ladder(int max_ctx_cap, int ctx_train, int min_required_ctx = 0);
+
 // Automatically picks the optimal 1-GPU, 2-GPU, or 4-GPU subset from visible/candidate GPUs
 // based on model VRAM fit, symmetric/asymmetric `--tensor-split` VRAM capacity, and P2P/NVLink topology.
 // Optional `required_tp_world` (`0` = auto, `2` or `4` = constrained by explicit `--tensor-split` count),
 // `tensor_split` (actual weights used for per-rank asymmetric TP=2 VRAM fit scoring during selection),
-// `auto_ctx` (when true, evaluates feasible smaller contexts down to `max(512, min_required_ctx)`),
-// and `min_required_ctx` (minimum context length required by `--prefill-only`).
-TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
-                                              const std::vector<GpuCandidate>& gpus,
-                                              const std::vector<GpuPairLink>& links,
-                                              const PlanOptions& base_opts,
-                                              uint64_t drafter_vram_tp1 = 0,
-                                              uint64_t drafter_vram_tp2 = 0,
-                                              bool allow_tp2 = true,
-                                              uint64_t lora_vram_tp2 = 0,
-                                              DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
-                                              bool tp_link_force_p2p = false,
-                                              uint64_t drafter_vram_tp4 = 0,
-                                              uint64_t lora_vram_tp4 = 0,
-                                              int required_tp_world = 0,
-                                              const std::vector<float>& tensor_split = {},
-                                              bool auto_ctx = false,
-                                              int min_required_ctx = 0);
+// `auto_ctx` (when true, evaluates unified descending feasible contexts down to `max(128, min_required_ctx)`),
+// `min_required_ctx` (minimum context length required by `--prefill-only`), and
+// `drafter_vram_for_ctx_tp` (optional callback recomputing per-rank DFlash VRAM at each `probe_ctx`, P1-7).
+TopologySelection select_optimal_gpu_topology(
+    const model::DenseModelSpec& model,
+    const std::vector<GpuCandidate>& gpus,
+    const std::vector<GpuPairLink>& links,
+    const PlanOptions& base_opts,
+    uint64_t drafter_vram_tp1 = 0,
+    uint64_t drafter_vram_tp2 = 0,
+    bool allow_tp2 = true,
+    uint64_t lora_vram_tp2 = 0,
+    DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
+    bool tp_link_force_p2p = false,
+    uint64_t drafter_vram_tp4 = 0,
+    uint64_t lora_vram_tp4 = 0,
+    int required_tp_world = 0,
+    const std::vector<float>& tensor_split = {},
+    bool auto_ctx = false,
+    int min_required_ctx = 0,
+    const std::function<uint64_t(int /*probe_ctx*/, int /*tp_world*/)>& drafter_vram_for_ctx_tp = {});
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.

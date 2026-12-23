@@ -223,6 +223,7 @@ const CHAT_INDEX_KEY = "vxd_chat_index";
 const CHAT_KEY_PREFIX = "vxd_chat_";
 const LEGACY_CHATS_KEY = "vxd_chats";
 const CHAT_MIGRATED_KEY = "vxd_chat_migrated_v2";
+const IDB_MIGRATED_META_KEY = "migrated_v2";
 const IDB_NAME = "vxd_chat_db";
 const IDB_VER = 1;
 let msgIdSeq = 0;
@@ -251,6 +252,8 @@ function attachChatMeta(chat, persistedIds){
   chat.persistedIds = Array.isArray(persistedIds) ? persistedIds.slice() : chat.messages.map(m => m.id).filter(Boolean);
   chat.unsavedIds = Array.isArray(chat.unsavedIds) ? chat.unsavedIds.slice() : [];
   chat.pendingEditDeleteIds = Array.isArray(chat.pendingEditDeleteIds) ? chat.pendingEditDeleteIds.slice() : [];
+  chat.saveFailed = Boolean(chat.saveFailed);
+  chat.saveErrorMsg = chat.saveErrorMsg || "";
   return chat;
 }
 function makeBlankChat(){
@@ -405,7 +408,27 @@ function withChatStoreLock(fn){
 }
 )HTML";
 
-    static constexpr std::string_view kPart2c = R"HTML(function migrateLegacyChatsOnce(){
+    static constexpr std::string_view kPart2c = R"HTML(function cleanupLegacyLocalStorage(knownIds){
+  try {
+    const toRemove = new Set([LEGACY_CHATS_KEY, CHAT_INDEX_KEY]);
+    for (const id of (knownIds || [])){
+      if (id) toRemove.add(CHAT_KEY_PREFIX + id);
+    }
+    if (typeof localStorage.length === "number" && typeof localStorage.key === "function"){
+      for (let i = 0; i < localStorage.length; i++){
+        const k = localStorage.key(i);
+        if (k && k.startsWith(CHAT_KEY_PREFIX) && k !== CHAT_MIGRATED_KEY){
+          toRemove.add(k);
+        }
+      }
+    }
+    for (const k of toRemove){
+      try { if (localStorage.getItem(k) !== null) localStorage.removeItem(k); } catch {}
+    }
+    try { localStorage.setItem(CHAT_MIGRATED_KEY, "1"); } catch {}
+  } catch {}
+}
+function migrateLegacyChatsOnce(){
   if (legacyMigrationAttempted) return Promise.resolve(false);
   legacyMigrationAttempted = true;
   return openChatDb().then(async db => {
@@ -417,52 +440,63 @@ function withChatStoreLock(fn){
         if (c) lsV2.push(serializeChatRecord(c));
       }
       const oldLegacy = readLegacyChatsRaw().map(serializeChatRecord);
+      const knownIds = lsIdx.ids.concat(oldLegacy.map(x => x.id));
       const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
-        const idxReq = metaStore.get("index");
-        idxReq.onsuccess = () => {
-          const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
-            ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
-            : { key: "index", ids: [], tombstones: {} };
-          for (const tk of Object.keys(lsIdx.tombstones || {})){
-            curIdx.tombstones[tk] = Math.max(curIdx.tombstones[tk] || 0, lsIdx.tombstones[tk] || 0);
+        const migReq = metaStore.get(IDB_MIGRATED_META_KEY);
+        migReq.onerror = () => failTx(migReq.error);
+        migReq.onsuccess = () => {
+          if (migReq.result && migReq.result.done){
+            setRes({ alreadyDone: true });
+            return;
           }
-          const pending = lsV2.concat(oldLegacy);
-          const processNext = i => {
-            if (i >= pending.length){
-              const putIdx = metaStore.put(curIdx);
-              putIdx.onerror = () => failTx(putIdx.error);
-              putIdx.onsuccess = () => setRes(true);
-              return;
+          const idxReq = metaStore.get("index");
+          idxReq.onerror = () => failTx(idxReq.error);
+          idxReq.onsuccess = () => {
+            const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
+              ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
+              : { key: "index", ids: [], tombstones: {} };
+            for (const tk of Object.keys(lsIdx.tombstones || {})){
+              curIdx.tombstones[tk] = Math.max(curIdx.tombstones[tk] || 0, lsIdx.tombstones[tk] || 0);
             }
-            const item = pending[i];
-            if (curIdx.tombstones[item.id]){ processNext(i + 1); return; }
-            const gReq = chatStore.get(item.id);
-            gReq.onerror = () => failTx(gReq.error);
-            gReq.onsuccess = () => {
-              if (!gReq.result){
-                const pReq = chatStore.put(item);
-                pReq.onerror = () => failTx(pReq.error);
-                pReq.onsuccess = () => {
+            const pending = lsV2.concat(oldLegacy);
+            const processNext = i => {
+              if (i >= pending.length){
+                const putIdx = metaStore.put(curIdx);
+                putIdx.onerror = () => failTx(putIdx.error);
+                putIdx.onsuccess = () => {
+                  const putMig = metaStore.put({ key: IDB_MIGRATED_META_KEY, done: true, at: Date.now() });
+                  putMig.onerror = () => failTx(putMig.error);
+                  putMig.onsuccess = () => setRes({ alreadyDone: false });
+                };
+                return;
+              }
+              const item = pending[i];
+              if (curIdx.tombstones[item.id]){ processNext(i + 1); return; }
+              const gReq = chatStore.get(item.id);
+              gReq.onerror = () => failTx(gReq.error);
+              gReq.onsuccess = () => {
+                if (!gReq.result){
+                  const pReq = chatStore.put(item);
+                  pReq.onerror = () => failTx(pReq.error);
+                  pReq.onsuccess = () => {
+                    if (!curIdx.ids.includes(item.id)) curIdx.ids.push(item.id);
+                    processNext(i + 1);
+                  };
+                } else {
                   if (!curIdx.ids.includes(item.id)) curIdx.ids.push(item.id);
                   processNext(i + 1);
-                };
-              } else {
-                if (!curIdx.ids.includes(item.id)) curIdx.ids.push(item.id);
-                processNext(i + 1);
-              }
+                }
+              };
             };
+            processNext(0);
           };
-          processNext(0);
         };
-        idxReq.onerror = () => failTx(idxReq.error);
       });
       if (txRes.ok){
-        try {
-          if (localStorage.getItem(LEGACY_CHATS_KEY)) localStorage.removeItem(LEGACY_CHATS_KEY);
-          localStorage.setItem(CHAT_MIGRATED_KEY, "1");
-        } catch {}
+        cleanupLegacyLocalStorage(knownIds);
         return true;
       }
+      legacyMigrationAttempted = false;
       return false;
     }
     return withChatStoreLock(() => {
@@ -527,11 +561,13 @@ function loadChatsFromStorage(){
 async function loadChatsFromStoreAsync(){
   const txRes = await runIdbTx("readonly", (chatStore, metaStore, setRes, failTx) => {
     const idxReq = metaStore.get("index");
+    const migReq = metaStore.get(IDB_MIGRATED_META_KEY);
     const allReq = chatStore.getAll();
-    let gotIdx = false, gotAll = false;
-    let idxVal = { ids: [], tombstones: {} }, allVal = [];
-    const finish = () => { if (gotIdx && gotAll) setRes({ idx: idxVal, all: allVal }); };
+    let gotIdx = false, gotMig = false, gotAll = false;
+    let idxVal = { ids: [], tombstones: {} }, migDone = false, allVal = [];
+    const finish = () => { if (gotIdx && gotMig && gotAll) setRes({ idx: idxVal, migratedV2: migDone, all: allVal }); };
     idxReq.onerror = () => failTx(idxReq.error);
+    migReq.onerror = () => failTx(migReq.error);
     allReq.onerror = () => failTx(allReq.error);
     idxReq.onsuccess = () => {
       if (idxReq.result && Array.isArray(idxReq.result.ids)){
@@ -539,12 +575,14 @@ async function loadChatsFromStoreAsync(){
       }
       gotIdx = true; finish();
     };
+    migReq.onsuccess = () => { migDone = Boolean(migReq.result && migReq.result.done); gotMig = true; finish(); };
     allReq.onsuccess = () => { allVal = Array.isArray(allReq.result) ? allReq.result : []; gotAll = true; finish(); };
   });
   if (txRes.useFallback || !txRes.ok){
-    return { idx: readChatIndex(), chats: loadChatsFromStorage() };
+    return { idx: readChatIndex(), migratedV2: false, chats: loadChatsFromStorage() };
   }
   const idx = txRes.value.idx;
+  const migratedV2 = Boolean(txRes.value.migratedV2);
   const byId = new Map();
   for (const raw of txRes.value.all){
     if (raw && raw.id && !idx.tombstones[raw.id]) byId.set(String(raw.id), attachChatMeta(serializeChatRecord(raw)));
@@ -557,17 +595,23 @@ async function loadChatsFromStoreAsync(){
   for (const [id, c] of byId.entries()){
     if (!seen.has(id)){ out.push(c); seen.add(id); }
   }
-  for (const lc of loadChatsFromStorage()){
-    if (!idx.tombstones[lc.id] && !seen.has(lc.id)){ out.push(lc); seen.add(lc.id); }
+  // P0-2: Once IDB migration commits `migrated_v2`, NEVER read legacy localStorage as a supplement
+  // (prevents deleted chats from resurrecting after 30-day tombstone expiry!).
+  if (!migratedV2){
+    for (const lc of loadChatsFromStorage()){
+      if (!idx.tombstones[lc.id] && !seen.has(lc.id)){ out.push(lc); seen.add(lc.id); }
+    }
   }
-  return { idx, chats: out };
+  return { idx, migratedV2, chats: out };
 }
-let chats = loadChatsFromStorage();
+let chats = loadChatsFromStorage().map(c => { c._bootFromLs = true; return c; });
 if (!chats.length) chats = [makeBlankChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
+const chatDrafts = new Map();
 let editingState = null;
-let storageWarned = false;
+let serverBannerMsg = "";
+let lastDeleteErrorMsg = "";
 const activeRuns = new Map();
 const pendingSaveChats = new Set();
 let chatGen = 0;
@@ -584,14 +628,40 @@ function updateSendBtnForActive(){
   sendBtn.textContent = running ? t("stop") : t("send");
   sendBtn.className = running ? "danger" : "";
 }
-function markStorageOk(){
-  if (storageWarned){ storageWarned = false; $("loadBanner").classList.remove("show"); }
+function saveCurrentDraft(){
+  if (!activeChatId) return;
+  const txt = promptEl.value || "";
+  if (txt || pendingImages.length){
+    chatDrafts.set(activeChatId, { text: txt, images: pendingImages.slice() });
+  } else {
+    chatDrafts.delete(activeChatId);
+  }
 }
-function markStorageFull(){
-  storageWarned = true;
+function restoreDraftFor(chatId){
+  const dr = chatDrafts.get(chatId);
+  promptEl.value = dr ? (dr.text || "") : "";
+  promptEl.style.height = "auto";
+  pendingImages = dr ? (dr.images || []).slice() : [];
+  renderImageStrip();
+}
+function chatHasStorageIssue(c){
+  return Boolean(c && (c.saveFailed || (c.unsavedIds && c.unsavedIds.length) || (c.pendingEditDeleteIds && c.pendingEditDeleteIds.length)));
+}
+function refreshLoadBanner(){
   const b = $("loadBanner");
-  b.textContent = t("storageFull");
-  b.classList.add("show");
+  const c = activeChat();
+  if (serverBannerMsg){
+    b.textContent = serverBannerMsg;
+    b.classList.add("show");
+  } else if (lastDeleteErrorMsg){
+    b.textContent = lastDeleteErrorMsg;
+    b.classList.add("show");
+  } else if (chatHasStorageIssue(c)){
+    b.textContent = (c && c.saveErrorMsg) || t("storageFull");
+    b.classList.add("show");
+  } else {
+    b.classList.remove("show");
+  }
 }
 // P0-1..P0-4 + CX R4 P0-1: Atomic message-ID/parent/deletedMsgIds merge (inserts replies strictly right after parentUserMsgId!).
 )HTML";
@@ -671,9 +741,12 @@ function applySaveSuccess(chat, rec){
   chat.persistedIds = rec.messages.map(m => m.id).filter(Boolean);
   chat.unsavedIds = [];
   chat.pendingEditDeleteIds = [];
+  chat.saveFailed = false;
+  chat.saveErrorMsg = "";
+  chat._bootFromLs = false;
   const ci = chats.findIndex(x => x.id === chat.id);
   if (ci >= 0) chats[ci] = chat; else chats.unshift(chat);
-  markStorageOk();
+  refreshLoadBanner();
   notifyOtherTabs(chat.id);
   return { ok: true, rev: rec.rev };
 }
@@ -684,7 +757,9 @@ function applySaveQuotaFailure(chat, o){
   const dSet = new Set(chat.pendingEditDeleteIds || []);
   for (const id of (o.deletedMsgIds || [])) if (id) dSet.add(id);
   chat.pendingEditDeleteIds = Array.from(dSet);
-  markStorageFull();
+  chat.saveFailed = true;
+  chat.saveErrorMsg = t("storageFull");
+  refreshLoadBanner();
   return { ok: false, reason: "quota" };
 }
 function applyTombstonedChat(chatId){
@@ -786,8 +861,7 @@ async function deleteChatFromStorage(chatId){
     };
   });
   if (!txRes.useFallback){
-    if (txRes.ok){ markStorageOk(); notifyOtherTabs(chatId); return { ok: true }; }
-    markStorageFull();
+    if (txRes.ok){ notifyOtherTabs(chatId); return { ok: true }; }
     return { ok: false, reason: "quota" };
   }
   return withChatStoreLock(() => {
@@ -800,10 +874,8 @@ async function deleteChatFromStorage(chatId){
       for (const k of Object.keys(idx.tombstones)) if (idx.tombstones[k] < cutoff) delete idx.tombstones[k];
       localStorage.removeItem(CHAT_KEY_PREFIX + chatId);
       localStorage.setItem(CHAT_INDEX_KEY, JSON.stringify(idx));
-      markStorageOk();
       return { ok: true };
     } catch {
-      markStorageFull();
       return { ok: false, reason: "quota" };
     }
   });
@@ -815,9 +887,14 @@ async function deleteChatFromStorage(chatId){
     const loaded = await loadChatsFromStoreAsync();
     const idx = loaded.idx;
     const remote = loaded.chats;
+    const remoteIds = new Set(remote.map(rc => rc.id));
     const byId = new Map();
     for (const c of chats){
       if (idx.tombstones[c.id]) continue;
+      // P0-2: If IDB migration already committed, drop stale pre-IDB localStorage boot snapshots missing from IDB:
+      const isStaleLsBoot = loaded.migratedV2 && c._bootFromLs && !remoteIds.has(c.id) &&
+                            !activeRuns.has(c.id) && !pendingSaveChats.has(c.id) && !(c.unsavedIds && c.unsavedIds.length);
+      if (isStaleLsBoot) continue;
       // Drop transient unsaved blank boot placeholder once real persisted chats load (e.g. async IndexedDB open on reload):
       const isBlankBoot = remote.length > 0 && !c.title && (!c.messages || !c.messages.length) &&
                           (!c.persistedIds || !c.persistedIds.length) && !activeRuns.has(c.id) && !pendingSaveChats.has(c.id);
@@ -845,9 +922,12 @@ async function deleteChatFromStorage(chatId){
       const run = activeRuns.get(activeChatId);
       if (run){ run.ctrl.abort(); activeRuns.delete(activeChatId); }
       if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
+      chatDrafts.delete(activeChatId);
       activeChatId = chats[0].id;
+      restoreDraftFor(activeChatId);
     }
     updateSendBtnForActive();
+    refreshLoadBanner();
     renderSidebar();
     if (!activeRuns.has(activeChatId)) renderChat();
   });
@@ -908,6 +988,7 @@ function applyI18n(){
   sendBtn.textContent = activeRuns.has(activeChatId) ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
   renderEditBanner();
+  refreshLoadBanner();
   renderChat();
 }
 
@@ -1026,30 +1107,51 @@ function wireCopyButtons(container, blocks){
     del.innerHTML = "&times;";
     del.onclick = async e => {
       e.stopPropagation();
+      // P1-5: Verify storage deletion succeeds BEFORE removing chat from UI list or creating blank chat!
+      const delRes = await deleteChatFromStorage(c.id);
+      if (!delRes || !delRes.ok){
+        c.saveFailed = true;
+        c.saveErrorMsg = t("storageFull");
+        lastDeleteErrorMsg = t("storageFull");
+        refreshLoadBanner();
+        renderSidebar();
+        return;
+      }
+      lastDeleteErrorMsg = "";
       const deletingEdited = editingState && editingState.chatId === c.id;
       const run = activeRuns.get(c.id);
       if (run){ run.ctrl.abort(); activeRuns.delete(c.id); }
       if (c.id === activeChatId){ chatGen++; }
       if (deletingEdited) clearEditMode(true);
-      await deleteChatFromStorage(c.id);
+      chatDrafts.delete(c.id);
       chats = chats.filter(x => x.id !== c.id);
       if (!chats.length){
         const blank = makeBlankChat();
         chats.push(blank);
         await saveChat(blank);
       }
-      if (activeChatId === c.id) activeChatId = chats[0].id;
+      if (activeChatId === c.id){
+        activeChatId = chats[0].id;
+        restoreDraftFor(activeChatId);
+      }
       updateSendBtnForActive();
+      refreshLoadBanner();
       renderSidebar(); renderChat();
     };
     item.onclick = () => {
       if (activeChatId !== c.id){
         chatGen++;
         if (editingState) clearEditMode(true);
+        else saveCurrentDraft();
+        activeChatId = c.id;
+        restoreDraftFor(c.id);
+      } else {
+        activeChatId = c.id;
       }
-      activeChatId = c.id;
+      lastDeleteErrorMsg = "";
       $("sidebar").classList.remove("open");
       updateSendBtnForActive();
+      refreshLoadBanner();
       renderSidebar(); renderChat();
     };
     item.appendChild(title);
@@ -1058,9 +1160,30 @@ function wireCopyButtons(container, blocks){
   }
 }
 
+function findMsgNode(msgId){
+  if (!msgId) return null;
+  if (typeof chatEl.querySelector === "function"){
+    const escId = String(msgId).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const hit = chatEl.querySelector(`[data-msg-id="${escId}"]`);
+    if (hit) return hit;
+  }
+  const kids = chatEl.children || [];
+  for (let i = 0; i < kids.length; i++){
+    const el = kids[i];
+    if (el && ((el.dataset && el.dataset.msgId === msgId) || (typeof el.getAttribute === "function" && el.getAttribute("data-msg-id") === msgId))){
+      return el;
+    }
+  }
+  return null;
+}
+
 function buildMsgNode(msg, idx){
   const d = document.createElement("div");
   d.className = "msg " + msg.role;
+  if (msg.id){
+    d.dataset.msgId = msg.id;
+    if (typeof d.setAttribute === "function") d.setAttribute("data-msg-id", msg.id);
+  }
   const head = document.createElement("div");
   head.className = "msg-head";
   head.innerHTML = `<span>${msg.role === "user" ? (lang==="ko"?"사용자":"User") : (msg.model || serverInfo.model)}</span>`;
@@ -1081,8 +1204,9 @@ function buildMsgNode(msg, idx){
     edBtn.className = "msg-act";
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
-      if (activeRuns.has(activeChatId)) return;
-      showEditMode(activeChat().id, msg);
+      const ec = activeChat();
+      if (!ec || activeRuns.has(ec.id) || pendingSaveChats.has(ec.id)) return;
+      showEditMode(ec.id, msg);
     };
     acts.appendChild(edBtn);
   } else {
@@ -1091,7 +1215,7 @@ function buildMsgNode(msg, idx){
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
       const rc = activeChat();
-      if (activeRuns.has(rc.id)) return;
+      if (!rc || activeRuns.has(rc.id) || pendingSaveChats.has(rc.id)) return;
       if (editingState) clearEditMode(false);
       // P0-4 + CX R4 P0-1: Pin targetChatId, targetUserMsgId, and regenOldMsgId BEFORE any await,
       // and NEVER delete/tombstone the existing answer until the regenerated turn completes cleanly!
@@ -1200,10 +1324,20 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
+  const ownerChatId = activeChatId;
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     const r = new FileReader();
-    r.onload = () => { pendingImages.push(r.result); renderImageStrip(); };
+    r.onload = () => {
+      if (activeChatId === ownerChatId){
+        pendingImages.push(r.result);
+        renderImageStrip();
+      } else if (ownerChatId){
+        const dr = chatDrafts.get(ownerChatId) || { text: "", images: [] };
+        dr.images.push(r.result);
+        chatDrafts.set(ownerChatId, dr);
+      }
+    };
     r.readAsDataURL(f);
   }
 }
@@ -1220,21 +1354,23 @@ function authHeaders(){
   try {
     const r = await fetch("/health");
     const d = await r.json();
-    const pill = $("statusPill"), txt = $("statusTxt"), banner = $("loadBanner");
+    const pill = $("statusPill"), txt = $("statusTxt");
     const isUnavailable = (r.status === 503 || d.status === "loading" || d.status === "error" || d.status === "unloaded");
     if (isUnavailable){
       pill.className = "pill warn";
       txt.textContent = d.status === "unloaded" ? "unloaded" : (d.status === "error" ? "error" : "loading...");
       loadedModelId = "";
       if (d.status === "loading"){
-        banner.textContent = t("loadingModel") + (d.model ? " (" + d.model + ")" : "");
-        banner.classList.add("show");
+        serverBannerMsg = t("loadingModel") + (d.model ? " (" + d.model + ")" : "");
       } else if (d.error){
-        banner.textContent = d.error;
-        banner.classList.add("show");
+        serverBannerMsg = d.error;
+      } else {
+        serverBannerMsg = "";
       }
+      refreshLoadBanner();
     } else {
-      if (!storageWarned) banner.classList.remove("show");
+      serverBannerMsg = "";
+      refreshLoadBanner();
       serverInfo = d;
       loadedModelId = (d.loaded === false) ? "" : (d.model || "");
       pill.className = "pill ok";
@@ -1291,9 +1427,8 @@ function authHeaders(){
 
 async function ensureSelectedModelLoaded(targetId, signal){
   if (!targetId || targetId === "default" || loadedModelId === targetId) return;
-  const banner = $("loadBanner");
-  banner.textContent = t("loadingModel") + " (" + targetId + ")";
-  banner.classList.add("show");
+  serverBannerMsg = t("loadingModel") + " (" + targetId + ")";
+  refreshLoadBanner();
   const lr = await fetch("/v1/models/load", {
     method: "POST", headers: authHeaders(), body: JSON.stringify({ model: targetId }), signal
   });
@@ -1301,16 +1436,35 @@ async function ensureSelectedModelLoaded(targetId, signal){
     throw new Error(`Model load failed (HTTP ${lr.status}): ` + await lr.text());
   }
   loadedModelId = targetId;
+  serverBannerMsg = "";
+  refreshLoadBanner();
   await pollStatus();
 }
+)HTML";
 
-// P0-4 + CX R4 P0-1: Pinned `(targetChatId, targetUserMsgId, regenOldMsgId)` execution — NEVER reads `activeChat()` across awaits!
+    static constexpr std::string_view kPart4b = R"HTML(// P0-1 + P0-4 + P1-4 + CX R4 P0-1: Per-chat run ownership across initial save + stream + final save,
+// dynamic `[data-msg-id]` DOM lookup (never stale chatGen/last-assistant fallback!), and strict regen guard.
 async function runAssistantTurn(opts){
   const o = opts || {};
   const myGen = chatGen;
   const targetChatId = o.targetChatId || activeChatId;
+  let runToken = o.runToken || null;
+  let ctrl = null;
+  if (runToken){
+    if (activeRuns.get(targetChatId) !== runToken || runToken.ctrl.signal.aborted) return;
+    ctrl = runToken.ctrl;
+  } else {
+    if (activeRuns.has(targetChatId) || pendingSaveChats.has(targetChatId)) return;
+    ctrl = new AbortController();
+    runToken = { ctrl };
+    activeRuns.set(targetChatId, runToken);
+    updateSendBtnForActive();
+  }
   const c = chats.find(x => x.id === targetChatId);
-  if (!c) return;
+  if (!c){
+    if (activeRuns.get(targetChatId) === runToken){ activeRuns.delete(targetChatId); updateSendBtnForActive(); }
+    return;
+  }
   const regenOldMsgId = o.regenOldMsgId || null;
   let parentUserMsgId = o.targetUserMsgId || null;
   if (!parentUserMsgId){
@@ -1346,9 +1500,8 @@ async function runAssistantTurn(opts){
   const chosenModel = $("modelSelect").value || serverInfo.model || "default";
   const aMsg = { id: makeMsgId(), role: "assistant", parentUserMsgId, model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
   let oldRegenBackup = null;
-  let oldRegenIdx = -1;
   if (regenOldMsgId){
-    oldRegenIdx = c.messages.findIndex(m => m.id === regenOldMsgId);
+    const oldRegenIdx = c.messages.findIndex(m => m.id === regenOldMsgId);
     if (oldRegenIdx >= 0){
       oldRegenBackup = Object.assign({}, c.messages[oldRegenIdx]);
       c.messages.splice(oldRegenIdx, 1, aMsg);
@@ -1360,22 +1513,45 @@ async function runAssistantTurn(opts){
     const pIdx = parentUserMsgId ? c.messages.findIndex(m => m.id === parentUserMsgId) : -1;
     c.messages.splice(pIdx >= 0 ? pIdx + 1 : c.messages.length, 0, aMsg);
   }
-  let wrap = null, bodyEl = null;
-  if (activeChatId === targetChatId){
-    renderChat();
-    const nodes = chatEl.querySelectorAll(".msg.assistant");
-    wrap = nodes[nodes.length - 1] || null;
-    bodyEl = wrap ? wrap.querySelector(".md") : null;
-  }
-  let thinkDetails = null, thinkBody = null, thinkSum = null;
+  if (activeChatId === targetChatId) renderChat();
   let thinkT0 = 0;
 
-  const ctrl = new AbortController();
-  const runToken = { ctrl };
-  activeRuns.set(targetChatId, runToken);
-  updateSendBtnForActive();
+  // Dynamic `[data-msg-id]` live DOM updater (P1-4: survives A->B->A chat switch & targets exact mid-chat regen node!)
+  const paintLiveReasoning = () => {
+    if (activeChatId !== targetChatId) return;
+    const wrap = findMsgNode(aMsg.id);
+    if (!wrap) return;
+    const bodyEl = wrap.querySelector(".md");
+    let td = wrap.querySelector("details.think");
+    if (!td){
+      td = document.createElement("details");
+      td.className = "think";
+      td.open = true;
+      const sum = document.createElement("summary");
+      const tb = document.createElement("div");
+      tb.className = "think-body";
+      td.appendChild(sum);
+      td.appendChild(tb);
+      if (bodyEl) wrap.insertBefore(td, bodyEl); else wrap.appendChild(td);
+    }
+    const sumEl = td.querySelector("summary");
+    const tbEl = td.querySelector(".think-body");
+    if (sumEl) sumEl.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
+    if (tbEl) tbEl.textContent = aMsg.reasoning;
+  };
+  const paintMd = () => {
+    if (activeChatId !== targetChatId) return;
+    const wrap = findMsgNode(aMsg.id);
+    const bodyEl = wrap ? wrap.querySelector(".md") : null;
+    if (!bodyEl) return;
+    const r = renderMarkdown(aMsg.text);
+    bodyEl.innerHTML = r.html;
+    wireCopyButtons(bodyEl, r.blocks);
+    chatEl.scrollTop = chatEl.scrollHeight;
+  };
+  const focusIfSameGen = () => { if(myGen !== chatGen) return; promptEl.focus(); };
 
-  let sawDone = false, sawFinishReason = false, turnFailed = false, aborted = false;
+  let sawDone = false, sawFinishReason = false, lastFinishReason = "", turnFailed = false, aborted = false;
   try {
     // CX P1 #10: Auto-load selected model via `POST /v1/models/load` when Router Mode or unloaded server has no resident model!
     if (!loadedModelId || loadedModelId !== chosenModel){
@@ -1409,20 +1585,16 @@ async function runAssistantTurn(opts){
     if (!resp.ok){
       turnFailed = true;
       aMsg.text = `HTTP ${resp.status}: ` + await resp.text();
-      if (bodyEl && activeChatId === targetChatId) bodyEl.textContent = aMsg.text;
+      if (activeChatId === targetChatId){
+        const wrap = findMsgNode(aMsg.id);
+        const bodyEl = wrap ? wrap.querySelector(".md") : null;
+        if (bodyEl) bodyEl.textContent = aMsg.text;
+      }
       return;
     }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "", finalMeta = null, finalUsage = null, renderTick = 0;
-    const paintMd = () => {
-      if(myGen !== chatGen) return;
-      if (!bodyEl || activeChatId !== targetChatId) return;
-      const r = renderMarkdown(aMsg.text);
-      bodyEl.innerHTML = r.html;
-      wireCopyButtons(bodyEl, r.blocks);
-      chatEl.scrollTop = chatEl.scrollHeight;
-    };
     while (true){
       const { value, done } = await reader.read();
       if (ctrl.signal.aborted){ aborted = true; return; }
@@ -1441,30 +1613,21 @@ async function runAssistantTurn(opts){
             const ch0 = ev.choices[0];
             if (ch0.finish_reason !== undefined && ch0.finish_reason !== null && ch0.finish_reason !== ""){
               sawFinishReason = true;
+              lastFinishReason = String(ch0.finish_reason);
             }
             const delta = ch0.delta || {};
             if (delta.reasoning_content){
-              if (!thinkDetails && wrap && bodyEl && activeChatId === targetChatId){
-                thinkT0 = performance.now();
-                thinkDetails = document.createElement("details");
-                thinkDetails.className = "think";
-                thinkDetails.open = true;
-                thinkSum = document.createElement("summary");
-                thinkBody = document.createElement("div");
-                thinkBody.className = "think-body";
-                thinkDetails.appendChild(thinkSum);
-                thinkDetails.appendChild(thinkBody);
-                wrap.insertBefore(thinkDetails, bodyEl);
-              }
+              if (!thinkT0) thinkT0 = performance.now();
               aMsg.reasoning += delta.reasoning_content;
-              aMsg.thinkSec = thinkT0 ? ((performance.now() - thinkT0) / 1000) : 0;
-              if (thinkSum && thinkBody){
-                thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
-                thinkBody.textContent = aMsg.reasoning;
-              }
+              aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
+              paintLiveReasoning();
             }
             if (delta.content){
-              if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
+              if (!aMsg.text && activeChatId === targetChatId){
+                const wrap = findMsgNode(aMsg.id);
+                const td = wrap ? wrap.querySelector("details.think") : null;
+                if (td && td.open) td.open = false;
+              }
               aMsg.text += delta.content;
               const now = performance.now();
               if (now - renderTick > 45){ renderTick = now; paintMd(); }
@@ -1487,41 +1650,68 @@ async function runAssistantTurn(opts){
     if (e && e.name === "AbortError"){ aborted = true; }
     else { turnFailed = true; aMsg.text += `\n[Error: ${e ? e.message : String(e)}]`; }
   } finally {
-    if (activeRuns.get(targetChatId) === runToken) activeRuns.delete(targetChatId);
-    updateSendBtnForActive();
-    const liveChat = chats.find(x => x.id === targetChatId);
-    if (liveChat){
-      if (regenOldMsgId){
-        // CX R4 P0-1: ONLY replace & tombstone old answer on complete non-empty finished response!
-        const hasNonEmptyContent = Boolean(
-          (aMsg.text && aMsg.text.trim()) || (aMsg.reasoning && aMsg.reasoning.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length)
-        );
-        const regenSucceeded = !turnFailed && !aborted && sawDone && sawFinishReason && hasNonEmptyContent;
-        if (regenSucceeded){
-          const saveRes = await saveChat(liveChat, {
+    try {
+      const liveChat = chats.find(x => x.id === targetChatId);
+      if (liveChat){
+        if (regenOldMsgId){
+          // CX R4 P0-1 + R5 Strict Regen Guard: REQUIRE a non-empty final answer (`text` or `tool_calls`)
+          // and reject `error` / `content_filter` / reasoning-only (even on `stop` or `length`)!
+          const hasFinalAnswer = Boolean(
+            (aMsg.text && aMsg.text.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length)
+          );
+          const badFinishReason = (lastFinishReason === "error" || lastFinishReason === "content_filter");
+          const truncatedReasoningOnly = !hasFinalAnswer && Boolean(aMsg.reasoning && aMsg.reasoning.trim());
+          const regenSucceeded = !turnFailed && !aborted && sawDone && sawFinishReason &&
+                                 !badFinishReason && !truncatedReasoningOnly && hasFinalAnswer;
+          if (regenSucceeded){
+            const curIdx = liveChat.messages.findIndex(m => m.id === aMsg.id);
+            if (curIdx >= 0){
+              liveChat.messages[curIdx] = aMsg;
+            } else {
+              const oldIdx = liveChat.messages.findIndex(m => m.id === regenOldMsgId);
+              if (oldIdx >= 0) liveChat.messages.splice(oldIdx, 1, aMsg);
+              else {
+                const pIdx = parentUserMsgId ? liveChat.messages.findIndex(m => m.id === parentUserMsgId) : -1;
+                liveChat.messages.splice(pIdx >= 0 ? pIdx + 1 : liveChat.messages.length, 0, aMsg);
+              }
+            }
+            const saveRes = await saveChat(liveChat, {
+              candidateMessages: liveChat.messages,
+              ownedIds: [aMsg.id],
+              baseIds: liveChat.persistedIds,
+              deletedMsgIds: [regenOldMsgId]
+            });
+            if (!saveRes.ok && saveRes.reason === "quota"){
+              // Keep regenerated answer visible in memory with per-chat warning, without losing old stored answer!
+            }
+          } else if (oldRegenBackup){
+            const curIdx = liveChat.messages.findIndex(m => m.id === aMsg.id);
+            if (curIdx >= 0) liveChat.messages.splice(curIdx, 1, oldRegenBackup);
+          }
+        } else if (!aborted){
+          const curIdx = liveChat.messages.findIndex(m => m.id === aMsg.id);
+          if (curIdx >= 0){
+            liveChat.messages[curIdx] = aMsg;
+          } else {
+            const pIdx = parentUserMsgId ? liveChat.messages.findIndex(m => m.id === parentUserMsgId) : -1;
+            liveChat.messages.splice(pIdx >= 0 ? pIdx + 1 : liveChat.messages.length, 0, aMsg);
+          }
+          await saveChat(liveChat, {
             candidateMessages: liveChat.messages,
             ownedIds: [aMsg.id],
-            baseIds: liveChat.persistedIds,
-            deletedMsgIds: [regenOldMsgId]
+            baseIds: liveChat.persistedIds
           });
-          if (!saveRes.ok && saveRes.reason === "quota"){
-            // Keep regenerated answer visible in memory with warning, without losing old stored answer!
-          }
-        } else if (oldRegenBackup){
-          const curIdx = liveChat.messages.findIndex(m => m.id === aMsg.id);
-          if (curIdx >= 0) liveChat.messages.splice(curIdx, 1, oldRegenBackup);
         }
-      } else if (!aborted){
-        await saveChat(liveChat, {
-          candidateMessages: liveChat.messages,
-          ownedIds: [aMsg.id],
-          baseIds: liveChat.persistedIds
-        });
       }
+    } finally {
+      // P0-1: Hold per-chat run ownership until AFTER final save completes!
+      if (activeRuns.get(targetChatId) === runToken) activeRuns.delete(targetChatId);
+      updateSendBtnForActive();
     }
     renderSidebar();
-    if(myGen === chatGen){
-      if (activeChatId === targetChatId){ renderChat(); promptEl.focus(); }
+    if (activeChatId === targetChatId){
+      renderChat();
+      if(myGen === chatGen){ focusIfSameGen(); }
     }
     pollStatus();
   }
@@ -1530,39 +1720,59 @@ async function runAssistantTurn(opts){
 
     static constexpr std::string_view kPart5 = R"HTML(async function sendOrStop(){
   if (activeRuns.has(activeChatId)){ activeRuns.get(activeChatId).ctrl.abort(); return; }
+  if (pendingSaveChats.has(activeChatId)) return;
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   const targetChat = activeChat();
   const targetChatId = targetChat.id;
-  let removedIds = [];
-  let draftMessages;
-  if (editingState && editingState.chatId === targetChatId){
-    // P0-3: Tombstone ONLY exact message IDs captured at edit start (NEVER newer Tab B messages)!
-    removedIds = (editingState.branchRemovedIds || []).slice();
-    const delSet = new Set(removedIds);
-    draftMessages = targetChat.messages.filter(m => !delSet.has(m.id) && !(m.parentUserMsgId && delSet.has(m.parentUserMsgId)));
-    clearEditMode(false);
-  } else {
-    draftMessages = targetChat.messages.slice();
+  if (activeRuns.has(targetChatId) || pendingSaveChats.has(targetChatId)) return;
+  // P0-1: Claim per-chat run ownership BEFORE initial user save so concurrent Regenerate/Edit/Send cannot race!
+  const ctrl = new AbortController();
+  const runToken = { ctrl };
+  activeRuns.set(targetChatId, runToken);
+  updateSendBtnForActive();
+  let handedOff = false;
+  try {
+    let removedIds = [];
+    let draftMessages;
+    if (editingState && editingState.chatId === targetChatId){
+      // P0-3: Tombstone ONLY exact message IDs captured at edit start (NEVER newer Tab B messages)!
+      removedIds = (editingState.branchRemovedIds || []).slice();
+      const delSet = new Set(removedIds);
+      draftMessages = targetChat.messages.filter(m => !delSet.has(m.id) && !(m.parentUserMsgId && delSet.has(m.parentUserMsgId)));
+      clearEditMode(false);
+    } else {
+      draftMessages = targetChat.messages.slice();
+    }
+    if (!targetChat.title) targetChat.title = (text || "Image chat").slice(0, 34);
+    const uMsg = { id: makeMsgId(), role: "user", text, images: pendingImages.slice() };
+    draftMessages.push(uMsg);
+    targetChat.messages = draftMessages;
+    chatDrafts.delete(targetChatId);
+    if (activeChatId === targetChatId){
+      promptEl.value = "";
+      promptEl.style.height = "auto";
+      pendingImages = [];
+      renderImageStrip();
+    }
+    const saveRes = await saveChat(targetChat, {
+      candidateMessages: draftMessages,
+      ownedIds: [uMsg.id],
+      baseIds: targetChat.persistedIds,
+      deletedMsgIds: removedIds
+    });
+    renderSidebar();
+    if (activeChatId === targetChatId) renderChat();
+    if (ctrl.signal.aborted) return;
+    if (!saveRes.ok && saveRes.reason === "deleted") return;
+    handedOff = true;
+    return runAssistantTurn({ targetChatId, targetUserMsgId: uMsg.id, runToken });
+  } finally {
+    if (!handedOff && activeRuns.get(targetChatId) === runToken){
+      activeRuns.delete(targetChatId);
+      updateSendBtnForActive();
+    }
   }
-  if (!targetChat.title) targetChat.title = (text || "Image chat").slice(0, 34);
-  const uMsg = { id: makeMsgId(), role: "user", text, images: pendingImages.slice() };
-  draftMessages.push(uMsg);
-  targetChat.messages = draftMessages;
-  promptEl.value = "";
-  promptEl.style.height = "auto";
-  pendingImages = [];
-  renderImageStrip();
-  const saveRes = await saveChat(targetChat, {
-    candidateMessages: draftMessages,
-    ownedIds: [uMsg.id],
-    baseIds: targetChat.persistedIds,
-    deletedMsgIds: removedIds
-  });
-  renderSidebar();
-  if (activeChatId === targetChatId) renderChat();
-  if (!saveRes.ok && saveRes.reason === "deleted") return;
-  return runAssistantTurn({ targetChatId, targetUserMsgId: uMsg.id });
 }
 
 sendBtn.onclick = sendOrStop;
@@ -1594,10 +1804,13 @@ $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = async () => {
   chatGen++;
   if (editingState) clearEditMode(true);
+  else saveCurrentDraft();
   const nc = makeBlankChat();
   chats.unshift(nc); activeChatId = nc.id;
+  restoreDraftFor(nc.id);
+  lastDeleteErrorMsg = "";
   updateSendBtnForActive();
-  await saveChat(nc); renderSidebar(); renderChat();
+  await saveChat(nc); refreshLoadBanner(); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
 $("exportMdBtn").onclick = () => {
@@ -1627,9 +1840,8 @@ $("modelSelect").onchange = async () => {
   try {
     await ensureSelectedModelLoaded(id);
   } catch (e) {
-    const b = $("loadBanner");
-    b.textContent = (e && e.message) ? e.message : String(e);
-    b.classList.add("show");
+    serverBannerMsg = (e && e.message) ? e.message : String(e);
+    refreshLoadBanner();
   }
 };
 
@@ -1646,7 +1858,7 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string out;
-    out.reserve(kPart1.size() + kPart2.size() + kPart2c.size() + kPart2d.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart5.size());
+    out.reserve(kPart1.size() + kPart2.size() + kPart2c.size() + kPart2d.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart4b.size() + kPart5.size());
     out.append(kPart1);
     out.append(kPart2);
     out.append(kPart2c);
@@ -1654,6 +1866,7 @@ setInterval(pollStatus, 4000);
     out.append(kPart2b);
     out.append(kPart3);
     out.append(kPart4);
+    out.append(kPart4b);
     out.append(kPart5);
     return out;
   }();

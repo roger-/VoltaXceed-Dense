@@ -90,14 +90,16 @@ void record_file_rev_ref(const std::filesystem::path& file_path,
                          std::string_view requested_ref = "");
 
 // Best-effort persists verified `.vxd_rev` sidecar ref mappings for already-verified cached files under
-// the repo lock, RE-VERIFYING file SHA-256 / size / provenance AFTER acquiring `RepoPullLock` so a
-// concurrent pull replacing commit A with commit B can NEVER have commit A stamped onto commit B (P0-5/P1-8).
+// the repo lock, RE-VERIFYING EVERY selected file's SHA-256 / size / provenance AFTER acquiring
+// `RepoPullLock` so a concurrent pull replacing commit A with commit B can NEVER have commit A stamped
+// onto commit B or return a mixed-commit bundle (P0-3/P0-5/P1-8).
 struct VerifiedRevUpdate {
   std::filesystem::path file_path;
   std::string provenance_token;
   std::string requested_ref;
   std::string expected_sha256;  // 64-hex lowercase SHA-256 (empty if provenance-only)
   uint64_t expected_size = 0;
+  bool needs_rev_write = true;  // False = re-verify under lock only (already up-to-date `.vxd_rev`)
 };
 
 enum class RevPersistStatus : uint8_t {

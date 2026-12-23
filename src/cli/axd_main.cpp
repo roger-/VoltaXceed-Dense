@@ -536,18 +536,25 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   uint64_t df_vram_tp1 = 0, df_vram_tp2 = 0, df_vram_tp4 = 0;
   auto drafter_kind = axd::plan::DrafterTopologyKind::None;
   const int eff_df_slots = std::clamp(req_dflash_slots, 1, 16);
+  std::function<uint64_t(int, int)> drafter_vram_for_ctx_tp;
   if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
     try {
-      auto dmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg));
-      if (axd::spec::is_dflash_gguf(dmf)) {
-        const bool can_sh2 = axd::spec::should_shard_dflash_tp(dmf, 2, /*tp_p2p_active=*/true);
-        const bool can_sh4 = axd::spec::should_shard_dflash_tp(dmf, 4, /*tp_p2p_active=*/true);
-        df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 1, eff_df_slots);
-        df_vram_tp2 = can_sh2 ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 2, eff_df_slots) : df_vram_tp1;
-        df_vram_tp4 = can_sh4 ? axd::spec::estimate_dflash_vram_bytes(dmf, max_ctx, 4, eff_df_slots) : df_vram_tp1;
+      auto dmf = std::make_shared<vx::gguf::ModelFiles>(
+          vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
+      if (axd::spec::is_dflash_gguf(*dmf)) {
+        const bool can_sh2 = axd::spec::should_shard_dflash_tp(*dmf, 2, /*tp_p2p_active=*/true);
+        const bool can_sh4 = axd::spec::should_shard_dflash_tp(*dmf, 4, /*tp_p2p_active=*/true);
+        df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(*dmf, max_ctx, 1, eff_df_slots);
+        df_vram_tp2 = can_sh2 ? axd::spec::estimate_dflash_vram_bytes(*dmf, max_ctx, 2, eff_df_slots) : df_vram_tp1;
+        df_vram_tp4 = can_sh4 ? axd::spec::estimate_dflash_vram_bytes(*dmf, max_ctx, 4, eff_df_slots) : df_vram_tp1;
         drafter_kind = axd::plan::classify_dflash_topology_kind(can_sh2, can_sh4);
+        // P1-7: Recompute per-rank DFlash VRAM at each `probe_ctx` during `--ctx auto` GPU candidate selection!
+        drafter_vram_for_ctx_tp = [dmf, eff_df_slots, can_sh2, can_sh4](int probe_ctx, int tp_w) -> uint64_t {
+          const int eff_w = (tp_w == 4 && can_sh4) ? 4 : ((tp_w == 2 && can_sh2) ? 2 : 1);
+          return axd::spec::estimate_dflash_vram_bytes(*dmf, probe_ctx, eff_w, eff_df_slots);
+        };
       } else {
-        const auto db = axd::model::bind_dense_gguf(dmf);
+        const auto db = axd::model::bind_dense_gguf(*dmf);
         df_vram_tp1 = axd::plan::estimate_companion_drafter_vram_bytes(db.spec);
         df_vram_tp2 = df_vram_tp1;
         df_vram_tp4 = df_vram_tp1;
@@ -565,7 +572,7 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
     out.sel = axd::plan::select_optimal_gpu_topology(
         mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2,
         /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p, df_vram_tp4, lora_vram_tp4,
-        required_tp_world, tensor_split, auto_ctx, min_required_ctx);
+        required_tp_world, tensor_split, auto_ctx, min_required_ctx, drafter_vram_for_ctx_tp);
     out.devices = out.sel.devices;
     axd::plan::validate_tensor_split_for_tp_world(static_cast<int>(out.devices.size()), tensor_split, cmd_name);
 
@@ -1040,6 +1047,7 @@ int cmd_plan(int argc, char** argv) {
     popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;
     popts.mmproj_optional_vram_bytes = mm_budget.optional_vram_bytes;
     popts.mmproj_offload_activation_bytes = mm_budget.offload_activation_bytes;
+    popts.mmproj_post_engine_reserve_bytes = mm_budget.post_engine_reserve;
   }
 
   std::vector<axd::plan::HardwareEnvelope> cards;
@@ -1070,12 +1078,14 @@ int cmd_plan(int argc, char** argv) {
   for (const auto& hw : cards) {
     axd::plan::PlanOptions card_popts = popts;
     const int kv_fmt_plan = card_popts.kv_q4_fwht ? 2 : (card_popts.kv_fp8_or_q8 ? 1 : 0);
-    const uint64_t g0_ex_plan =
-        ((card_popts.spec_window_m > 1 || card_popts.drafter_loaded) ? card_popts.drafter_vram_bytes : 0ull) +
-        card_popts.mmproj_vram_bytes + card_popts.lora_vram_bytes;
-    const uint64_t g1_ex_plan = card_popts.lora_vram_bytes;
+    const uint64_t df_v_plan =
+        (card_popts.spec_window_m > 1 || card_popts.drafter_loaded) ? card_popts.drafter_vram_bytes : 0ull;
+    const uint64_t g0_ex_plan = axd::plan::compute_tp2_rank0_extra_vram_bytes(
+        df_v_plan, card_popts.mmproj_vram_bytes, card_popts.mmproj_post_engine_reserve_bytes, card_popts.lora_vram_bytes);
+    const uint64_t g1_ex_plan = axd::plan::compute_tp2_rank1_extra_vram_bytes(
+        df_v_plan, /*dflash_sharded_tp2=*/false, card_popts.lora_vram_bytes);
     auto tp2_plan_fits = [&](int cand_ctx) -> bool {
-      if (card_popts.tp_world != 2 || tensor_split.empty()) return true;
+      if (card_popts.tp_world != 2) return true;
       return axd::plan::resolve_tp2_asymmetric_split(
                  mspec, cand_ctx, kv_fmt_plan, card_popts.max_slots,
                  hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
@@ -1084,7 +1094,7 @@ int cmd_plan(int argc, char** argv) {
           .fits_both_gpus;
     };
     auto validate_plan_tensor_split = [&]() {
-      if (card_popts.tp_world == 2 && !tensor_split.empty()) {
+      if (card_popts.tp_world == 2) {
         const auto dec = axd::plan::resolve_tp2_asymmetric_split(
             mspec, card_popts.max_context, kv_fmt_plan, card_popts.max_slots,
             hw.vram_free_bytes, hw.gddr_bw_gbs, hw.vram_free_bytes, hw.gddr_bw_gbs,
@@ -1092,7 +1102,7 @@ int cmd_plan(int argc, char** argv) {
             card_popts.tp_keep_full_head_on_rank0);
         if (!dec.fits_both_gpus) {
           const double g = 1073741824.0;
-          vx::fail("vxd plan: TP=2 --tensor-split ({:.0f}:{:.0f}) at ctx={}, slots={} exceeds per-GPU VRAM "
+          vx::fail("vxd plan: TP=2 split ({:.0f}:{:.0f}) at ctx={}, slots={} exceeds per-GPU VRAM "
                    "(GPU0 est {:.2f} GiB, GPU1 est {:.2f} GiB vs free {:.2f} GiB/GPU)",
                    dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
                    card_popts.max_context, card_popts.max_slots,

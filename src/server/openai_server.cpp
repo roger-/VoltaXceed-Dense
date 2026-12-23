@@ -3592,24 +3592,18 @@ struct RequestStreamState {
         std::lock_guard<std::mutex> lk(req->mu);
         if (req->finished) return;
         req->error_status = status;
-        req->error_status_text = std::string(status_text);
-        req->error_msg = std::string(message);
+        try {
+          req->error_status_text.assign(status_text);
+          req->error_msg.assign(message);
+        } catch (...) {
+        }
         req->finished = true;
       }
-      req->cv.notify_one();
-      if (!req->sink_child_completed.exchange(true, std::memory_order_acq_rel)) {
-        {
-          std::lock_guard<std::mutex> slk(req->shared_sink->mu);
-          if (req->shared_sink->first_error_status == 0) {
-            req->shared_sink->first_error_status = status;
-            req->shared_sink->first_error_text = std::string(status_text);
-            req->shared_sink->first_error_msg = std::string(message);
-          }
-          req->shared_sink->finished_children += 1;
-          finalize_shared_sink_locked(*req->shared_sink);
-        }
-        req->shared_sink->cv.notify_one();
-      }
+      req->cv.notify_all();
+      // P1-1: Unified exception-safe shared-sink child completion (always increments `finished_children` & notifies!).
+      complete_shared_sink_child_error_noexcept(
+          *req, status, status_text, message,
+          [&](OpenAIServer::StreamSink& sink) { finalize_shared_sink_locked(sink); });
       return;
     }
     {
@@ -3640,9 +3634,12 @@ struct RequestStreamState {
       {
         std::lock_guard<std::mutex> slk(req->shared_sink->mu);
         req->shared_sink->finished_children += 1;
-        finalize_shared_sink_locked(*req->shared_sink);
+        try {
+          finalize_shared_sink_locked(*req->shared_sink);
+        } catch (...) {
+        }
       }
-      req->shared_sink->cv.notify_one();
+      req->shared_sink->cv.notify_all();
     }
   }
 
@@ -4507,7 +4504,13 @@ struct OpenAIServer::ActiveRuntime {
       }
       arm_multislot_taps();
     }
-    scheduler_thread_ = std::thread([this]() { this->scheduler_loop(); });
+    scheduler_thread_ = std::thread([this]() noexcept {
+      try {
+        this->scheduler_loop();
+      } catch (...) {
+        stop_requested_.store(true, std::memory_order_release);
+      }
+    });
   }
 
   ~ActiveRuntime() {
@@ -5475,8 +5478,11 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
   std::vector<ActiveBatchSlot> active;
   active.reserve(static_cast<size_t>(num_slots));
   std::shared_ptr<BatchRequest> active_solo_req;
+  std::shared_ptr<BatchRequest> inflight_admit_req;  // P1-2: owns popped batch req across admission/StreamState init
   std::shared_ptr<EmbeddingRequest> active_embed;
-  std::string fatal_err;
+  std::shared_ptr<EmbeddingRequest> inflight_embed_req;  // P1-2: owns popped embedding req across reserve()/init
+  bool had_fatal_err = false;
+  char fatal_msg_buf[256] = {};
 
   try {
     std::vector<engine::BatchDecodeItem> batch_items;
@@ -5759,40 +5765,42 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
   // requests interleave smoothly with active SSE decode streams instead of stalling them.
   auto step_pending_embeddings = [&]() {
     while (!active_embed) {
-      std::shared_ptr<EmbeddingRequest> next_er;
       {
         std::lock_guard<std::mutex> lk(sched_mu_);
         if (pending_embed_queue_.empty()) return;
-        next_er = std::move(pending_embed_queue_.front());
+        inflight_embed_req = std::move(pending_embed_queue_.front());
         pending_embed_queue_.pop_front();
         pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
                                  std::memory_order_release);
       }
-      if (!next_er || next_er->cancelled.load(std::memory_order_acquire)) {
-        if (next_er) {
-          std::lock_guard<std::mutex> elk(next_er->mu);
-          next_er->finished = true;
-          next_er->cv.notify_one();
+      if (!inflight_embed_req || inflight_embed_req->cancelled.load(std::memory_order_acquire)) {
+        if (inflight_embed_req) {
+          {
+            std::lock_guard<std::mutex> elk(inflight_embed_req->mu);
+            inflight_embed_req->finished = true;
+          }
+          inflight_embed_req->cv.notify_all();
+          inflight_embed_req.reset();
         }
         continue;
       }
-      next_er->embeddings_out.reserve(next_er->inputs.size());
-      active_embed = std::move(next_er);
+      inflight_embed_req->embeddings_out.reserve(inflight_embed_req->inputs.size());
+      active_embed = std::move(inflight_embed_req);
     }
 
     if (active_embed->cancelled.load(std::memory_order_acquire) ||
         active_embed->next_input_idx >= active_embed->inputs.size()) {
-      auto er = std::move(active_embed);
-      const bool cancelled = er->cancelled.load(std::memory_order_acquire);
+      const bool cancelled = active_embed->cancelled.load(std::memory_order_acquire);
       if (!cancelled) {
         completed_requests_.fetch_add(1, std::memory_order_relaxed);
-        total_prompt_tokens_.fetch_add(er->processed_tokens, std::memory_order_relaxed);
+        total_prompt_tokens_.fetch_add(active_embed->processed_tokens, std::memory_order_relaxed);
       }
       {
-        std::lock_guard<std::mutex> elk(er->mu);
-        er->finished = true;
+        std::lock_guard<std::mutex> elk(active_embed->mu);
+        active_embed->finished = true;
       }
-      er->cv.notify_one();
+      active_embed->cv.notify_all();
+      active_embed.reset();
       return;
     }
 
@@ -5808,34 +5816,25 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
     const auto& toks = active_embed->inputs[active_embed->next_input_idx];
     const int emb_blocks = (static_cast<int>(toks.size()) + engine::kKvPageSize - 1) / engine::kKvPageSize;
     if (emb_blocks > total_pool_blocks) {
-      auto er = std::move(active_embed);
       failed_requests_.fetch_add(1, std::memory_order_relaxed);
-      {
-        std::lock_guard<std::mutex> elk(er->mu);
-        er->error_status = 400;
-        er->error_status_text = "Bad Request";
-        er->error_msg = "Embedding input requires " + std::to_string(emb_blocks) +
-                        " KV pages, exceeding server KV pool capacity (" + std::to_string(total_pool_blocks) + ")";
-        er->finished = true;
-      }
-      er->cv.notify_one();
+      char msg_buf[192];
+      std::snprintf(msg_buf, sizeof(msg_buf),
+                    "Embedding input requires %d KV pages, exceeding server KV pool capacity (%d)",
+                    emb_blocks, total_pool_blocks);
+      complete_embedding_request_fatal_noexcept(*active_embed, 400, "Bad Request", msg_buf);
+      active_embed.reset();
       return;
     }
 
     if (!evict_idle_slots_for_blocks(emb_blocks, -1, -1)) {
       if (!active.empty()) return;  // Wait for active decode slots to free KV pages.
-      auto er = std::move(active_embed);
       failed_requests_.fetch_add(1, std::memory_order_relaxed);
-      {
-        std::lock_guard<std::mutex> elk(er->mu);
-        er->error_status = 500;
-        er->error_status_text = "Internal Server Error";
-        er->error_msg = "Embedding extraction failed: insufficient KV pool pages (" +
-                        std::to_string(target_.kv_pool_available_blocks()) + " available, " +
-                        std::to_string(emb_blocks) + " needed)";
-        er->finished = true;
-      }
-      er->cv.notify_one();
+      char msg_buf[192];
+      std::snprintf(msg_buf, sizeof(msg_buf),
+                    "Embedding extraction failed: insufficient KV pool pages (%d available, %d needed)",
+                    target_.kv_pool_available_blocks(), emb_blocks);
+      complete_embedding_request_fatal_noexcept(*active_embed, 500, "Internal Server Error", msg_buf);
+      active_embed.reset();
       return;
     }
 
@@ -5858,31 +5857,29 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
 
       if (active_embed->next_input_idx >= active_embed->inputs.size() ||
           active_embed->cancelled.load(std::memory_order_acquire)) {
-        auto er = std::move(active_embed);
-        const bool cancelled = er->cancelled.load(std::memory_order_acquire);
+        const bool cancelled = active_embed->cancelled.load(std::memory_order_acquire);
         if (!cancelled) {
           completed_requests_.fetch_add(1, std::memory_order_relaxed);
-          total_prompt_tokens_.fetch_add(er->processed_tokens, std::memory_order_relaxed);
+          total_prompt_tokens_.fetch_add(active_embed->processed_tokens, std::memory_order_relaxed);
         }
         {
-          std::lock_guard<std::mutex> elk(er->mu);
-          er->finished = true;
+          std::lock_guard<std::mutex> elk(active_embed->mu);
+          active_embed->finished = true;
         }
-        er->cv.notify_one();
+        active_embed->cv.notify_all();
+        active_embed.reset();
       }
     } catch (const std::exception& e) {
-      target_.reset_kv_slot(free_slot);
-      slot_in_use[static_cast<size_t>(free_slot)] = 0;
-      auto er = std::move(active_embed);
-      failed_requests_.fetch_add(1, std::memory_order_relaxed);
-      {
-        std::lock_guard<std::mutex> elk(er->mu);
-        er->error_status = 500;
-        er->error_status_text = "Internal Server Error";
-        er->error_msg = std::string("Embedding extraction failed: ") + e.what();
-        er->finished = true;
+      try {
+        target_.reset_kv_slot(free_slot);
+      } catch (...) {
       }
-      er->cv.notify_one();
+      slot_in_use[static_cast<size_t>(free_slot)] = 0;
+      failed_requests_.fetch_add(1, std::memory_order_relaxed);
+      char msg_buf[256];
+      std::snprintf(msg_buf, sizeof(msg_buf), "Embedding extraction failed: %.210s", e.what());
+      complete_embedding_request_fatal_noexcept(*active_embed, 500, "Internal Server Error", msg_buf);
+      active_embed.reset();
     }
   };
 
@@ -6569,29 +6566,36 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
     }
 
     // 3) Iteration-Level Continuous Batching Admission: fill all free KV slots up to `num_slots`!
+    // P1-2: Track popped batch request immediately in scheduler-owned `inflight_admit_req` so ANY exception
+    // in `RequestStreamState`, prompt preparation, or `active.push_back` is cleanly drained on fatal exit!
     while (static_cast<int>(active.size()) < num_slots) {
-      std::shared_ptr<BatchRequest> next_req;
       {
         std::lock_guard<std::mutex> lk(sched_mu_);
         if (pending_queue_.empty()) break;
-        next_req = std::move(pending_queue_.front());
+        inflight_admit_req = std::move(pending_queue_.front());
         pending_queue_.pop_front();
         pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
                                  std::memory_order_release);
       }
       if (stop_requested_.load(std::memory_order_acquire)) {
-        RequestStreamState tmp_st(next_req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
-                                  thought_end_tok_id_, muse_eot_tok_id_);
-        tmp_st.fail(503, "Service Unavailable", "Server shutting down");
+        try {
+          RequestStreamState tmp_st(inflight_admit_req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
+                                    thought_end_tok_id_, muse_eot_tok_id_);
+          tmp_st.fail(503, "Service Unavailable", "Server shutting down");
+        } catch (...) {
+        }
+        complete_batch_request_fatal_noexcept(*inflight_admit_req, 503, "Service Unavailable", "Server shutting down");
+        inflight_admit_req.reset();
         break;
       }
-      if (!admit_to_free_slot(next_req)) {
+      if (!admit_to_free_slot(inflight_admit_req)) {
         std::lock_guard<std::mutex> lk(sched_mu_);
-        pending_queue_.push_front(std::move(next_req));
+        pending_queue_.push_front(std::move(inflight_admit_req));
         pending_req_count_.store(static_cast<int>(pending_queue_.size() + pending_embed_queue_.size()),
                                  std::memory_order_release);
         break;
       }
+      inflight_admit_req.reset();
     }
 
     // 4) Prune any active slots (prefilling or decoding) whose clients disconnected!
@@ -7116,51 +7120,58 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
     refresh_telemetry_snapshot(/*solo_running=*/false, 0);
   }
   } catch (const std::exception& e) {
+    had_fatal_err = true;
+    std::snprintf(fatal_msg_buf, sizeof(fatal_msg_buf), "Scheduler fatal error: %.220s", e.what());
     try {
-      fatal_err = e.what();
-      set_fatal_error(fatal_err);
-      std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled exception: %s\n", fatal_err.c_str());
+      set_fatal_error(fatal_msg_buf);
+      std::fprintf(stderr, "[SERVER][FATAL] %s\n", fatal_msg_buf);
     } catch (...) {
     }
     stop_requested_.store(true, std::memory_order_release);
   } catch (...) {
+    had_fatal_err = true;
+    std::snprintf(fatal_msg_buf, sizeof(fatal_msg_buf), "Scheduler fatal error: unknown non-std exception");
     try {
-      fatal_err = "unknown non-std exception";
-      set_fatal_error(fatal_err);
-      std::fprintf(stderr, "[SERVER][FATAL] Scheduler thread caught unhandled non-std exception\n");
+      set_fatal_error(fatal_msg_buf);
+      std::fprintf(stderr, "[SERVER][FATAL] %s\n", fatal_msg_buf);
     } catch (...) {
     }
     stop_requested_.store(true, std::memory_order_release);
   }
 
-  const int term_status = fatal_err.empty() ? 503 : 500;
-  const std::string_view term_text = fatal_err.empty() ? "Service Unavailable" : "Internal Server Error";
-  const std::string term_msg =
-      fatal_err.empty() ? std::string("Server shutting down") : ("Scheduler fatal error: " + fatal_err);
+  // P0-5 / P1-1 / P1-2 / P1-3: Strictly zero-allocation `noexcept` fatal/shutdown cleanup!
+  // Uses fixed `string_view` views + `deque::swap()` (zero heap allocation!) so secondary `bad_alloc`
+  // can NEVER escape into `std::terminate()`, and drains every solo, inflight, active, and queued request.
+  const int term_status = had_fatal_err ? 500 : 503;
+  const std::string_view term_text = had_fatal_err ? std::string_view("Internal Server Error")
+                                                   : std::string_view("Service Unavailable");
+  const std::string_view term_msg = had_fatal_err ? std::string_view(fatal_msg_buf)
+                                                  : std::string_view("Server shutting down");
 
-  // Shutdown/fatal cleanup: wrap every teardown and request-completion step in try/catch AND route
-  // all fallback completions through zero-allocation `noexcept` helpers so even secondary `bad_alloc`
-  // throws NEVER hang `stream=true, n>1` shared sinks or `/v1/embeddings` waiters (CX R3 P0-3 / R4 P1-8).
-  if (active_solo_req) {
+  auto fail_and_complete_req = [&](std::shared_ptr<BatchRequest>& req) noexcept {
+    if (!req) return;
     try {
       bool already_done = false;
       {
-        std::lock_guard<std::mutex> slk(active_solo_req->mu);
-        already_done = active_solo_req->finished;
+        std::lock_guard<std::mutex> slk(req->mu);
+        already_done = req->finished;
       }
       if (!already_done) {
-        RequestStreamState tmp_st(active_solo_req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
+        RequestStreamState tmp_st(req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
                                   thought_end_tok_id_, muse_eot_tok_id_);
         tmp_st.fail(term_status, term_text, term_msg);
       }
     } catch (...) {
     }
-    complete_batch_request_fatal_noexcept(*active_solo_req, term_status, term_text, term_msg);
-    active_solo_req.reset();
-  }
+    complete_batch_request_fatal_noexcept(*req, term_status, term_text, term_msg);
+    req.reset();
+  };
+
+  fail_and_complete_req(active_solo_req);
+  fail_and_complete_req(inflight_admit_req);
   for (auto& as : active) {
     try {
-      as.st->fail(term_status, term_text, term_msg);
+      if (as.st) as.st->fail(term_status, term_text, term_msg);
     } catch (...) {
     }
     if (as.st && as.st->req) {
@@ -7173,31 +7184,26 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
   active.clear();
   active_slot_count_.store(0, std::memory_order_release);
 
+  if (active_embed) {
+    complete_embedding_request_fatal_noexcept(*active_embed, term_status, term_text, term_msg);
+    active_embed.reset();
+  }
+  if (inflight_embed_req) {
+    complete_embedding_request_fatal_noexcept(*inflight_embed_req, term_status, term_text, term_msg);
+    inflight_embed_req.reset();
+  }
+
   std::deque<std::shared_ptr<BatchRequest>> leftover;
   std::deque<std::shared_ptr<EmbeddingRequest>> leftover_emb;
-  if (active_embed) {
-    leftover_emb.push_back(std::move(active_embed));
-  }
   {
     std::lock_guard<std::mutex> lk(sched_mu_);
     scheduler_stopped_ = true;
     leftover.swap(pending_queue_);
-    while (!pending_embed_queue_.empty()) {
-      leftover_emb.push_back(std::move(pending_embed_queue_.front()));
-      pending_embed_queue_.pop_front();
-    }
+    leftover_emb.swap(pending_embed_queue_);
     pending_req_count_.store(0, std::memory_order_release);
   }
   for (auto& req : leftover) {
-    try {
-      RequestStreamState tmp_st(req, tok_, cfg_, is_muse, muse_start_tok_id_, content_start_tok_id_,
-                                thought_end_tok_id_, muse_eot_tok_id_);
-      tmp_st.fail(term_status, term_text, term_msg);
-    } catch (...) {
-    }
-    if (req) {
-      complete_batch_request_fatal_noexcept(*req, term_status, term_text, term_msg);
-    }
+    fail_and_complete_req(req);
   }
   for (auto& er : leftover_emb) {
     if (er) {

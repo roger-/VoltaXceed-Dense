@@ -505,48 +505,69 @@ class ResponseStateStore;
 struct CanonicalChatInput;
 struct CanonicalChatOutcome;
 
-// P1-8: Zero-allocation `noexcept` fatal request completion helpers shared across scheduler fatal cleanup
-// and unit tests. Guarantees that even if a secondary exception (e.g. `std::bad_alloc` while copying error
-// text or formatting SSE frames) occurs during fatal teardown:
-//   - individual `BatchRequest` ALWAYS sets `error_status` & `finished = true` and notifies `cv`,
-//   - multi-choice `stream=true, n>1` shared sink ALWAYS increments `finished_children` ONCE (via atomic
-//     `sink_child_completed` guard) and notifies `shared_sink->cv`, and
-//   - `EmbeddingRequest` ALWAYS sets `error_status` & `finished = true` and notifies `cv`!
+// P1-1 / P1-3 / P1-8: Unified zero-allocation `noexcept` shared-sink & fatal request completion helpers!
+//   - `complete_shared_sink_child_error_noexcept`: once `sink_child_completed.exchange(true)` is claimed,
+//     ALL potentially-throwing operations (string copies, SSE finalize) are isolated inside try/catch so
+//     `finished_children += 1` and `cv.notify_all()` ALWAYS execute `noexcept` (P1-1).
+//   - `complete_batch_request_fatal_noexcept`: NEVER overwrites `error_status` on a request that ALREADY
+//     completed/terminated (e.g. single SSE stream after headers + error + `[DONE]`, P1-3), while still
+//     independently recovering any incomplete shared-sink child counter!
+//   - `complete_embedding_request_fatal_noexcept`: ALWAYS sets `finished = true` & notifies `cv` even on `bad_alloc`.
+template <typename BatchReqT, typename OnAllDoneLockedFn>
+void complete_shared_sink_child_error_noexcept(BatchReqT& req,
+                                               int status,
+                                               std::string_view status_text,
+                                               std::string_view message,
+                                               OnAllDoneLockedFn&& on_all_done_locked) noexcept {
+  if (!req.multi_choice || !req.shared_sink) return;
+  if (req.sink_child_completed.exchange(true, std::memory_order_acq_rel)) return;
+  {
+    std::lock_guard<std::mutex> slk(req.shared_sink->mu);
+    if (req.shared_sink->first_error_status == 0) {
+      req.shared_sink->first_error_status = status;
+      try {
+        req.shared_sink->first_error_text.assign(status_text);
+        req.shared_sink->first_error_msg.assign(message);
+      } catch (...) {
+      }
+    }
+    req.shared_sink->finished_children += 1;
+    try {
+      on_all_done_locked(*req.shared_sink);
+    } catch (...) {
+    }
+  }
+  req.shared_sink->cv.notify_all();
+}
+
 template <typename BatchReqT>
 void complete_batch_request_fatal_noexcept(BatchReqT& req,
                                            int status,
                                            std::string_view status_text,
                                            std::string_view message) noexcept {
+  bool need_notify_req = false;
   {
     std::lock_guard<std::mutex> lk(req.mu);
-    if (req.error_status == 0) {
-      req.error_status = status;
-      try {
-        req.error_status_text.assign(status_text);
-        req.error_msg.assign(message);
-      } catch (...) {
-      }
-    }
-    req.finished = true;
-  }
-  req.cv.notify_one();
-
-  if (req.multi_choice && req.shared_sink &&
-      !req.sink_child_completed.exchange(true, std::memory_order_acq_rel)) {
-    {
-      std::lock_guard<std::mutex> slk(req.shared_sink->mu);
-      if (req.shared_sink->first_error_status == 0) {
-        req.shared_sink->first_error_status = status;
+    // P1-3: NEVER mutate `error_status` if this request already completed (e.g. SSE stream already emitted
+    // error frame + `[DONE]` and set `finished = true` with `error_status == 0`!).
+    if (!req.finished) {
+      if (req.error_status == 0) {
+        req.error_status = status;
         try {
-          req.shared_sink->first_error_text.assign(status_text);
-          req.shared_sink->first_error_msg.assign(message);
+          req.error_status_text.assign(status_text);
+          req.error_msg.assign(message);
         } catch (...) {
         }
       }
-      req.shared_sink->finished_children += 1;
+      req.finished = true;
+      need_notify_req = true;
     }
-    req.shared_sink->cv.notify_one();
   }
+  if (need_notify_req) req.cv.notify_all();
+
+  // Decoupled from `req.finished`: if `fail()` threw AFTER setting `req.finished` but BEFORE claiming
+  // the shared sink counter, still guarantee `finished_children += 1` + notify!
+  complete_shared_sink_child_error_noexcept(req, status, status_text, message, [](auto&) {});
 }
 
 template <typename EmbedReqT>
@@ -554,19 +575,23 @@ void complete_embedding_request_fatal_noexcept(EmbedReqT& er,
                                                int status,
                                                std::string_view status_text,
                                                std::string_view message) noexcept {
+  bool need_notify = false;
   {
     std::lock_guard<std::mutex> elk(er.mu);
-    if (er.error_status == 0) {
-      er.error_status = status;
-      try {
-        er.error_status_text.assign(status_text);
-        er.error_msg.assign(message);
-      } catch (...) {
+    if (!er.finished) {
+      if (er.error_status == 0) {
+        er.error_status = status;
+        try {
+          er.error_status_text.assign(status_text);
+          er.error_msg.assign(message);
+        } catch (...) {
+        }
       }
+      er.finished = true;
+      need_notify = true;
     }
-    er.finished = true;
   }
-  er.cv.notify_one();
+  if (need_notify) er.cv.notify_all();
 }
 
 #if defined(AXD_HAVE_CUDA)
