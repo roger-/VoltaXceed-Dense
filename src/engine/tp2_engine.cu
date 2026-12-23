@@ -720,6 +720,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     int32_t* d_all_tree_slots_swa = nullptr;
 
     int max_q_local = 0;
+    int max_n_head_local = 0;
     int max_kv_local = 0;
     int max_ff_local = 0;
 
@@ -730,6 +731,8 @@ struct HybridDenseEngine::Tp2Impl::State {
     float* d_k_raw = nullptr;
     float* d_v_raw = nullptr;
     float* d_attn_gate = nullptr;
+    float* d_split_val = nullptr;
+    float* d_split_meta = nullptr;
     float* d_proj_tmp = nullptr;
     float* d_gate_buf = nullptr;
     float* d_up_buf = nullptr;
@@ -896,6 +899,7 @@ struct HybridDenseEngine::Tp2Impl::State {
   bool cuda_graph_disabled = false;
   bool pf_prof_enabled = false;
   bool dec_prof_enabled = false;
+  int decode_split_S = 0;  // VXD_DECODE_SPLIT: split-K flash-decoding split factor (>0 = enabled).
   int pf_prof_chunks = 0;
   int pf_prof_tokens = 0;
   int dec_prof_steps = 0;
@@ -1169,6 +1173,14 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     if (const char* dg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); dg && dg[0] == '1') {
       cuda_graph_disabled = true;
+    }
+    if (const char* ds = std::getenv("VXD_DECODE_SPLIT"); ds && ds[0] != '\0') {
+      errno = 0;
+      char* endp = nullptr;
+      const long v = std::strtol(ds, &endp, 10);
+      if (errno != ERANGE && endp && endp != ds && *endp == '\0' && v > 0) {
+        decode_split_S = static_cast<int>(std::clamp<long>(v, 1, 64));
+      }
     }
 
     // Copy host token embedding table once (shared by both ranks).
@@ -1475,6 +1487,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         const int kv_off = kv_h0 * ls.head_dim;
 
         rs.max_q_local = std::max(rs.max_q_local, rt.q_local);
+        rs.max_n_head_local = std::max(rs.max_n_head_local, rt.n_head_local);
         rs.max_kv_local = std::max(rs.max_kv_local, rt.kv_local);
         if (ls.has_attn_gate) any_attn_gate = true;
 
@@ -1682,6 +1695,13 @@ struct HybridDenseEngine::Tp2Impl::State {
       AXD_TP2_CK(cudaMalloc(&rs.d_v_raw, mb * rs.max_kv_local * sizeof(float)));
       if (any_attn_gate) {
         AXD_TP2_CK(cudaMalloc(&rs.d_attn_gate, mb * rs.max_q_local * sizeof(float)));
+      }
+      if (decode_split_S > 0) {
+        const size_t split_m_max = static_cast<size_t>(kMaxSpecWindow);
+        AXD_TP2_CK(cudaMalloc(&rs.d_split_val, static_cast<size_t>(decode_split_S) * split_m_max *
+                                                   rs.max_q_local * sizeof(float)));
+        AXD_TP2_CK(cudaMalloc(&rs.d_split_meta, static_cast<size_t>(decode_split_S) * split_m_max *
+                                                   rs.max_n_head_local * 2 * sizeof(float)));
       }
       AXD_TP2_CK(cudaMalloc(&rs.d_proj_tmp, mb * spec.n_embd * sizeof(float)));
       rs.gate_up_slab_bytes = 2ull * mb * rs.max_ff_local * sizeof(float);
@@ -3242,14 +3262,32 @@ struct HybridDenseEngine::Tp2Impl::State {
                   eff_d_positions, eff_d_batch_slots, rs.d_attn_out, rt.d_k_scale, rt.d_v_scale,
                   layer_pt, layer_pt_stride, attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
             } else {
-              attn_vtq_fused = kern::gpu::launch_flash_attention<KVF>(
-                  rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
-                  M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
-                  ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
-                  eff_d_positions, d_layer_slots, eff_d_tree_mask,
-                  rs.d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
-                  layer_pt, layer_pt_stride, layer_kv_slot_id,
-                  attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
+              bool did_split = false;
+              if constexpr (KVF == kern::gpu::kKvFmtInt8) {
+                const bool split_ok = (decode_split_S > 0) && !is_prefill_chunk && ls.head_dim == 128 &&
+                                      !can_fuse_attn_vtq;
+                if (split_ok) {
+                  kern::gpu::launch_flash_decode_split(
+                      rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
+                      M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
+                      ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                      eff_d_positions, d_layer_slots, eff_d_tree_mask, eff_d_prefix_ptr,
+                      layer_pt, layer_pt_stride, layer_kv_slot_id,
+                      layer_k_scale, layer_v_scale,
+                      decode_split_S, rs.d_split_val, rs.d_split_meta, rs.d_attn_out);
+                  did_split = true;
+                }
+              }
+              if (!did_split) {
+                attn_vtq_fused = kern::gpu::launch_flash_attention<KVF>(
+                    rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
+                    M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
+                    ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                    eff_d_positions, d_layer_slots, eff_d_tree_mask,
+                    rs.d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
+                    layer_pt, layer_pt_stride, layer_kv_slot_id,
+                    attn_vtq_rot_dst, /*write_attn_out=*/!can_fuse_attn_vtq);
+              }
             }
             pt1(ls.is_sliding ? 4 : 5);
           };

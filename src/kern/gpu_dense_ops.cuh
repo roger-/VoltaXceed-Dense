@@ -827,7 +827,10 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
     int page_table_stride = 0,
     int kv_slot_id = 0,
     __half* __restrict__ vtq_rot_f16_out = nullptr,
-    bool write_attn_out = true) {
+    bool write_attn_out = true,
+    int split_S = 1,
+    float* __restrict__ split_val = nullptr,
+    float* __restrict__ split_meta = nullptr) {
   static_assert(HEAD_DIM == 128 || HEAD_DIM == 256 || HEAD_DIM == 512, "Unsupported HEAD_DIM");
   constexpr bool kQuantDp4a = (KV_FMT == kKvFmtInt8 || KV_FMT == kKvFmtQ4Fwht);
   constexpr int kWarps = 8;
@@ -1029,15 +1032,22 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
   };
 
   const int ring_mod = kv_ring_cap;
-  if (hist_begin + warp < hist_end) {
+  // Split-K flash-decoding: blockIdx.z selects a 1/split_S slice of the KV history.
+  // split_S==1 (default) collapses to the full [hist_begin, hist_end) range -> identical to release.
+  const int s_split = static_cast<int>(blockIdx.z);
+  const int hist_len = hist_end - hist_begin;
+  const int split_chunk = (hist_len + split_S - 1) / split_S;
+  const int range_begin = hist_begin + s_split * split_chunk;
+  const int range_end = min(range_begin + split_chunk, hist_end);
+  if (range_begin + warp < range_end) {
     if (!is_sliding && page_tables) {
       const int32_t* slot_pt = page_tables + static_cast<size_t>(kv_slot_id) * static_cast<size_t>(page_table_stride);
-      for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
+      for (int t = range_begin + warp; t < range_end; t += kWarps) {
         attend_slot((static_cast<size_t>(slot_pt[t >> 4]) << 4) | static_cast<size_t>(t & 15));
       }
     } else {
-      int slot = is_sliding ? ((hist_begin + warp) % ring_mod) : (hist_begin + warp);
-      for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
+      int slot = is_sliding ? ((range_begin + warp) % ring_mod) : (range_begin + warp);
+      for (int t = range_begin + warp; t < range_end; t += kWarps) {
         attend_slot(static_cast<size_t>(slot));
         slot += kWarps;
         while (is_sliding && slot >= ring_mod) slot -= ring_mod;
@@ -1045,15 +1055,18 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
     }
   }
 
-  const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
-  for (int j = warp; j < M; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
-    if (visible && positions[j] >= min_pos) {
-      const size_t slot = kv_slots
-                              ? static_cast<size_t>(kv_slots[j])
-                              : kv_phys_token_idx(is_sliding, ring_mod, 0, page_tables, page_table_stride,
-                                                  kv_slot_id, eff_prefix_len + j);
-      attend_slot(slot);
+  // The diagonal / speculative-tree tokens are attended exactly once, by split 0 only.
+  if (s_split == 0) {
+    const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+    for (int j = warp; j < M; j += kWarps) {
+      const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
+      if (visible && positions[j] >= min_pos) {
+        const size_t slot = kv_slots
+                                ? static_cast<size_t>(kv_slots[j])
+                                : kv_phys_token_idx(is_sliding, ring_mod, 0, page_tables, page_table_stride,
+                                                    kv_slot_id, eff_prefix_len + j);
+        attend_slot(slot);
+      }
     }
   }
 
@@ -1090,7 +1103,23 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
     const int nb_vtq = n_head * kNBlk;
     const int b_base = h * kNBlk;
 
-    if constexpr (KV_FMT == kKvFmtQ4Fwht) {
+    if (split_meta != nullptr) {
+      // Split-K partial: unnormalized numerator + (g_max, g_sum) for k_flash_decode_reduce.
+      const int vm_base = ((s_split * M + m) * n_head + h) * HEAD_DIM;
+      const int meta_base = ((s_split * M + m) * n_head + h) * 2;
+      if (lane == 0) {
+        split_meta[meta_base] = g_max;
+        split_meta[meta_base + 1] = g_sum;
+      }
+#pragma unroll
+      for (int u = 0; u < kN; ++u) {
+        const int d = u * 32 + lane;
+        float val = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], w_scale[w], val);
+        split_val[vm_base + d] = val;
+      }
+    } else if constexpr (KV_FMT == kKvFmtQ4Fwht) {
 #pragma unroll
       for (int blk = 0; blk < kNBlk; ++blk) {
         float out_v[4];
@@ -1143,6 +1172,35 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
       }
     }
   }
+}
+
+// ---- Split-K flash-decoding merge: combine split_S partial states per (head, token) into attn_out. ----
+template <int HEAD_DIM = 128>
+static __global__ void __launch_bounds__(128) k_flash_decode_reduce(
+    int M, int n_head, int split_S,
+    const float* __restrict__ split_val,
+    const float* __restrict__ split_meta,
+    float* __restrict__ attn_out) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int m = static_cast<int>(blockIdx.y);
+  const int d = static_cast<int>(threadIdx.x);
+  float g_max = -1e30f;
+  for (int s = 0; s < split_S; ++s) {
+    const int meta_base = ((s * M + m) * n_head + h) * 2;
+    if (split_meta[meta_base + 1] > 0.0f) g_max = fmaxf(g_max, split_meta[meta_base]);
+  }
+  float g_sum = 0.0f;
+  float acc = 0.0f;
+  for (int s = 0; s < split_S; ++s) {
+    const int meta_base = ((s * M + m) * n_head + h) * 2;
+    const float gs = split_meta[meta_base + 1];
+    if (gs > 0.0f) {
+      const float scale = __expf(split_meta[meta_base] - g_max);
+      g_sum += gs * scale;
+      acc += split_val[((s * M + m) * n_head + h) * HEAD_DIM + d] * scale;
+    }
+  }
+  attn_out[(static_cast<size_t>(m) * n_head + h) * HEAD_DIM + d] = (g_sum > 0.0f) ? (acc / g_sum) : 0.0f;
 }
 
 // ---- 3. Online-Softmax Multi-Warp FlashDecoding with SWA Ring + Paged Global + Q4-FWHT + Tree Mask ----
@@ -2388,6 +2446,44 @@ static __global__ void __launch_bounds__(128, (FIXED_CHUNKS == 16) ? 1 : 2) k_fl
   (void)k_scale_cache; (void)v_scale_cache;
   (void)page_tables; (void)page_table_stride; (void)kv_slot_id;
 #endif
+}
+
+// Split-K flash-decoding launcher (decode path: M in [1, kMaxSpecWindow], int8 KV, head_dim 128,
+// plain attn_out). Splits the KV history across split_S blocks per (head, token), then merges.
+inline bool launch_flash_decode_split(
+    cudaStream_t stream,
+    const float* d_q,
+    const void* d_k_cache,
+    const void* d_v_cache,
+    int M, int prefix_len,
+    int n_head, int n_head_kv, int head_dim,
+    float attn_scale, float softcap,
+    bool is_sliding, int sliding_window, int kv_ring_cap,
+    const int32_t* d_positions,
+    const int32_t* d_kv_slots,
+    const uint32_t* d_tree_mask,
+    const int32_t* d_prefix_len_ptr,
+    const int32_t* d_page_tables,
+    int page_table_stride,
+    int kv_slot_id,
+    const __half* d_k_scale,
+    const __half* d_v_scale,
+    int split_S,
+    float* d_split_val,
+    float* d_split_meta,
+    float* d_attn_out) {
+  (void)head_dim;  // The split path is head_dim==128 only (kernel templated on 128).
+  const dim3 split_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M), static_cast<unsigned>(split_S));
+  k_flash_tree_attention_fast<kKvFmtInt8, 128><<<split_grid, 256, 0, stream>>>(
+      d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+      attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+      d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr,
+      d_page_tables, page_table_stride, kv_slot_id, nullptr, /*write_attn_out=*/false,
+      split_S, d_split_val, d_split_meta);
+  const dim3 reduce_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
+  k_flash_decode_reduce<128><<<reduce_grid, 128, 0, stream>>>(
+      M, n_head, split_S, d_split_val, d_split_meta, d_attn_out);
+  return true;
 }
 
 template <int KV_FMT = 0>
