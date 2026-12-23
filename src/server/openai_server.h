@@ -548,10 +548,11 @@ void complete_batch_request_fatal_noexcept(BatchReqT& req,
   bool need_notify_req = false;
   {
     std::lock_guard<std::mutex> lk(req.mu);
-    // P1-3: NEVER mutate `error_status` if this request already completed (e.g. SSE stream already emitted
-    // error frame + `[DONE]` and set `finished = true` with `error_status == 0`!).
+    // P1-3: NEVER mutate `error_status` if this request already completed OR already pushed HTTP 200 SSE
+    // headers onto its single-stream socket (would append a corrupt `HTTP/1.1 500` after an active SSE body!).
     if (!req.finished) {
-      if (req.error_status == 0) {
+      const bool sse_committed = req.sse_headers_pushed.load(std::memory_order_acquire);
+      if (!sse_committed && req.error_status == 0) {
         req.error_status = status;
         try {
           req.error_status_text.assign(status_text);

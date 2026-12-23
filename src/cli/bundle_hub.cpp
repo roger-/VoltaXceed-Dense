@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -2119,14 +2120,11 @@ RevPersistStatus try_persist_verified_rev_refs(
     const std::filesystem::path& repo_dir,
     const std::vector<VerifiedRevUpdate>& updates,
     bool quiet,
-    std::string* out_warning) {
-  if (updates.empty()) return RevPersistStatus::Persisted;
-  bool any_write = false;
-  for (const auto& u : updates) {
-    if (u.needs_rev_write && !u.file_path.empty() && !u.provenance_token.empty()) {
-      any_write = true;
-      break;
-    }
+    std::string* out_warning,
+    const std::function<void()>& after_verified_under_lock) {
+  if (updates.empty()) {
+    if (after_verified_under_lock) after_verified_under_lock();
+    return RevPersistStatus::Persisted;
   }
   auto verify_all_live = [&]() -> bool {
     std::error_code ec;
@@ -2155,65 +2153,116 @@ RevPersistStatus try_persist_verified_rev_refs(
     return true;
   };
 
-  std::vector<fs::path> staged_tmps;
-  try {
-    RepoPullLock lock(repo_dir);
-    // P0-3 & P0-5: Re-verify EVERY selected file (both files needing `.vxd_rev` updates AND already-up-to-date
-    // siblings!) AFTER acquiring `RepoPullLock` so a concurrent pull replacing main to commit B while drafter
-    // keeps identical bytes can NEVER stamp commit A or return a mixed-commit bundle!
-    if (!verify_all_live()) {
-      return RevPersistStatus::FilesChangedUnderLock;
-    }
-    if (!any_write) return RevPersistStatus::Persisted;
-
-    std::vector<std::pair<fs::path, fs::path>> swaps;
-    swaps.reserve(updates.size());
+  auto any_sidecar_needs_update = [&]() -> bool {
     for (const auto& u : updates) {
-      if (!u.needs_rev_write || u.file_path.empty() || u.provenance_token.empty()) continue;
+      if (u.file_path.empty() || u.provenance_token.empty()) continue;
       fs::path prov_dst = u.file_path;
       prov_dst += ".vxd_rev";
       bool up_to_date = false;
       const std::string body =
           build_merged_rev_sidecar_content(prov_dst, u.provenance_token, u.requested_ref, &up_to_date);
-      if (up_to_date || body.empty()) continue;
-      fs::path prov_tmp = prov_dst;
-      prov_tmp += ".vxd_dl";
-      {
-        std::ofstream out(prov_tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-          vx::fail("cannot open staged sidecar '{}'", vx::platform::path_to_utf8(prov_tmp));
-        }
-        out.write(body.data(), static_cast<std::streamsize>(body.size()));
-        out.flush();
-        out.close();
-        if (!out) {
-          vx::fail("failed writing staged sidecar '{}'", vx::platform::path_to_utf8(prov_tmp));
-        }
-      }
-      staged_tmps.push_back(prov_tmp);
-      swaps.emplace_back(prov_tmp, prov_dst);
+      if (!up_to_date && !body.empty()) return true;
     }
-    if (!swaps.empty()) {
-      commit_staged_files_atomic(swaps);
-    }
-    return RevPersistStatus::Persisted;
+    return false;
+  };
+
+  // P0-4 & P1-4: Acquire `RepoPullLock` FIRST, then hold it continuously across:
+  //   (1) full SHA/size/provenance re-verification of EVERY selected file,
+  //   (2) lock-time re-evaluation & atomic write of ALL provenance `.vxd_rev` sidecars (never trusting stale pre-lock `needs_rev_write`!),
+  //   (3) `after_verified_under_lock()` (e.g. `discover_model_bundle_from_paths()`)!
+  std::optional<RepoPullLock> lock;
+  std::string ro_err;
+  try {
+    lock.emplace(repo_dir);
   } catch (const std::exception& e) {
-    std::error_code rec;
-    for (const auto& tp : staged_tmps) fs::remove(tp, rec);
-    // Read-only cache fallback: still verify all files haven't changed before approving read-only cache hit!
+    ro_err = e.what();
+  }
+
+  if (lock.has_value()) {
     if (!verify_all_live()) {
       return RevPersistStatus::FilesChangedUnderLock;
     }
-    if (!any_write) return RevPersistStatus::ReadOnlySkipped;
+
+    std::vector<fs::path> staged_tmps;
+    bool write_failed = false;
+    try {
+      std::vector<std::pair<fs::path, fs::path>> swaps;
+      swaps.reserve(updates.size());
+      // P1-4: Re-evaluate `build_merged_rev_sidecar_content()` UNDER `RepoPullLock` for EVERY selected file
+      // with provenance so two commits sharing identical file bytes can NEVER end up with mixed `.vxd_rev`!
+      for (const auto& u : updates) {
+        if (u.file_path.empty() || u.provenance_token.empty()) continue;
+        fs::path prov_dst = u.file_path;
+        prov_dst += ".vxd_rev";
+        bool up_to_date = false;
+        const std::string body =
+            build_merged_rev_sidecar_content(prov_dst, u.provenance_token, u.requested_ref, &up_to_date);
+        if (up_to_date || body.empty()) continue;
+        fs::path prov_tmp = prov_dst;
+        prov_tmp += ".vxd_dl";
+        {
+          std::ofstream out(prov_tmp, std::ios::binary | std::ios::trunc);
+          if (!out) {
+            vx::fail("cannot open staged sidecar '{}'", vx::platform::path_to_utf8(prov_tmp));
+          }
+          out.write(body.data(), static_cast<std::streamsize>(body.size()));
+          out.flush();
+          out.close();
+          if (!out) {
+            vx::fail("failed writing staged sidecar '{}'", vx::platform::path_to_utf8(prov_tmp));
+          }
+        }
+        staged_tmps.push_back(prov_tmp);
+        swaps.emplace_back(prov_tmp, prov_dst);
+      }
+      if (!swaps.empty()) {
+        commit_staged_files_atomic(swaps);
+      }
+    } catch (const std::exception& e) {
+      write_failed = true;
+      ro_err = e.what();
+      std::error_code rec;
+      for (const auto& tp : staged_tmps) fs::remove(tp, rec);
+    }
+
+    if (write_failed) {
+      if (!verify_all_live()) {
+        return RevPersistStatus::FilesChangedUnderLock;
+      }
+      if (any_sidecar_needs_update()) {
+        const std::string msg =
+            std::string("cache appears read-only; verified cached bundle will be served without updating .vxd_rev (") +
+            ro_err + ")";
+        if (out_warning) *out_warning = msg;
+        if (!quiet) {
+          std::fprintf(stderr, "[HUB][WARN] %s\n", msg.c_str());
+        }
+      }
+      if (after_verified_under_lock) after_verified_under_lock();
+      return RevPersistStatus::ReadOnlySkipped;
+    }
+
+    // P0-4: Execute caller's post-verification discovery/check while STILL holding `RepoPullLock`!
+    if (after_verified_under_lock) after_verified_under_lock();
+    return RevPersistStatus::Persisted;
+  }
+
+  // Read-only cache mount (could not create lock file): verify files haven't changed, emit non-fatal warning if
+  // any `.vxd_rev` needed updating, and execute discovery callback cleanly.
+  if (!verify_all_live()) {
+    return RevPersistStatus::FilesChangedUnderLock;
+  }
+  if (any_sidecar_needs_update()) {
     const std::string msg =
         std::string("cache appears read-only; verified cached bundle will be served without updating .vxd_rev (") +
-        e.what() + ")";
+        ro_err + ")";
     if (out_warning) *out_warning = msg;
     if (!quiet) {
       std::fprintf(stderr, "[HUB][WARN] %s\n", msg.c_str());
     }
-    return RevPersistStatus::ReadOnlySkipped;
   }
+  if (after_verified_under_lock) after_verified_under_lock();
+  return RevPersistStatus::ReadOnlySkipped;
 }
 
 DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) {
@@ -2553,19 +2602,28 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       all_selected_checks.push_back({dst, want_id, spec.revision, exp_sha, rf.size, needs_write});
     }
     if (all_cached) {
-      if (!check_filter_main_model(cached_paths)) {
-        vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
-                 spec.filter, spec.repo_id());
-      }
-      // P0-3 & P0-5: Re-verify ALL selected files under `RepoPullLock` (including pure cache hits with 0 sidecar writes)!
-      const RevPersistStatus pst = try_persist_verified_rev_refs(repo_dir, all_selected_checks, opts.quiet);
-      if (pst != RevPersistStatus::FilesChangedUnderLock) {
+      // P0-3, P0-4, P1-4: Hold `RepoPullLock` continuously across SHA/size re-verification of ALL selected files,
+      // lock-time re-evaluation & atomic update of ALL `.vxd_rev` sidecars, MainModel header check, AND
+      // `discover_model_bundle_from_paths()` so no concurrent pull can swap `@v1` -> `@v2` mid-discovery!
+      DiscoveredBundle discovered;
+      bool have_discovered = false;
+      const RevPersistStatus pst = try_persist_verified_rev_refs(
+          repo_dir, all_selected_checks, opts.quiet, nullptr,
+          [&]() {
+            if (!check_filter_main_model(cached_paths)) {
+              vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
+                       spec.filter, spec.repo_id());
+            }
+            discovered = discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+            have_discovered = true;
+          });
+      if (pst != RevPersistStatus::FilesChangedUnderLock && have_discovered) {
         if (!opts.quiet) {
           for (const auto& rf : selected) {
             std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
           }
         }
-        return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+        return discovered;
       }
     }
   }

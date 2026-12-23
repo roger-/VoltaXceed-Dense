@@ -1314,11 +1314,17 @@ TopologySelection select_optimal_gpu_topology(
             ga.vram_free_bytes, ga.hbm_bw_gbs, gb.vram_free_bytes, gb.hbm_bw_gbs,
             {}, g0_ex, g1_ex, base_opts.kv_pool_tokens, need_full_head_rank0);
         if (!dec.fits_both_gpus) continue;
-        // For homogeneous symmetric pairs without asymmetric vision reserve pressure, also check `try_eval`
-        // at `probe_ctx` so baseline FFN 100% Full-VRAM invariant matches single-GPU scoring:
+        // P1-6: Match `axd_main.cpp`'s exact >3% free-VRAM asymmetry threshold!
+        // Evaluate symmetric GPU pairs (`|f0 - f1| / max(f0, f1) <= 3%`) with symmetric `env` (`tp_rank_share = 0`),
+        // and genuinely asymmetric pairs (`> 3%` free VRAM diff with `|dec.ratio0 - 0.5| > 0.01`) with their ACTUAL
+        // per-rank ratios (`dec.ratio0` on rank 0, `1 - dec.ratio0` on rank 1) against each rank's own VRAM budget!
         bool full = false;
-        double ffn_r = 0.0;
         uint64_t sp_try = 0;
+        const double f0_b = static_cast<double>(ga.vram_free_bytes);
+        const double f1_b = static_cast<double>(gb.vram_free_bytes);
+        const double fmax_b = std::max(f0_b, f1_b);
+        const bool pair_is_vram_asym = (fmax_b > 0.0 && std::abs(f0_b - f1_b) / fmax_b > 0.03);
+        const bool is_asym_split = pair_is_vram_asym && (std::abs(dec.ratio0 - 0.5f) > 0.01f);
         PlanOptions probe_po = base_opts;
         probe_po.max_context = probe_ctx;
         probe_po.tp_world = 2;
@@ -1329,16 +1335,44 @@ TopologySelection select_optimal_gpu_topology(
         if (lora_vram_tp2 > 0) probe_po.lora_vram_bytes = lora_vram_tp2;
         probe_po.tp_keep_full_head_on_rank0 = need_full_head_rank0;
         try {
-          const auto sp = build_split_plan(model, env, probe_po);
-          full = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer && sp.head_in_vram);
-          ffn_r = sp.ffn_vram_ratio;
-          sp_try = (sp.usable_vram_budget > sp.total_vram_used_bytes)
-                       ? (sp.usable_vram_budget - sp.total_vram_used_bytes)
-                       : 0ull;
+          if (is_asym_split) {
+            HardwareEnvelope env0 = make_env_single(ga);
+            HardwareEnvelope env1 = make_env_single(gb);
+            env0.gddr_bw_gbs = std::min(ga.hbm_bw_gbs, gb.hbm_bw_gbs);
+            env1.gddr_bw_gbs = env0.gddr_bw_gbs;
+            PlanOptions po0 = probe_po;
+            po0.tp_rank_share = static_cast<double>(dec.ratio0);
+            PlanOptions po1 = probe_po;
+            po1.tp_rank_share = 1.0 - static_cast<double>(dec.ratio0);
+            po1.drafter_vram_bytes = dflash_sharded ? df_ctx : 0ull;
+            po1.drafter_loaded = dflash_sharded && (po1.drafter_vram_bytes > 0);
+            po1.mmproj_vram_bytes = 0;
+            po1.mmproj_optional_vram_bytes = 0;
+            po1.mmproj_offload_activation_bytes = 0;
+            po1.mmproj_post_engine_reserve_bytes = 0;
+            po1.tp_keep_full_head_on_rank0 = false;
+            const auto sp0 = build_split_plan(model, env0, po0);
+            const auto sp1 = build_split_plan(model, env1, po1);
+            const bool f0 = (sp0.ffn_vram_ratio >= 0.999 && sp0.attn_layers_in_vram == model.n_layer && sp0.head_in_vram);
+            const bool f1 = (sp1.ffn_vram_ratio >= 0.999 && sp1.attn_layers_in_vram == model.n_layer && sp1.head_in_vram);
+            full = (f0 && f1);
+            const uint64_t s0 = (sp0.usable_vram_budget > sp0.total_vram_used_bytes)
+                                    ? (sp0.usable_vram_budget - sp0.total_vram_used_bytes)
+                                    : 0ull;
+            const uint64_t s1 = (sp1.usable_vram_budget > sp1.total_vram_used_bytes)
+                                    ? (sp1.usable_vram_budget - sp1.total_vram_used_bytes)
+                                    : 0ull;
+            sp_try = std::min(s0, s1);
+          } else {
+            const auto sp = build_split_plan(model, env, probe_po);
+            full = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer && sp.head_in_vram);
+            sp_try = (sp.usable_vram_budget > sp.total_vram_used_bytes)
+                         ? (sp.usable_vram_budget - sp.total_vram_used_bytes)
+                         : 0ull;
+          }
         } catch (...) {
           full = false;
         }
-        (void)ffn_r;
         if (!full) continue;
         const uint64_t margin = 512ull << 20;
         const uint64_t u0 = (ga.vram_free_bytes > margin) ? (ga.vram_free_bytes - margin) : ga.vram_free_bytes;
@@ -1816,17 +1850,21 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
   for (int c : ladder) {
     if (c >= 4096 && fits_ctx(c, /*require_full_vram=*/true, /*allow_tight_margin=*/false)) return c;
   }
-  // Pass 2: if model requires hybrid offload (e.g. 12 GB GPU), pick a clean hybrid tier in [4096..16384].
+  // Pass 2: if model requires hybrid offload (e.g. 12 GB GPU), pick a clean hybrid tier in [4096..16384]
+  // (also allowing exact `c == min_required_ctx` for long single-GPU `--prefill-only` runs, P1-5).
   for (int c : ladder) {
-    if (c >= 4096 && c <= 16384 && fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/false)) return c;
+    if (c >= 4096 && (c <= 16384 || (min_required_ctx > 0 && c == min_required_ctx)) &&
+        fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/false)) return c;
   }
   // Pass 3 (P1-4 & P1-6): ALWAYS evaluate smaller valid context tiers down to `256` & `128`!
   for (int c : ladder) {
     if (c < 4096 && fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/false)) return c;
   }
-  // Pass 4: tight-fit pass using `usable_vram_budget` directly (WDDM/TCC margin already deducted inside `build_split_plan`).
+  // Pass 4: tight-fit pass using `usable_vram_budget` directly (WDDM/TCC margin already deducted inside `build_split_plan`),
+  // also allowing exact `c == min_required_ctx` so single-GPU hybrid `--prefill-only` succeeds (P1-5).
   for (int c : ladder) {
-    if (c <= 4096 && fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/true)) return c;
+    if ((c <= 4096 || (min_required_ctx > 0 && c == min_required_ctx)) &&
+        fits_ctx(c, /*require_full_vram=*/false, /*allow_tight_margin=*/true)) return c;
   }
   vx::fail("dense_planner: --ctx auto could not find any context length in [{}, {}] that fits VRAM on '{}' "
            "(free={:.2f} GiB, tp={}, slots={}); try --kv-q4, fewer --max-slots, --no-drafter, or --tensor-split auto",

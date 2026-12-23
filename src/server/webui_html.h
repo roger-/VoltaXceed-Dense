@@ -224,9 +224,14 @@ const CHAT_KEY_PREFIX = "vxd_chat_";
 const LEGACY_CHATS_KEY = "vxd_chats";
 const CHAT_MIGRATED_KEY = "vxd_chat_migrated_v2";
 const IDB_MIGRATED_META_KEY = "migrated_v2";
+const FB_KEY_PREFIX = "vxd_fb_";
+const FB_SAVE_PREFIX = "vxd_fb_save_";
+const FB_DEL_PREFIX = "vxd_fb_del_";
+const FB_KEYS_INDEX = "vxd_fb_keys";
 const IDB_NAME = "vxd_chat_db";
 const IDB_VER = 1;
 let msgIdSeq = 0;
+let fbWriteSeq = 0;
 function makeChatId(){ return "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7); }
 function makeMsgId(){ return "m_" + Date.now() + "_" + (++msgIdSeq) + "_" + Math.random().toString(36).slice(2, 7); }
 function normalizeChatMessages(chatId, msgs){
@@ -408,6 +413,148 @@ function withChatStoreLock(fn){
 }
 )HTML";
 
+    static constexpr std::string_view kPart2e = R"HTML(function isIdbOutageFallbackMode(){
+  return Boolean(typeof indexedDB !== "undefined" && indexedDB && typeof indexedDB.open === "function");
+}
+function listFallbackKeys(){
+  const keys = new Set();
+  try {
+    const raw = localStorage.getItem(FB_KEYS_INDEX);
+    if (raw){
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)){
+        for (const k of arr){
+          if (typeof k === "string" && (k.startsWith(FB_SAVE_PREFIX) || k.startsWith(FB_DEL_PREFIX)) && localStorage.getItem(k) !== null){
+            keys.add(k);
+          }
+        }
+      }
+    }
+  } catch {}
+  try {
+    if (typeof localStorage.length === "number" && typeof localStorage.key === "function"){
+      for (let i = 0; i < localStorage.length; i++){
+        const k = localStorage.key(i);
+        if (k && (k.startsWith(FB_SAVE_PREFIX) || k.startsWith(FB_DEL_PREFIX))) keys.add(k);
+      }
+    }
+  } catch {}
+  return Array.from(keys);
+}
+function readFallbackEntries(){
+  const entries = [];
+  for (const k of listFallbackKeys()){
+    try {
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      const obj = JSON.parse(raw);
+      if (!obj || !obj.chatId) continue;
+      entries.push({ key: k, kind: obj.kind || (k.startsWith(FB_DEL_PREFIX) ? "del" : "save"), chatId: String(obj.chatId), rec: obj.rec || null, ownedIds: obj.ownedIds || [], baseIds: obj.baseIds, deletedMsgIds: obj.deletedMsgIds || [], ts: obj.ts || 0, seq: obj.seq || 0 });
+    } catch {}
+  }
+  entries.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
+  return entries;
+}
+function registerFallbackKey(k){
+  const cur = listFallbackKeys();
+  if (!cur.includes(k)) cur.push(k);
+  localStorage.setItem(FB_KEYS_INDEX, JSON.stringify(cur));
+}
+function removeCommittedFallbackKeys(committedKeys){
+  if (!committedKeys || !committedKeys.length) return;
+  const delSet = new Set(committedKeys);
+  for (const k of committedKeys){
+    try { localStorage.removeItem(k); } catch {}
+  }
+  try {
+    const rem = listFallbackKeys().filter(k => !delSet.has(k));
+    if (rem.length) localStorage.setItem(FB_KEYS_INDEX, JSON.stringify(rem));
+    else if (localStorage.getItem(FB_KEYS_INDEX) !== null) localStorage.removeItem(FB_KEYS_INDEX);
+  } catch {}
+}
+function applyFallbackEntriesOverlay(byId, tombstones, markSaveFailed){
+  const entries = readFallbackEntries();
+  for (const e of entries){
+    if (e.kind === "del"){
+      byId.delete(e.chatId);
+      tombstones[e.chatId] = Math.max(tombstones[e.chatId] || 0, e.ts || Date.now());
+    } else if (e.kind === "save" && e.rec){
+      if (tombstones[e.chatId] && tombstones[e.chatId] >= (e.ts || 0)) continue;
+      const prev = byId.has(e.chatId) ? serializeChatRecord(byId.get(e.chatId)) : null;
+      const merged = computeMergedRecord(attachChatMeta(serializeChatRecord(e.rec)), prev, {
+        candidateMessages: e.rec.messages,
+        ownedIds: e.ownedIds,
+        baseIds: e.baseIds,
+        deletedMsgIds: e.deletedMsgIds
+      });
+      const wrapped = attachChatMeta(merged);
+      if (markSaveFailed){
+        wrapped.saveFailed = true;
+        wrapped.saveErrorMsg = t("storageFull");
+      }
+      byId.set(e.chatId, wrapped);
+    }
+  }
+}
+async function reconcileFallbackWritesToIdb(){
+  const entries = readFallbackEntries();
+  if (!entries.length) return { ok: true, count: 0 };
+  const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
+    const idxReq = metaStore.get("index");
+    idxReq.onerror = () => failTx(idxReq.error);
+    idxReq.onsuccess = () => {
+      const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
+        ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
+        : { key: "index", ids: [], tombstones: {} };
+      const processNext = i => {
+        if (i >= entries.length){
+          const putIdx = metaStore.put(curIdx);
+          putIdx.onerror = () => failTx(putIdx.error);
+          putIdx.onsuccess = () => setRes(entries.map(x => x.key));
+          return;
+        }
+        const e = entries[i];
+        if (e.kind === "del"){
+          curIdx.ids = curIdx.ids.filter(id => id !== e.chatId);
+          curIdx.tombstones[e.chatId] = Math.max(curIdx.tombstones[e.chatId] || 0, e.ts || Date.now());
+          const dReq = chatStore.delete(e.chatId);
+          dReq.onerror = () => failTx(dReq.error);
+          dReq.onsuccess = () => processNext(i + 1);
+          return;
+        }
+        if (curIdx.tombstones[e.chatId] || !e.rec){
+          processNext(i + 1);
+          return;
+        }
+        const gReq = chatStore.get(e.chatId);
+        gReq.onerror = () => failTx(gReq.error);
+        gReq.onsuccess = () => {
+          const stored = gReq.result ? serializeChatRecord(gReq.result) : null;
+          const rec = computeMergedRecord(attachChatMeta(serializeChatRecord(e.rec)), stored, {
+            candidateMessages: e.rec.messages,
+            ownedIds: e.ownedIds,
+            baseIds: e.baseIds,
+            deletedMsgIds: e.deletedMsgIds
+          });
+          const pReq = chatStore.put(rec);
+          pReq.onerror = () => failTx(pReq.error);
+          pReq.onsuccess = () => {
+            curIdx.ids = [e.chatId].concat(curIdx.ids.filter(id => id !== e.chatId && !curIdx.tombstones[id]));
+            processNext(i + 1);
+          };
+        };
+      };
+      processNext(0);
+    };
+  });
+  if (txRes.ok && Array.isArray(txRes.value)){
+    removeCommittedFallbackKeys(txRes.value);
+    return { ok: true, count: txRes.value.length };
+  }
+  return { ok: false, count: 0 };
+}
+)HTML";
+
     static constexpr std::string_view kPart2c = R"HTML(function cleanupLegacyLocalStorage(knownIds){
   try {
     const toRemove = new Set([LEGACY_CHATS_KEY, CHAT_INDEX_KEY]);
@@ -494,6 +641,8 @@ function migrateLegacyChatsOnce(){
       });
       if (txRes.ok){
         cleanupLegacyLocalStorage(knownIds);
+        // P0-1: Reconcile any post-migration IDB-outage fallback saves (`vxd_fb_*`) into IDB!
+        await reconcileFallbackWritesToIdb();
         return true;
       }
       legacyMigrationAttempted = false;
@@ -541,24 +690,39 @@ function migrateLegacyChatsOnce(){
 // Pure read-only localStorage loader (NEVER writes or retries migration on storage events -> zero event storm!).
 function loadChatsFromStorage(){
   const idx = readChatIndex();
-  const out = [];
-  const seen = new Set();
+  const tombstones = Object.assign({}, idx.tombstones || {});
+  const byId = new Map();
+  const order = [];
   for (const id of idx.ids){
-    if (idx.tombstones[id]) continue;
+    if (tombstones[id]) continue;
     const c = readStoredChat(id);
-    if (c && !seen.has(c.id)){ out.push(c); seen.add(c.id); }
+    if (c && !byId.has(c.id)){ byId.set(c.id, c); order.push(c.id); }
   }
   if (localStorage.getItem(LEGACY_CHATS_KEY)){
     for (const lc of readLegacyChatsRaw()){
-      if (idx.tombstones[lc.id] || seen.has(lc.id)) continue;
+      if (tombstones[lc.id] || byId.has(lc.id)) continue;
       const v2 = readStoredChat(lc.id);
-      out.push(v2 || lc);
-      seen.add(lc.id);
+      byId.set(lc.id, v2 || lc);
+      order.push(lc.id);
     }
+  }
+  applyFallbackEntriesOverlay(byId, tombstones, false);
+  const out = [];
+  const seen = new Set();
+  for (const id of order){
+    if (!tombstones[id] && byId.has(id)){ out.push(byId.get(id)); seen.add(id); }
+  }
+  for (const [id, c] of byId.entries()){
+    if (!tombstones[id] && !seen.has(id)){ out.push(c); seen.add(id); }
   }
   return out;
 }
 async function loadChatsFromStoreAsync(){
+  let fbReconcileFailed = false;
+  if (listFallbackKeys().length){
+    const recRes = await reconcileFallbackWritesToIdb();
+    if (!recRes.ok) fbReconcileFailed = true;
+  }
   const txRes = await runIdbTx("readonly", (chatStore, metaStore, setRes, failTx) => {
     const idxReq = metaStore.get("index");
     const migReq = metaStore.get(IDB_MIGRATED_META_KEY);
@@ -587,13 +751,16 @@ async function loadChatsFromStoreAsync(){
   for (const raw of txRes.value.all){
     if (raw && raw.id && !idx.tombstones[raw.id]) byId.set(String(raw.id), attachChatMeta(serializeChatRecord(raw)));
   }
+  if (fbReconcileFailed && listFallbackKeys().length){
+    applyFallbackEntriesOverlay(byId, idx.tombstones, true);
+  }
   const out = [];
   const seen = new Set();
   for (const id of idx.ids){
     if (!idx.tombstones[id] && byId.has(id)){ out.push(byId.get(id)); seen.add(id); }
   }
   for (const [id, c] of byId.entries()){
-    if (!seen.has(id)){ out.push(c); seen.add(id); }
+    if (!idx.tombstones[id] && !seen.has(id)){ out.push(c); seen.add(id); }
   }
   // P0-2: Once IDB migration commits `migrated_v2`, NEVER read legacy localStorage as a supplement
   // (prevents deleted chats from resurrecting after 30-day tombstone expiry!).
@@ -762,10 +929,39 @@ function applySaveQuotaFailure(chat, o){
   refreshLoadBanner();
   return { ok: false, reason: "quota" };
 }
-function applyTombstonedChat(chatId){
+// P0-2: Unified chat removal helper used across local delete, remote sync delete, AND save-time `applyTombstonedChat()`
+// so deleted Chat A's unsent draft & pendingImages can NEVER leak into Chat B's composer!
+function removeDeletedChatFromUi(chatId, opts){
+  const o = opts || {};
+  const wasActive = (activeChatId === chatId);
+  const run = activeRuns.get(chatId);
+  if (run){ run.ctrl.abort(); activeRuns.delete(chatId); }
+  if (editingState && editingState.chatId === chatId) clearEditMode(true);
+  if (wasActive){
+    chatGen++;
+    promptEl.value = "";
+    promptEl.style.height = "auto";
+    pendingImages = [];
+    renderImageStrip();
+  }
+  chatDrafts.delete(chatId);
   chats = chats.filter(x => x.id !== chatId);
-  if (!chats.length) chats = [makeBlankChat()];
-  if (activeChatId === chatId) activeChatId = chats[0].id;
+  const createdBlank = !chats.length;
+  if (createdBlank) chats = [makeBlankChat()];
+  if (wasActive || !chats.some(x => x.id === activeChatId)){
+    activeChatId = chats[0].id;
+    restoreDraftFor(activeChatId);
+  }
+  if (!o.deferRender){
+    updateSendBtnForActive();
+    refreshLoadBanner();
+    renderSidebar();
+    renderChat();
+  }
+  return { createdBlank };
+}
+function applyTombstonedChat(chatId){
+  removeDeletedChatFromUi(chatId);
   return { ok: false, reason: "deleted" };
 }
 async function saveChat(chat, opts){
@@ -807,6 +1003,37 @@ async function saveChat(chat, opts){
     return applySaveQuotaFailure(chat, o);
   }
   return withChatStoreLock(() => {
+    // P0-1: When IndexedDB is the primary store and hit a transient outage, persist into immutable `vxd_fb_save_*`
+    // records (NEVER colliding with legacy `vxd_chat_*` cleanup keys) so IDB recovery merges every turn cleanly!
+    if (isIdbOutageFallbackMode()){
+      const fbKey = FB_SAVE_PREFIX + chat.id + "_" + (chat.rev || 0) + "_" + (++fbWriteSeq) + "_" + Math.random().toString(36).slice(2, 6);
+      let wroteFb = false;
+      try {
+        const tombstones = {};
+        const byId = new Map();
+        applyFallbackEntriesOverlay(byId, tombstones, false);
+        if (tombstones[chat.id]) return applyTombstonedChat(chat.id);
+        const stored = byId.has(chat.id) ? serializeChatRecord(byId.get(chat.id)) : null;
+        const rec = computeMergedRecord(chat, stored, o);
+        const payload = {
+          kind: "save",
+          chatId: String(chat.id),
+          rec,
+          ownedIds: [].concat(o.ownedIds || [], chat.unsavedIds || []),
+          baseIds: (o.baseIds !== undefined) ? o.baseIds : (chat.persistedIds || []),
+          deletedMsgIds: [].concat(chat.pendingEditDeleteIds || [], o.deletedMsgIds || []),
+          ts: Date.now(),
+          seq: fbWriteSeq
+        };
+        localStorage.setItem(fbKey, JSON.stringify(payload));
+        wroteFb = true;
+        registerFallbackKey(fbKey);
+        return applySaveSuccess(chat, rec);
+      } catch {
+        if (wroteFb){ try { localStorage.removeItem(fbKey); } catch {} }
+        return applySaveQuotaFailure(chat, o);
+      }
+    }
     const chatKey = CHAT_KEY_PREFIX + chat.id;
     const prevChatRaw = localStorage.getItem(chatKey);
     let wroteChatKey = false;
@@ -865,6 +1092,20 @@ async function deleteChatFromStorage(chatId){
     return { ok: false, reason: "quota" };
   }
   return withChatStoreLock(() => {
+    if (isIdbOutageFallbackMode()){
+      const delKey = FB_DEL_PREFIX + chatId + "_" + (++fbWriteSeq);
+      let wroteDel = false;
+      try {
+        localStorage.setItem(delKey, JSON.stringify({ kind: "del", chatId: String(chatId), ts: Date.now(), seq: fbWriteSeq }));
+        wroteDel = true;
+        registerFallbackKey(delKey);
+        notifyOtherTabs(chatId);
+        return { ok: true };
+      } catch {
+        if (wroteDel){ try { localStorage.removeItem(delKey); } catch {} }
+        return { ok: false, reason: "quota" };
+      }
+    }
     try {
       const idx = readChatIndex();
       idx.ids = idx.ids.filter(id => id !== chatId);
@@ -895,9 +1136,13 @@ async function deleteChatFromStorage(chatId){
       const isStaleLsBoot = loaded.migratedV2 && c._bootFromLs && !remoteIds.has(c.id) &&
                             !activeRuns.has(c.id) && !pendingSaveChats.has(c.id) && !(c.unsavedIds && c.unsavedIds.length);
       if (isStaleLsBoot) continue;
-      // Drop transient unsaved blank boot placeholder once real persisted chats load (e.g. async IndexedDB open on reload):
+      // P1-1: NEVER discard an initial blank boot chat that already has active composer text, attached images, or a saved draft!
+      const hasActiveDraft = (c.id === activeChatId) &&
+                             ((promptEl.value && promptEl.value.trim().length > 0) || pendingImages.length > 0);
+      const hasSavedDraft = chatDrafts.has(c.id);
       const isBlankBoot = remote.length > 0 && !c.title && (!c.messages || !c.messages.length) &&
-                          (!c.persistedIds || !c.persistedIds.length) && !activeRuns.has(c.id) && !pendingSaveChats.has(c.id);
+                          (!c.persistedIds || !c.persistedIds.length) && !activeRuns.has(c.id) &&
+                          !pendingSaveChats.has(c.id) && !hasActiveDraft && !hasSavedDraft;
       if (isBlankBoot) continue;
       byId.set(c.id, c);
     }
@@ -916,15 +1161,11 @@ async function deleteChatFromStorage(chatId){
     }
     for (const c of byId.values()) merged.push(c);
     if (!merged.length) merged.push(makeBlankChat());
+    const removedActive = !merged.some(c => c.id === activeChatId);
+    const oldActiveId = activeChatId;
     chats = merged;
-    if (!chats.some(c => c.id === activeChatId)){
-      chatGen++;
-      const run = activeRuns.get(activeChatId);
-      if (run){ run.ctrl.abort(); activeRuns.delete(activeChatId); }
-      if (editingState && editingState.chatId === activeChatId) clearEditMode(true);
-      chatDrafts.delete(activeChatId);
-      activeChatId = chats[0].id;
-      restoreDraftFor(activeChatId);
+    if (removedActive){
+      removeDeletedChatFromUi(oldActiveId, { deferRender: true });
     }
     updateSendBtnForActive();
     refreshLoadBanner();
@@ -933,7 +1174,7 @@ async function deleteChatFromStorage(chatId){
   });
 }
 window.addEventListener("storage", e => {
-  if (!e || !e.key || e.key === CHAT_INDEX_KEY || e.key.startsWith(CHAT_KEY_PREFIX)){
+  if (!e || !e.key || e.key === CHAT_INDEX_KEY || e.key.startsWith(CHAT_KEY_PREFIX) || e.key.startsWith(FB_KEY_PREFIX)){
     syncChatsFromStorage();
   }
 });
@@ -1118,21 +1359,9 @@ function wireCopyButtons(container, blocks){
         return;
       }
       lastDeleteErrorMsg = "";
-      const deletingEdited = editingState && editingState.chatId === c.id;
-      const run = activeRuns.get(c.id);
-      if (run){ run.ctrl.abort(); activeRuns.delete(c.id); }
-      if (c.id === activeChatId){ chatGen++; }
-      if (deletingEdited) clearEditMode(true);
-      chatDrafts.delete(c.id);
-      chats = chats.filter(x => x.id !== c.id);
-      if (!chats.length){
-        const blank = makeBlankChat();
-        chats.push(blank);
-        await saveChat(blank);
-      }
-      if (activeChatId === c.id){
-        activeChatId = chats[0].id;
-        restoreDraftFor(activeChatId);
+      const rmInfo = removeDeletedChatFromUi(c.id, { deferRender: true });
+      if (rmInfo.createdBlank){
+        await saveChat(chats[0]);
       }
       updateSendBtnForActive();
       refreshLoadBanner();
@@ -1609,6 +1838,14 @@ async function runAssistantTurn(opts){
           const payload = line.slice(5).trim();
           if (payload === "[DONE]"){ sawDone = true; continue; }
           const ev = JSON.parse(payload);
+          // P0-3: Latch `turnFailed = true` immediately on ANY top-level SSE `ev.error` (never overridden by prior `finish_reason="stop"` or `[DONE]`!).
+          if (ev && ev.error){
+            turnFailed = true;
+            const emsg = (typeof ev.error === "object" && ev.error.message) ? ev.error.message : String(ev.error);
+            aMsg.text += (aMsg.text ? "\n" : "") + `[Error: ${emsg}]`;
+            paintMd();
+            continue;
+          }
           if (ev.choices && ev.choices.length){
             const ch0 = ev.choices[0];
             if (ch0.finish_reason !== undefined && ch0.finish_reason !== null && ch0.finish_reason !== ""){
@@ -1858,9 +2095,10 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string out;
-    out.reserve(kPart1.size() + kPart2.size() + kPart2c.size() + kPart2d.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart4b.size() + kPart5.size());
+    out.reserve(kPart1.size() + kPart2.size() + kPart2e.size() + kPart2c.size() + kPart2d.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart4b.size() + kPart5.size());
     out.append(kPart1);
     out.append(kPart2);
+    out.append(kPart2e);
     out.append(kPart2c);
     out.append(kPart2d);
     out.append(kPart2b);

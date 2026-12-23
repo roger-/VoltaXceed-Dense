@@ -3,6 +3,7 @@
 // Config File (.json / .toml) Loader, and Strict Flag Parsing for VoltaXceed-Dense (`vxd`).
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -112,7 +113,8 @@ RevPersistStatus try_persist_verified_rev_refs(
     const std::filesystem::path& repo_dir,
     const std::vector<VerifiedRevUpdate>& updates,
     bool quiet = false,
-    std::string* out_warning = nullptr);
+    std::string* out_warning = nullptr,
+    const std::function<void()>& after_verified_under_lock = {});
 
 // Formats the exact runnable `vxd serve ...` hint printed by `vxd pull`, quoting `b.main_path` (plus
 // explicit `--drafter` / `--mmproj` or `--drafter suffix` / `--no-vision` when companions are absent) (P1-10/P1-12).

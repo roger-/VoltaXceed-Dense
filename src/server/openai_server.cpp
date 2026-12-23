@@ -3334,6 +3334,7 @@ struct OpenAIServer::BatchRequest {
   bool multi_choice = false;
   std::shared_ptr<StreamSink> shared_sink;
   std::atomic<bool> sink_child_completed{false};
+  std::atomic<bool> sse_headers_pushed{false};  // P1-3: Persists HTTP 200 SSE commit state across RequestStreamState lifetimes
   bool want_logprobs = false;
   int top_logprobs = 0;
 
@@ -3405,7 +3406,6 @@ struct RequestStreamState {
   bool is_muse = false;
   int32_t thought_end_tok_id = -1;
 
-  bool sse_headers_pushed = false;
   bool role_chunk_pushed = false;
   bool hit_foreign_turn = false;
   bool stopped_single_tool_call = false;
@@ -3609,12 +3609,21 @@ struct RequestStreamState {
     {
       std::lock_guard<std::mutex> lk(req->mu);
       if (req->finished) return;
-      if (!req->stream || !sse_headers_pushed) {
+      // P1-3: Check `req->sse_headers_pushed` (persisted on `BatchRequest`) so even temporary cleanup states
+      // never overwrite `error_status` after HTTP 200 SSE headers were already sent!
+      const bool hdrs_pushed = req->sse_headers_pushed.load(std::memory_order_acquire);
+      if (!req->stream || !hdrs_pushed) {
         req->error_status = status;
-        req->error_status_text = std::string(status_text);
-        req->error_msg = std::string(message);
+        try {
+          req->error_status_text.assign(status_text);
+          req->error_msg.assign(message);
+        } catch (...) {
+        }
       } else if (!is_cancelled()) {
-        req->out_frames.push_back(build_sse_error_and_done(status, message));
+        try {
+          req->out_frames.push_back(build_sse_error_and_done(status, message));
+        } catch (...) {
+        }
       }
       req->finished = true;
     }
@@ -3673,14 +3682,14 @@ struct RequestStreamState {
   bool ensure_sse_headers() {
     if (is_cancelled()) return false;
     if (req->multi_choice && req->shared_sink) {
-      if (!sse_headers_pushed) {
-        sse_headers_pushed = true;
+      if (!req->sse_headers_pushed.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> slk(req->shared_sink->mu);
         if (!req->shared_sink->headers_sent) {
-          req->shared_sink->headers_sent = true;
           req->shared_sink->out_frames.push_back(build_sse_http_headers(req->cors_origin));
+          req->shared_sink->headers_sent = true;
           req->shared_sink->cv.notify_one();
         }
+        req->sse_headers_pushed.store(true, std::memory_order_release);
       }
       if (req->is_chat && !role_chunk_pushed) {
         role_chunk_pushed = true;
@@ -3706,11 +3715,16 @@ struct RequestStreamState {
       return !is_cancelled();
     }
 
-    if (sse_headers_pushed) return true;
-    sse_headers_pushed = true;
+    if (req->sse_headers_pushed.load(std::memory_order_acquire)) return true;
 
     if (!req->is_chat) {
-      push_frame(build_sse_http_headers(req->cors_origin));
+      std::string hdr = build_sse_http_headers(req->cors_origin);
+      {
+        std::lock_guard<std::mutex> lk(req->mu);
+        req->out_frames.push_back(std::move(hdr));
+        req->sse_headers_pushed.store(true, std::memory_order_release);
+      }
+      req->cv.notify_one();
       return true;
     }
 
@@ -3733,7 +3747,13 @@ struct RequestStreamState {
     jw.end_array();
     jw.end_object();
 
-    push_frame(build_sse_http_headers(req->cors_origin, "data: " + jw.str() + "\n\n"));
+    std::string hdr = build_sse_http_headers(req->cors_origin, "data: " + jw.str() + "\n\n");
+    {
+      std::lock_guard<std::mutex> lk(req->mu);
+      req->out_frames.push_back(std::move(hdr));
+      req->sse_headers_pushed.store(true, std::memory_order_release);
+    }
+    req->cv.notify_one();
     return true;
   }
 
@@ -7193,19 +7213,32 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
     inflight_embed_req.reset();
   }
 
-  std::deque<std::shared_ptr<BatchRequest>> leftover;
-  std::deque<std::shared_ptr<EmbeddingRequest>> leftover_emb;
+  // P1-2: Zero-allocation queue draining! Set `scheduler_stopped_` first, then pop ONE request at a time
+  // without constructing temporary `std::deque` containers (GCC libstdc++ allocates on default `std::deque` ctor!).
   {
     std::lock_guard<std::mutex> lk(sched_mu_);
     scheduler_stopped_ = true;
-    leftover.swap(pending_queue_);
-    leftover_emb.swap(pending_embed_queue_);
-    pending_req_count_.store(0, std::memory_order_release);
   }
-  for (auto& req : leftover) {
+  for (;;) {
+    std::shared_ptr<BatchRequest> req;
+    {
+      std::lock_guard<std::mutex> lk(sched_mu_);
+      if (pending_queue_.empty()) break;
+      req = std::move(pending_queue_.front());
+      pending_queue_.pop_front();
+      pending_req_count_.store(static_cast<int>(pending_queue_.size()), std::memory_order_release);
+    }
     fail_and_complete_req(req);
   }
-  for (auto& er : leftover_emb) {
+  pending_req_count_.store(0, std::memory_order_release);
+  for (;;) {
+    std::shared_ptr<EmbeddingRequest> er;
+    {
+      std::lock_guard<std::mutex> lk(sched_mu_);
+      if (pending_embed_queue_.empty()) break;
+      er = std::move(pending_embed_queue_.front());
+      pending_embed_queue_.pop_front();
+    }
     if (er) {
       complete_embedding_request_fatal_noexcept(*er, term_status, term_text, term_msg);
     }
@@ -8344,6 +8377,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
 
       if (stream && !multi) {
         auto& breq = children[0];
+        bool any_frame_sent = false;
         while (true) {
           std::deque<std::string> frames;
           bool done = false;
@@ -8373,10 +8407,14 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
               cancel_all();
               return false;
             }
+            any_frame_sent = true;
           }
           if (done) {
-            if (err_status != 0) {
-              send_json_error(csock, err_status, err_text, err_msg, cors_origin, false);
+            // P1-3: NEVER send an HTTP JSON error response after any SSE header/frame was already written!
+            if (err_status != 0 && !any_frame_sent && !breq->sse_headers_pushed.load(std::memory_order_acquire)) {
+              const std::string_view st_txt = err_text.empty() ? "Internal Server Error" : std::string_view(err_text);
+              const std::string_view st_msg = err_msg.empty() ? "Scheduler fatal error" : std::string_view(err_msg);
+              send_json_error(csock, err_status, st_txt, st_msg, cors_origin, false);
             }
             return false;  // SSE always uses `Connection: close`.
           }

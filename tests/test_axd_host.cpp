@@ -6000,6 +6000,7 @@ void test_v020_codex_r4_regressions() {
       bool multi_choice = true;
       std::shared_ptr<MockSink> shared_sink;
       std::atomic<bool> sink_child_completed{false};
+      std::atomic<bool> sse_headers_pushed{false};
       std::mutex mu;
       std::condition_variable cv;
       int error_status = 0;
@@ -6207,6 +6208,7 @@ void test_v020_codex_r5_regressions() {
       bool multi_choice = false;
       std::shared_ptr<Sink> shared_sink;
       std::atomic<bool> sink_child_completed{false};
+      std::atomic<bool> sse_headers_pushed{false};
       std::mutex mu;
       std::condition_variable cv;
       int error_status = 0;
@@ -6406,6 +6408,177 @@ void test_v020_codex_r5_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R5 Regressions (P0-3..P0-5, P1-1..P1-9 + WebUI markers verified)\n");
 }
 
+void test_v020_codex_r6_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r6_root = fs::temp_directory_path() / "vxd_codex_r6_regressions";
+  fs::remove_all(r6_root, ec);
+  fs::create_directories(r6_root, ec);
+
+  // [R6 P0-4 + P1-4] `try_persist_verified_rev_refs`:
+  //   (a) Holds `RepoPullLock` continuously across post-lock re-verify AND `after_verified_under_lock` callback (P0-4).
+  //   (b) Re-evaluates `.vxd_rev` for EVERY provenance file UNDER THE LOCK (ignoring stale pre-lock `needs_rev_write=false`)
+  //       so two commits sharing identical file bytes NEVER leave mixed `.vxd_rev` sidecars (P1-4)!
+  {
+    const fs::path p14_dir = r6_root / "p1_4_same_bytes_commit_b";
+    fs::create_directories(p14_dir, ec);
+    const fs::path main_p = p14_dir / "Model-VTQ_T4.gguf";
+    const fs::path draft_p = p14_dir / "Model-DFlash-VTQ_T4.gguf";
+    write_min_gguf_for_test(main_p, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(draft_p, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 2u}});
+    const std::string sha_main = axd::cli::sha256_file_hex(main_p);
+    const uint64_t sz_main = fs::file_size(main_p, ec);
+    const std::string sha_draft = axd::cli::sha256_file_hex(draft_p);
+    const uint64_t sz_draft = fs::file_size(draft_p, ec);
+    const std::string commit_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string commit_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Simulate concurrent Process B writing Commit B sidecars to BOTH files (same bytes!) AFTER Process A computed
+    // `needs_rev_write = false` on main and `needs_rev_write = true` on drafter:
+    axd::cli::record_file_rev_ref(main_p, commit_b + "|" + sha_main + "|" + std::to_string(sz_main), "v2");
+    axd::cli::record_file_rev_ref(draft_p, commit_b + "|" + sha_draft + "|" + std::to_string(sz_draft), "v2");
+
+    bool callback_ran_under_lock = false;
+    bool bundle_consistent_inside_cb = false;
+    const auto st = axd::cli::try_persist_verified_rev_refs(
+        p14_dir,
+        {
+            {main_p, commit_a + "|" + sha_main + "|" + std::to_string(sz_main), "v1", sha_main, sz_main, /*needs_rev_write=*/false},
+            {draft_p, commit_a + "|" + sha_draft + "|" + std::to_string(sz_draft), "v1", sha_draft, sz_draft, /*needs_rev_write=*/true},
+        },
+        /*quiet=*/true,
+        nullptr,
+        [&]() {
+          callback_ran_under_lock = fs::exists(p14_dir / ".vxd_pull.lock", ec);
+          const auto b = axd::cli::discover_model_bundle(p14_dir);
+          bundle_consistent_inside_cb = axd::cli::cached_bundle_matches_requested_revision(b, "v1") &&
+                                        axd::cli::cached_bundle_matches_requested_revision(b, "");
+        });
+
+    std::ifstream min_in(vx::platform::utf8_path(vx::platform::path_to_utf8(main_p) + ".vxd_rev"));
+    std::string main_rev((std::istreambuf_iterator<char>(min_in)), std::istreambuf_iterator<char>());
+    std::ifstream din_in(vx::platform::utf8_path(vx::platform::path_to_utf8(draft_p) + ".vxd_rev"));
+    std::string draft_rev((std::istreambuf_iterator<char>(din_in)), std::istreambuf_iterator<char>());
+
+    AXD_EXPECT(st == axd::cli::RevPersistStatus::Persisted &&
+                   callback_ran_under_lock && bundle_consistent_inside_cb &&
+                   main_rev.find(commit_a) != std::string::npos &&
+                   draft_rev.find(commit_a) != std::string::npos,
+               "[R6 P0-4 + P1-4] RepoPullLock spans discovery AND lock-time sidecar re-eval updates BOTH main & drafter to commit A (no mixed .vxd_rev!)");
+  }
+
+  // [R6 P1-3] Active single-stream SSE request (`sse_headers_pushed=true, finished=false`) hitting fatal cleanup
+  // MUST NOT set `error_status=500` (prevents appending corrupt `HTTP/1.1 500` after already-sent HTTP 200 SSE headers)!
+  {
+    struct MockSseSink {
+      std::mutex mu;
+      std::condition_variable cv;
+      int finished_children = 0;
+      int first_error_status = 0;
+      std::string first_error_text;
+      std::string first_error_msg;
+    };
+    struct MockSseReq {
+      bool multi_choice = false;
+      std::shared_ptr<MockSseSink> shared_sink;
+      std::atomic<bool> sink_child_completed{false};
+      std::atomic<bool> sse_headers_pushed{false};
+      std::mutex mu;
+      std::condition_variable cv;
+      int error_status = 0;
+      std::string error_status_text;
+      std::string error_msg;
+      bool finished = false;
+    };
+
+    // Case 1: `stream=true, n=1` AFTER HTTP 200 SSE headers & first delta pushed (`sse_headers_pushed=true, finished=false`):
+    MockSseReq active_sse;
+    active_sse.sse_headers_pushed.store(true);
+    active_sse.finished = false;
+    axd::server::complete_batch_request_fatal_noexcept(
+        active_sse, 500, "Internal Server Error", "save_slot_kv_cache bad_alloc");
+
+    // Case 2: Pre-header streaming / non-streaming request (`sse_headers_pushed=false, finished=false`):
+    MockSseReq pre_hdr;
+    pre_hdr.sse_headers_pushed.store(false);
+    pre_hdr.finished = false;
+    axd::server::complete_batch_request_fatal_noexcept(
+        pre_hdr, 500, "Internal Server Error", "fatal before headers");
+
+    AXD_EXPECT(active_sse.finished && active_sse.error_status == 0 &&
+                   pre_hdr.finished && pre_hdr.error_status == 500,
+               "[R6 P1-3] Active single SSE stream (`sse_headers_pushed=true`) finishes cleanly with error_status=0 (zero duplicate HTTP 500)");
+  }
+
+  // [R6 P1-5] Single-GPU hybrid `--ctx auto --prefill-only 32768` (`min_required_ctx == 32768`) succeeds via hybrid ladder!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100_16 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions po;
+    po.max_context = 32768;
+    po.max_slots = 1;
+    po.kv_fp8_or_q8 = true;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.tp_world = 1;
+    const int chosen = axd::plan::recommend_auto_context_length(
+        q32, v100_16, po, {}, /*preferred_cap=*/32768, {}, /*min_required_ctx=*/32768);
+    po.max_context = chosen;
+    const auto sp = axd::plan::build_split_plan(q32, v100_16, po);
+    AXD_EXPECT(chosen == 32768 && sp.attn_layers_in_vram == q32.n_layer && sp.head_in_vram && sp.ffn_vram_ratio > 0.65,
+               "[R6 P1-5] Single-GPU hybrid --ctx auto --prefill-only 32768 selects ctx=32768 (64/64 attn, ~70% FFN VRAM)");
+  }
+
+  // [R6 P1-6] TP2 auto selection evaluates asymmetric `dec.ratio0` (55:45) against each rank's actual VRAM budget
+  // (NOT re-testing with symmetric `tp_rank_share=0` on smaller GPU!) — Qwen3-32B FP16 KV ctx=16384 3 slots on 15.5 / 13.375 GiB!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;  // FP16 KV
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    auto mk_v100_free = [](int id, double free_gib) {
+      axd::plan::GpuCandidate c;
+      c.device_id = id;
+      c.name = "V100-16GB";
+      c.cc_major = 7; c.cc_minor = 0; c.sm_count = 80;
+      c.vram_total_bytes = 16ull << 30;
+      c.vram_free_bytes = static_cast<uint64_t>(free_gib * 1073741824.0);
+      c.hbm_bw_gbs = 900.0;
+      return c;
+    };
+    const std::vector<axd::plan::GpuCandidate> asym_v100s = {mk_v100_free(0, 15.5), mk_v100_free(1, 13.375)};
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        q32, asym_v100s, {}, po, 0, 0, true, 0, axd::plan::DrafterTopologyKind::None, false, 0, 0,
+        0, /*tensor_split=*/{}, /*auto_ctx=*/false, 0);
+    AXD_EXPECT(sel.tp_world == 2 && sel.devices.size() == 2 && sel.devices[0] == 0 && sel.devices[1] == 1,
+               "[R6 P1-6] TP2 auto selection keeps feasible asymmetric 55:45 pair (15.5 / 13.375 GiB) instead of falling back to failing 1-GPU");
+  }
+
+  // [R6 WebUI HTML static markers] Verify P0-1, P0-2, P0-3, P1-1 markers present
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("reconcileFallbackWritesToIdb") != std::string::npos &&
+                   html.find("removeDeletedChatFromUi") != std::string::npos &&
+                   html.find("if (ev && ev.error)") != std::string::npos &&
+                   html.find("hasActiveDraft") != std::string::npos,
+               "[R6 WebUI] HTML embeds reconcileFallbackWritesToIdb, removeDeletedChatFromUi, SSE ev.error latch, and hasActiveDraft guard");
+  }
+
+  fs::remove_all(r6_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R6 Regressions (P0-4, P1-2..P1-6 + WebUI markers verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6431,6 +6604,7 @@ int main() {
     test_v020_codex_r3_regressions();
     test_v020_codex_r4_regressions();
     test_v020_codex_r5_regressions();
+    test_v020_codex_r6_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
