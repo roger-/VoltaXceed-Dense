@@ -157,21 +157,26 @@ bool is_supported_model_ext(std::string_view fn_low) {
   return fn_low.size() >= 6 && (fn_low.ends_with(".gguf") || fn_low.ends_with(".fitq"));
 }
 
-// Detects split model naming `stem-00001-of-00003.gguf` (or `.fitq`); returns `{true, stem, shard_idx(1-based), total}`.
+// Detects split model naming `stem-00001-of-00003.gguf` (or `.fitq`, 4-6 digits);
+// returns `{true, stem, ext_lower, digit_width, shard_idx(1-based), total}`.
 struct SplitNameInfo {
   bool is_split = false;
   std::string base_stem;
+  std::string ext_lower;
+  int digit_width = 5;
   int shard_no = 1;
   int shard_total = 1;
 };
 
 SplitNameInfo parse_split_gguf_name(const std::string& filename) {
-  static const std::regex kSplitRe(R"(^(.*)-(\d{5})-of-(\d{5})\.(gguf|fitq)$)", std::regex::icase);
+  static const std::regex kSplitRe(R"(^(.*)-(\d{4,6})-of-(\d{4,6})\.(gguf|fitq)$)", std::regex::icase);
   std::smatch m;
-  if (std::regex_match(filename, m, kSplitRe)) {
+  if (std::regex_match(filename, m, kSplitRe) && m[2].str().size() == m[3].str().size()) {
     SplitNameInfo info;
     info.is_split = true;
     info.base_stem = m[1].str();
+    info.ext_lower = to_lower_ascii(m[4].str());
+    info.digit_width = static_cast<int>(m[3].str().size());
     info.shard_no = std::atoi(m[2].str().c_str());
     info.shard_total = std::max(1, std::atoi(m[3].str().c_str()));
     return info;
@@ -454,6 +459,7 @@ struct ScannedGgufEntry {
   fs::path path;  // Primary shard path (shard 1 for split GGUF)
   std::vector<fs::path> shard_paths;  // Exact 1-per-index verified shard paths
   std::string base_name;
+  std::string ext_lower;        // Lowercase extension without dot ("gguf" or "fitq")
   GgufRole role = GgufRole::Unknown;
   std::string arch;
   std::string quant_hint;
@@ -542,6 +548,8 @@ void populate_gguf_compat_metadata(ScannedGgufEntry& e) {
 
 struct DuplicateSplitGroupInfo {
   std::string base_stem;
+  std::string ext_lower;
+  int digit_width = 5;
   int shard_total = 0;
   int dup_shard_no = 0;
   fs::path dir;
@@ -560,11 +568,12 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
     bool inconsistent = false;
     bool has_duplicate_shard = false;
     int dup_shard_no = 0;
+    int digit_width = 5;
     fs::path dir;
   };
-  // Key split groups by `(base_stem, shard_total)` so coexisting V1 (e.g. 2 shards) and V2 (e.g. 3 shards)
-  // sharing a stem remain independent valid groups instead of poisoning each other!
-  std::map<std::pair<std::string, int>, SplitGroup> split_groups;
+  // P1-4: Key split groups by `(base_stem, ext_lower, shard_total)` so `.gguf` and `.fitq` shards
+  // sharing a stem NEVER merge into a single split group!
+  std::map<std::tuple<std::string, std::string, int>, SplitGroup> split_groups;
   std::vector<fs::path> single_files;
 
   for (const auto& p : paths) {
@@ -574,8 +583,9 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
     const SplitNameInfo si = parse_split_gguf_name(fn);
     const uint64_t fsz = fs::file_size(p, ec);
     if (si.is_split) {
-      auto& g = split_groups[{si.base_stem, si.shard_total}];
+      auto& g = split_groups[{si.base_stem, si.ext_lower, si.shard_total}];
       if (g.dir.empty()) g.dir = p.parent_path();
+      g.digit_width = si.digit_width;
       if (si.shard_no < 1 || si.shard_no > si.shard_total) {
         g.inconsistent = true;
       } else {
@@ -599,6 +609,9 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
     e.path = p;
     e.shard_paths = {p};
     e.base_name = vx::platform::path_to_utf8(p.stem());
+    std::string ext = to_lower_ascii(vx::platform::path_to_utf8(p.extension()));
+    if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
+    e.ext_lower = std::move(ext);
     e.total_bytes = fs::file_size(p, ec);
     e.num_shards = 1;
     e.is_split = false;
@@ -607,11 +620,11 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
     out.push_back(std::move(e));
   }
   for (const auto& [key, g] : split_groups) {
-    const auto& [stem, shard_total] = key;
+    const auto& [stem, ext_low, shard_total] = key;
     if (g.has_duplicate_shard && out_dup_groups) {
-      out_dup_groups->push_back({stem, shard_total, g.dup_shard_no, g.dir});
+      out_dup_groups->push_back({stem, ext_low, g.digit_width, shard_total, g.dup_shard_no, g.dir});
     }
-    // Reject incomplete, inconsistent, or duplicate-shard-index split GGUF groups
+    // Reject incomplete, inconsistent, or duplicate-shard-index split groups
     // (must have exact unique shards `1..shard_total` on disk!).
     if (g.inconsistent || g.has_duplicate_shard || shard_total < 1 || g.shard1_path.empty()) continue;
     if (static_cast<int>(g.shard_paths.size()) != shard_total ||
@@ -625,6 +638,7 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(
       e.shard_paths.push_back(g.shard_paths.at(idx));
     }
     e.base_name = stem;
+    e.ext_lower = ext_low;
     e.total_bytes = g.total_bytes;
     e.num_shards = shard_total;
     e.is_split = true;
@@ -771,11 +785,12 @@ const ScannedGgufEntry* pick_best_main_model(const std::vector<ScannedGgufEntry>
     const SplitNameInfo fsi = parse_split_gguf_name(std::string(preferred_filter));
     std::vector<const ScannedGgufEntry*> matched;
     if (fsi.is_split) {
-      // Explicit split filename filter (`m-Q4-00001-of-00002.gguf`): match EXACT `(base_stem, shard_total)`
-      // so it can NEVER accidentally match a larger unrelated model like `m-Q4_K_M.gguf`!
+      // Explicit split filename filter (`m-Q4-00001-of-00002.gguf`): match EXACT `(base_stem, ext_lower, shard_total)`
+      // so it can NEVER accidentally match a larger unrelated model or a different extension!
       const std::string stem_low = to_lower_ascii(fsi.base_stem);
       for (const auto* e : mains) {
-        if (e->is_split && to_lower_ascii(e->base_name) == stem_low && e->num_shards == fsi.shard_total) {
+        if (e->is_split && to_lower_ascii(e->base_name) == stem_low &&
+            e->ext_lower == fsi.ext_lower && e->num_shards == fsi.shard_total) {
           matched.push_back(e);
         }
       }
@@ -1033,6 +1048,27 @@ void remove_sidecar_revs_safe(const fs::path& file_path, const fs::path& canon_r
 bool is_fitq_filename(std::string_view fn) {
   const std::string low = to_lower_ascii(fn);
   return low.find("fitq") != std::string::npos || low.ends_with(".fitq");
+}
+
+// P1-6: Returns true ONLY when a FITQ model genuinely requires an external `tokenizer.json`
+// (i.e. does NOT embed `tokenizer.ggml.tokens` inside its own GGUF header!).
+bool file_requires_external_tokenizer_json(const fs::path& main_path) {
+  if (main_path.empty()) return false;
+  const std::string fn = vx::platform::path_to_utf8(main_path.filename());
+  if (!is_fitq_filename(fn)) return false;
+  try {
+    const auto sh = vx::gguf::read_shard(main_path, 0);
+    for (const auto& [k, v] : sh.kv) {
+      (void)v;
+      if (k == "tokenizer.ggml.tokens") return false;  // Self-contained GGUF tokenizer!
+    }
+    // Valid GGUF file with `.gguf` extension without tokenizer.ggml.tokens still may rely on sibling tokenizer.json
+    // only if `.fitq` archive; for `.gguf` without tokenizer.json on disk, allow if not an archive.
+    return to_lower_ascii(fn).ends_with(".fitq");
+  } catch (const std::exception&) {
+    // Non-GGUF `.fitq` archive (or unreadable synthetic `.fitq`): external `tokenizer.json` is required for `.fitq`.
+    return to_lower_ascii(fn).ends_with(".fitq");
+  }
 }
 
 }  // namespace
@@ -1295,12 +1331,14 @@ bool cached_bundle_matches_requested_revision(const DiscoveredBundle& bundle,
     const fs::path tj = bundle.main_path.parent_path() / "tokenizer.json";
     if (fs::is_regular_file(tj, ec)) {
       required_files.push_back(tj);
-    } else if (!want.empty()) {
+    } else if (!want.empty() && file_requires_external_tokenizer_json(bundle.main_path)) {
       return false;
     }
   }
 
   std::string common_sha;
+  int tracked_count = 0;
+  int untracked_count = 0;
   auto inspect_file = [&](const fs::path& p, std::string& out_sha, bool& out_matches_want) -> bool {
     out_sha.clear();
     out_matches_want = false;
@@ -1344,12 +1382,21 @@ bool cached_bundle_matches_requested_revision(const DiscoveredBundle& bundle,
       if (!has_sidecar || !matches || file_sha.empty()) return false;
     }
     if (has_sidecar && !file_sha.empty()) {
+      ++tracked_count;
       if (common_sha.empty()) {
         common_sha = file_sha;
       } else if (file_sha != common_sha) {
         return false;
       }
+    } else {
+      ++untracked_count;
     }
+  }
+  // P1-7: Default-revision offline check allows pure legacy caches (0 tracked files),
+  // but if ANY selected bundle file carries a recorded `.vxd_rev` commit SHA, ALL required
+  // bundle files MUST carry that SAME commit SHA (rejects tracked main A + untracked drafter B!).
+  if (want.empty() && tracked_count > 0 && untracked_count > 0) {
+    return false;
   }
   return true;
 }
@@ -1541,12 +1588,28 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     self_entry.total_bytes = b.main_bytes;
     self_entry.num_shards = b.num_shards;
     populate_gguf_compat_metadata(self_entry);
+    auto paths_same = [](const fs::path& a, const fs::path& bp) -> bool {
+      std::error_code eec;
+      if (fs::equivalent(a, bp, eec) && !eec) return true;
+      return a == bp;
+    };
+    auto entry_contains_path = [&](const ScannedGgufEntry& s, const fs::path& target_p) -> bool {
+      if (paths_same(s.path, target_p)) return true;
+      for (const auto& sp : s.shard_paths) {
+        if (paths_same(sp, target_p)) return true;
+      }
+      return false;
+    };
+    // P1-5: Match `self_entry` strictly by actual physical file (`fs::equivalent` / exact shard membership),
+    // NEVER by stem alone, so `m.gguf` (Qwen3) never adopts sibling `m.fitq` (Muse-Glimmer) metadata/mmproj!
     for (const auto& s : siblings) {
-      if (s.base_name == b.id && s.role == GgufRole::MainModel &&
-          (!si.is_split || s.num_shards == si.shard_total)) {
+      if (s.role == GgufRole::MainModel && entry_contains_path(s, path_or_dir)) {
+        b.main_path = s.path;
         b.main_bytes = s.total_bytes;
         b.num_shards = s.num_shards;
         b.shard_paths = s.shard_paths;
+        b.family = s.arch;
+        b.quant_hint = s.quant_hint;
         self_entry = s;
         break;
       }
@@ -1926,37 +1989,38 @@ void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>
 std::vector<std::string> expand_and_validate_split_selection(
     const std::vector<std::string>& all_repo_files,
     const std::vector<std::string>& initial_selected) {
-  std::set<std::pair<std::string, int>> wanted_groups;
+  std::set<std::tuple<std::string, std::string, int>> wanted_groups;
   std::set<std::string> result_set(initial_selected.begin(), initial_selected.end());
   for (const auto& fn : initial_selected) {
     const SplitNameInfo si = parse_split_gguf_name(fn);
-    if (si.is_split) wanted_groups.insert({si.base_stem, si.shard_total});
+    if (si.is_split) wanted_groups.insert({si.base_stem, si.ext_lower, si.shard_total});
   }
   if (!wanted_groups.empty()) {
-    std::map<std::pair<std::string, int>, std::set<int>> groups;
+    std::map<std::tuple<std::string, std::string, int>, std::set<int>> groups;
     for (const auto& fn : all_repo_files) {
       const SplitNameInfo si = parse_split_gguf_name(fn);
-      const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+      const std::tuple<std::string, std::string, int> gk{si.base_stem, si.ext_lower, si.shard_total};
       if (!si.is_split || wanted_groups.count(gk) == 0) continue;
       if (si.shard_no < 1 || si.shard_no > si.shard_total) {
-        vx::fail("vxd pull: split GGUF '{}' has invalid shard index {:05d}-of-{:05d}",
+        vx::fail("vxd pull: split model '{}' has invalid shard index {:05d}-of-{:05d}",
                  si.base_stem, si.shard_no, si.shard_total);
       }
       if (!groups[gk].insert(si.shard_no).second) {
-        vx::fail("vxd pull: split GGUF '{}' has duplicate shard index {:05d}-of-{:05d} in repository",
+        vx::fail("vxd pull: split model '{}' has duplicate shard index {:05d}-of-{:05d} in repository",
                  si.base_stem, si.shard_no, si.shard_total);
       }
       result_set.insert(fn);
     }
     for (const auto& gk : wanted_groups) {
-      const auto& [stem, shard_total] = gk;
+      const auto& [stem, ext_low, shard_total] = gk;
+      (void)ext_low;
       const auto it = groups.find(gk);
       if (it == groups.end() || shard_total <= 0) {
-        vx::fail("vxd pull: split GGUF group '{}' ({} shards) has no valid shards", stem, shard_total);
+        vx::fail("vxd pull: split model group '{}' ({} shards) has no valid shards", stem, shard_total);
       }
       for (int s = 1; s <= shard_total; ++s) {
         if (it->second.count(s) == 0) {
-          vx::fail("vxd pull: split GGUF '{}' is incomplete in repository (missing shard {:05d}-of-{:05d})",
+          vx::fail("vxd pull: split model '{}' is incomplete in repository (missing shard {:05d}-of-{:05d})",
                    stem, s, shard_total);
         }
       }
@@ -2042,23 +2106,50 @@ void require_verifiable_pull_identity(std::string_view expected_sha_hex,
   }
 }
 
-bool try_persist_verified_rev_refs(
+RevPersistStatus try_persist_verified_rev_refs(
     const std::filesystem::path& repo_dir,
-    const std::vector<std::tuple<std::filesystem::path, std::string, std::string>>& file_tok_refs,
+    const std::vector<VerifiedRevUpdate>& updates,
     bool quiet,
     std::string* out_warning) {
-  if (file_tok_refs.empty()) return true;
+  if (updates.empty()) return RevPersistStatus::Persisted;
   std::vector<fs::path> staged_tmps;
   try {
     RepoPullLock lock(repo_dir);
+    std::error_code ec;
+    // P0-5: Re-verify EVERY file's cryptographic SHA-256 / size / provenance AFTER acquiring `RepoPullLock`!
+    // If a concurrent pull replaced commit A with commit B while waiting for the lock, NEVER stamp commit A's
+    // sidecar onto commit B's file — return `FilesChangedUnderLock` so caller re-enters the locked pull path!
+    for (const auto& u : updates) {
+      if (u.file_path.empty()) continue;
+      if (!fs::is_regular_file(u.file_path, ec)) return RevPersistStatus::FilesChangedUnderLock;
+      if (u.expected_size > 0 && fs::file_size(u.file_path, ec) != u.expected_size) {
+        return RevPersistStatus::FilesChangedUnderLock;
+      }
+      if (!u.expected_sha256.empty()) {
+        if (to_lower_ascii(sha256_file_hex(u.file_path)) != to_lower_ascii(u.expected_sha256)) {
+          return RevPersistStatus::FilesChangedUnderLock;
+        }
+      } else if (!u.provenance_token.empty()) {
+        fs::path prov_dst = u.file_path;
+        prov_dst += ".vxd_rev";
+        if (!fs::is_regular_file(prov_dst, ec)) return RevPersistStatus::FilesChangedUnderLock;
+        std::ifstream mf(prov_dst);
+        std::string saved;
+        std::getline(mf, saved);
+        if (trim_ws(saved) != trim_ws(u.provenance_token)) {
+          return RevPersistStatus::FilesChangedUnderLock;
+        }
+      }
+    }
     std::vector<std::pair<fs::path, fs::path>> swaps;
-    swaps.reserve(file_tok_refs.size());
-    for (const auto& [fp, tok, ref] : file_tok_refs) {
-      if (fp.empty() || tok.empty()) continue;
-      fs::path prov_dst = fp;
+    swaps.reserve(updates.size());
+    for (const auto& u : updates) {
+      if (u.file_path.empty() || u.provenance_token.empty()) continue;
+      fs::path prov_dst = u.file_path;
       prov_dst += ".vxd_rev";
       bool up_to_date = false;
-      const std::string body = build_merged_rev_sidecar_content(prov_dst, tok, ref, &up_to_date);
+      const std::string body =
+          build_merged_rev_sidecar_content(prov_dst, u.provenance_token, u.requested_ref, &up_to_date);
       if (up_to_date || body.empty()) continue;
       fs::path prov_tmp = prov_dst;
       prov_tmp += ".vxd_dl";
@@ -2080,7 +2171,7 @@ bool try_persist_verified_rev_refs(
     if (!swaps.empty()) {
       commit_staged_files_atomic(swaps);
     }
-    return true;
+    return RevPersistStatus::Persisted;
   } catch (const std::exception& e) {
     std::error_code rec;
     for (const auto& tp : staged_tmps) fs::remove(tp, rec);
@@ -2091,7 +2182,7 @@ bool try_persist_verified_rev_refs(
     if (!quiet) {
       std::fprintf(stderr, "[HUB][WARN] %s\n", msg.c_str());
     }
-    return false;
+    return RevPersistStatus::ReadOnlySkipped;
   }
 }
 
@@ -2260,7 +2351,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       if (fsi.is_split) {
         const SplitNameInfo rsi = parse_split_gguf_name(rf.local_name);
         matches_filter = rsi.is_split && to_lower_ascii(rsi.base_stem) == fstem_low &&
-                         rsi.shard_total == fsi.shard_total;
+                         rsi.ext_lower == fsi.ext_lower && rsi.shard_total == fsi.shard_total;
       } else {
         matches_filter = (low.find(fl) != std::string::npos);
       }
@@ -2408,7 +2499,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   // than failing a verified cache hit!).
   if (fs::is_directory(repo_dir, ec)) {
     bool all_cached = true;
-    std::vector<std::tuple<fs::path, std::string, std::string>> rev_updates;
+    std::vector<VerifiedRevUpdate> rev_updates;
     std::unordered_map<std::string, fs::path> cached_paths;
     for (const auto& rf : selected) {
       if (!is_live_file_valid(rf, /*announce=*/true)) {
@@ -2424,7 +2515,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         bool up_to_date = false;
         (void)build_merged_rev_sidecar_content(prov_dst, want_id, spec.revision, &up_to_date);
         if (!up_to_date) {
-          rev_updates.emplace_back(dst, want_id, spec.revision);
+          rev_updates.push_back({dst, want_id, spec.revision, exp_sha, rf.size});
         }
       }
     }
@@ -2433,15 +2524,23 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
                  spec.filter, spec.repo_id());
       }
+      bool fast_path_valid = true;
       if (!rev_updates.empty()) {
-        (void)try_persist_verified_rev_refs(repo_dir, rev_updates, opts.quiet);
-      }
-      if (!opts.quiet) {
-        for (const auto& rf : selected) {
-          std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
+        // P0-5: Re-verify file identity under `RepoPullLock` before stamping `.vxd_rev`. If a concurrent pull
+        // replaced any file while waiting for the lock, fall through to the normal locked pull path!
+        const RevPersistStatus pst = try_persist_verified_rev_refs(repo_dir, rev_updates, opts.quiet);
+        if (pst == RevPersistStatus::FilesChangedUnderLock) {
+          fast_path_valid = false;
         }
       }
-      return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+      if (fast_path_valid) {
+        if (!opts.quiet) {
+          for (const auto& rf : selected) {
+            std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
+          }
+        }
+        return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+      }
     }
   }
 
@@ -2480,25 +2579,25 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   };
 
-  // Pre-evaluate under lock which files need downloading; for any split GGUF `(base_stem, shard_total)` group
+  // Pre-evaluate under lock which files need downloading; for any split `(base_stem, ext_lower, shard_total)` group
   // where ANY shard needs updating AND cryptographic SHA-256 does not cover every shard in that group,
   // force re-downloading the ENTIRE split group from the immutable revision so stale shards can NEVER mix!
   std::unordered_map<std::string, bool> file_valid;
-  std::set<std::pair<std::string, int>> split_groups_needing_update;
-  std::set<std::pair<std::string, int>> split_groups_missing_sha;
+  std::set<std::tuple<std::string, std::string, int>> split_groups_needing_update;
+  std::set<std::tuple<std::string, std::string, int>> split_groups_missing_sha;
   for (const auto& rf : selected) {
     const bool ok = is_live_file_valid(rf, /*announce=*/true);
     file_valid[rf.local_name] = ok;
     const SplitNameInfo si = parse_split_gguf_name(rf.local_name);
     if (si.is_split) {
-      const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+      const std::tuple<std::string, std::string, int> gk{si.base_stem, si.ext_lower, si.shard_total};
       if (!ok) split_groups_needing_update.insert(gk);
       if (expected_sha_for(rf).empty()) split_groups_missing_sha.insert(gk);
     }
   }
   for (const auto& rf : selected) {
     const SplitNameInfo si = parse_split_gguf_name(rf.local_name);
-    const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+    const std::tuple<std::string, std::string, int> gk{si.base_stem, si.ext_lower, si.shard_total};
     if (si.is_split && split_groups_needing_update.count(gk) > 0 &&
         split_groups_missing_sha.count(gk) > 0) {
       file_valid[rf.local_name] = false;
@@ -2738,7 +2837,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   for (const auto& dg : dup_split_groups) {
     const std::string dl = is_direct_child_of_canonical_root(dg.dir, root) ? dir_label_for_model_id(dg.dir) : std::string();
     char sh1[64];
-    std::snprintf(sh1, sizeof(sh1), "-00001-of-%05d", dg.shard_total);
+    std::snprintf(sh1, sizeof(sh1), "-%0*d-of-%0*d", dg.digit_width, 1, dg.digit_width, dg.shard_total);
     const std::string s1_stem = dg.base_stem + sh1;
     std::vector<std::string> dg_names = {dg.base_stem, s1_stem};
     if (!dl.empty()) {

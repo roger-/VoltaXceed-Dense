@@ -90,11 +90,25 @@ void record_file_rev_ref(const std::filesystem::path& file_path,
                          std::string_view requested_ref = "");
 
 // Best-effort persists verified `.vxd_rev` sidecar ref mappings for already-verified cached files under
-// the repo lock. If the cache directory is read-only / unwritable, logs a non-fatal warning (unless `quiet`)
-// and returns false WITHOUT throwing or corrupting existing `.vxd_rev` files (P1-8).
-bool try_persist_verified_rev_refs(
+// the repo lock, RE-VERIFYING file SHA-256 / size / provenance AFTER acquiring `RepoPullLock` so a
+// concurrent pull replacing commit A with commit B can NEVER have commit A stamped onto commit B (P0-5/P1-8).
+struct VerifiedRevUpdate {
+  std::filesystem::path file_path;
+  std::string provenance_token;
+  std::string requested_ref;
+  std::string expected_sha256;  // 64-hex lowercase SHA-256 (empty if provenance-only)
+  uint64_t expected_size = 0;
+};
+
+enum class RevPersistStatus : uint8_t {
+  Persisted = 0,
+  ReadOnlySkipped = 1,
+  FilesChangedUnderLock = 2,
+};
+
+RevPersistStatus try_persist_verified_rev_refs(
     const std::filesystem::path& repo_dir,
-    const std::vector<std::tuple<std::filesystem::path, std::string, std::string>>& file_tok_refs,
+    const std::vector<VerifiedRevUpdate>& updates,
     bool quiet = false,
     std::string* out_warning = nullptr);
 

@@ -505,6 +505,70 @@ class ResponseStateStore;
 struct CanonicalChatInput;
 struct CanonicalChatOutcome;
 
+// P1-8: Zero-allocation `noexcept` fatal request completion helpers shared across scheduler fatal cleanup
+// and unit tests. Guarantees that even if a secondary exception (e.g. `std::bad_alloc` while copying error
+// text or formatting SSE frames) occurs during fatal teardown:
+//   - individual `BatchRequest` ALWAYS sets `error_status` & `finished = true` and notifies `cv`,
+//   - multi-choice `stream=true, n>1` shared sink ALWAYS increments `finished_children` ONCE (via atomic
+//     `sink_child_completed` guard) and notifies `shared_sink->cv`, and
+//   - `EmbeddingRequest` ALWAYS sets `error_status` & `finished = true` and notifies `cv`!
+template <typename BatchReqT>
+void complete_batch_request_fatal_noexcept(BatchReqT& req,
+                                           int status,
+                                           std::string_view status_text,
+                                           std::string_view message) noexcept {
+  {
+    std::lock_guard<std::mutex> lk(req.mu);
+    if (req.error_status == 0) {
+      req.error_status = status;
+      try {
+        req.error_status_text.assign(status_text);
+        req.error_msg.assign(message);
+      } catch (...) {
+      }
+    }
+    req.finished = true;
+  }
+  req.cv.notify_one();
+
+  if (req.multi_choice && req.shared_sink &&
+      !req.sink_child_completed.exchange(true, std::memory_order_acq_rel)) {
+    {
+      std::lock_guard<std::mutex> slk(req.shared_sink->mu);
+      if (req.shared_sink->first_error_status == 0) {
+        req.shared_sink->first_error_status = status;
+        try {
+          req.shared_sink->first_error_text.assign(status_text);
+          req.shared_sink->first_error_msg.assign(message);
+        } catch (...) {
+        }
+      }
+      req.shared_sink->finished_children += 1;
+    }
+    req.shared_sink->cv.notify_one();
+  }
+}
+
+template <typename EmbedReqT>
+void complete_embedding_request_fatal_noexcept(EmbedReqT& er,
+                                               int status,
+                                               std::string_view status_text,
+                                               std::string_view message) noexcept {
+  {
+    std::lock_guard<std::mutex> elk(er.mu);
+    if (er.error_status == 0) {
+      er.error_status = status;
+      try {
+        er.error_status_text.assign(status_text);
+        er.error_msg.assign(message);
+      } catch (...) {
+      }
+    }
+    er.finished = true;
+  }
+  er.cv.notify_one();
+}
+
 #if defined(AXD_HAVE_CUDA)
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into

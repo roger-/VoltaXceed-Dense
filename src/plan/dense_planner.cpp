@@ -1011,7 +1011,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               uint64_t drafter_vram_tp4,
                                               uint64_t lora_vram_tp4,
                                               int required_tp_world,
-                                              const std::vector<float>& tensor_split) {
+                                              const std::vector<float>& tensor_split,
+                                              bool auto_ctx,
+                                              int min_required_ctx) {
   if (required_tp_world == 0 && !tensor_split.empty()) {
     required_tp_world = static_cast<int>(tensor_split.size());
   }
@@ -1194,28 +1196,59 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       const bool need_full_head_rank0 = is_dflash && !dflash_sharded;
 
       if (has_explicit_tp2_split) {
+        // P1-1: Under `--ctx auto`, evaluate feasible smaller contexts down to `max(512, min_required_ctx)`
+        // so asymmetric `--tensor-split` doesn't abort prematurely at initial probe 8192 when 4096 fits cleanly!
+        std::vector<int> ctx_probes = {base_opts.max_context};
+        if (auto_ctx) {
+          const int ctx_floor = std::max(512, min_required_ctx);
+          for (int c : {4096, 2048, 1024, 512}) {
+            if (c < base_opts.max_context && c >= ctx_floor) ctx_probes.push_back(c);
+          }
+          if (min_required_ctx > 0 && min_required_ctx < base_opts.max_context &&
+              std::find(ctx_probes.begin(), ctx_probes.end(), min_required_ctx) == ctx_probes.end()) {
+            ctx_probes.push_back(min_required_ctx);
+          }
+          std::sort(ctx_probes.begin(), ctx_probes.end(), std::greater<int>());
+          ctx_probes.erase(std::unique(ctx_probes.begin(), ctx_probes.end()), ctx_probes.end());
+        }
         const std::pair<size_t, size_t> orders[2] = {{i, j}, {j, i}};
         for (const auto [ia, ib] : orders) {
           const auto& ga = gpus[ia];
           const auto& gb = gpus[ib];
-          const uint64_t g0_ex = df_vram + base_opts.mmproj_vram_bytes + lora_vram_tp2;
-          const uint64_t g1_ex = (dflash_sharded ? df_vram : 0ull) + lora_vram_tp2;
-          const auto dec = resolve_tp2_asymmetric_split(
-              model, base_opts.max_context, kv_fmt_topo, slots_topo,
-              ga.vram_free_bytes, ga.hbm_bw_gbs, gb.vram_free_bytes, gb.hbm_bw_gbs,
-              tensor_split, g0_ex, g1_ex, base_opts.kv_pool_tokens, need_full_head_rank0);
-          if (!dec.fits_both_gpus) continue;
+          // P1-2: Use the EXACT same rank-0 / rank-1 extra VRAM helper (`max(mandatory, post_engine_reserve)`)
+          // as final TP=2 validation so GPU selection and validation can never disagree!
+          const uint64_t g0_ex = compute_tp2_rank0_extra_vram_bytes(
+              df_vram, base_opts.mmproj_vram_bytes, base_opts.mmproj_post_engine_reserve_bytes, lora_vram_tp2);
+          const uint64_t g1_ex = compute_tp2_rank1_extra_vram_bytes(df_vram, dflash_sharded, lora_vram_tp2);
+          int best_fit_ctx = 0;
+          uint64_t best_est_gpu0 = 0, best_est_gpu1 = 0;
+          for (int probe_ctx : ctx_probes) {
+            const auto dec = resolve_tp2_asymmetric_split(
+                model, probe_ctx, kv_fmt_topo, slots_topo,
+                ga.vram_free_bytes, ga.hbm_bw_gbs, gb.vram_free_bytes, gb.hbm_bw_gbs,
+                tensor_split, g0_ex, g1_ex, base_opts.kv_pool_tokens, need_full_head_rank0);
+            if (dec.fits_both_gpus) {
+              best_fit_ctx = probe_ctx;
+              best_est_gpu0 = dec.est_gpu0_bytes;
+              best_est_gpu1 = dec.est_gpu1_bytes;
+              break;
+            }
+          }
+          if (best_fit_ctx <= 0) continue;
           const uint64_t margin = 512ull << 20;
           const uint64_t u0 = (ga.vram_free_bytes > margin) ? (ga.vram_free_bytes - margin) : ga.vram_free_bytes;
           const uint64_t u1 = (gb.vram_free_bytes > margin) ? (gb.vram_free_bytes - margin) : gb.vram_free_bytes;
-          const uint64_t spare0 = (u0 > dec.est_gpu0_bytes) ? (u0 - dec.est_gpu0_bytes) : 0ull;
-          const uint64_t spare1 = (u1 > dec.est_gpu1_bytes) ? (u1 - dec.est_gpu1_bytes) : 0ull;
+          const uint64_t spare0 = (u0 > best_est_gpu0) ? (u0 - best_est_gpu0) : 0ull;
+          const uint64_t spare1 = (u1 > best_est_gpu1) ? (u1 - best_est_gpu1) : 0ull;
           const uint64_t min_spare = std::min(spare0, spare1);
+          // Prioritize higher feasible context tier above link bonus so a 32GB+16GB pair fitting full ctx=8192
+          // beats a 16GB+16GB NVLink pair that drops to 4096, while among equal ctx tiers NVLink wins!
+          const double ctx_tier_bonus = static_cast<double>(best_fit_ctx) * 1e4;
           const double link_bonus = eff_nvlink ? 1e6 : (eff_p2p ? (4e5 + lk.p2p_bi_gbs * 1000.0) : 0.0);
           const double arch_bonus = (ga.cc_major == gb.cc_major) ? 5e4 : 0.0;
           const double spare_gib = static_cast<double>(min_spare) / 1073741824.0;
           const double min_bw = std::min(ga.hbm_bw_gbs, gb.hbm_bw_gbs);
-          const double score = link_bonus + arch_bonus + spare_gib * 1000.0 + min_bw;
+          const double score = ctx_tier_bonus + link_bonus + arch_bonus + spare_gib * 1000.0 + min_bw;
           if (!have_valid_pair || score > best_pair_score) {
             have_valid_pair = true;
             best_pair_score = score;
@@ -1501,13 +1534,32 @@ ServingTopologyPlan build_serving_topology_plan(
   // 1) Resolve `max_slots` (preserving baseline `ffn_vram_ratio`, full attention+head residency, AND exact per-GPU TP=2/4 fit!):
   if (requested_max_slots > 0) {
     tp_plan.max_slots = std::clamp(requested_max_slots, 1, 32);
+    // P1-3: Apply actual explicit `--dflash-slots` BEFORE validating `sp_req` so multi-slot DFlash VRAM
+    // cannot bypass mandatory Attention + Output Head + Drafter VRAM residency checks!
+    const int eff_df_req =
+        (!has_dflash || requested_dflash_slots < 0)
+            ? 0
+            : ((requested_dflash_slots > 0) ? std::clamp(requested_dflash_slots, 1, std::min(tp_plan.max_slots, 16))
+                                            : 1);
     PlanOptions oreq = o1;
     oreq.max_slots = tp_plan.max_slots;
+    if (has_dflash && eff_df_req > 0 && dflash_kv_per_slot_bytes > 0) {
+      oreq.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(eff_df_req) * dflash_kv_per_slot_bytes;
+    }
+    const uint64_t expected_req_df = (oreq.spec_window_m > 1 || oreq.drafter_loaded) ? oreq.drafter_vram_bytes : 0ull;
+    if (extra_slot_fit_check && !extra_slot_fit_check(tp_plan.max_slots, eff_df_req)) {
+      vx::fail("dense_planner: insufficient per-GPU VRAM for --max-slots {}, --dflash-slots {} at ctx={}",
+               tp_plan.max_slots, eff_df_req, oreq.max_context);
+    }
     const auto sp_req = build_split_plan(model, hw, oreq);
-    if (sp_req.attn_layers_in_vram != model.n_layer || !sp_req.head_in_vram) {
-      vx::fail("dense_planner: insufficient VRAM for mandatory full attention ({}/{}) and output head residency "
-               "at ctx={}, --max-slots {} (usable={:.2f} GiB); reduce --ctx/--max-slots or use --kv-q8/--kv-q4",
-               sp_req.attn_layers_in_vram, model.n_layer, oreq.max_context, tp_plan.max_slots,
+    if (sp_req.attn_layers_in_vram != model.n_layer || !sp_req.head_in_vram ||
+        sp_req.drafter_vram_bytes < expected_req_df) {
+      vx::fail("dense_planner: insufficient VRAM for mandatory full attention ({}/{}), output head, and drafter "
+               "({:.1f}/{:.1f} MiB) residency at ctx={}, --max-slots {}, --dflash-slots {} (usable={:.2f} GiB); "
+               "reduce --ctx/--max-slots/--dflash-slots or use --kv-q8/--kv-q4",
+               sp_req.attn_layers_in_vram, model.n_layer,
+               sp_req.drafter_vram_bytes / 1048576.0, expected_req_df / 1048576.0,
+               oreq.max_context, tp_plan.max_slots, eff_df_req,
                sp_req.usable_vram_budget / 1073741824.0);
     }
   } else {

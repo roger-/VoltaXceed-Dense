@@ -3333,6 +3333,7 @@ struct OpenAIServer::BatchRequest {
   int choice_index = 0;
   bool multi_choice = false;
   std::shared_ptr<StreamSink> shared_sink;
+  std::atomic<bool> sink_child_completed{false};
   bool want_logprobs = false;
   int top_logprobs = 0;
 
@@ -3596,17 +3597,19 @@ struct RequestStreamState {
         req->finished = true;
       }
       req->cv.notify_one();
-      {
-        std::lock_guard<std::mutex> slk(req->shared_sink->mu);
-        if (req->shared_sink->first_error_status == 0) {
-          req->shared_sink->first_error_status = status;
-          req->shared_sink->first_error_text = std::string(status_text);
-          req->shared_sink->first_error_msg = std::string(message);
+      if (!req->sink_child_completed.exchange(true, std::memory_order_acq_rel)) {
+        {
+          std::lock_guard<std::mutex> slk(req->shared_sink->mu);
+          if (req->shared_sink->first_error_status == 0) {
+            req->shared_sink->first_error_status = status;
+            req->shared_sink->first_error_text = std::string(status_text);
+            req->shared_sink->first_error_msg = std::string(message);
+          }
+          req->shared_sink->finished_children += 1;
+          finalize_shared_sink_locked(*req->shared_sink);
         }
-        req->shared_sink->finished_children += 1;
-        finalize_shared_sink_locked(*req->shared_sink);
+        req->shared_sink->cv.notify_one();
       }
-      req->shared_sink->cv.notify_one();
       return;
     }
     {
@@ -3632,7 +3635,8 @@ struct RequestStreamState {
       req->finished = true;
     }
     req->cv.notify_one();
-    if (!was_finished && req->multi_choice && req->shared_sink) {
+    if (!was_finished && req->multi_choice && req->shared_sink &&
+        !req->sink_child_completed.exchange(true, std::memory_order_acq_rel)) {
       {
         std::lock_guard<std::mutex> slk(req->shared_sink->mu);
         req->shared_sink->finished_children += 1;
@@ -3651,7 +3655,7 @@ struct RequestStreamState {
       req->finished = true;
     }
     req->cv.notify_one();
-    if (req->shared_sink) {
+    if (req->shared_sink && !req->sink_child_completed.exchange(true, std::memory_order_acq_rel)) {
       {
         std::lock_guard<std::mutex> slk(req->shared_sink->mu);
         req->shared_sink->sum_prompt_tokens += prompt_len;
@@ -7134,8 +7138,9 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
   const std::string term_msg =
       fatal_err.empty() ? std::string("Server shutting down") : ("Scheduler fatal error: " + fatal_err);
 
-  // Shutdown/fatal cleanup: wrap every teardown and request-completion step in try/catch so a secondary
-  // error (e.g. sticky CUDA/OOM fault) can NEVER escape the worker thread into `std::terminate()` (CX R3 P0-3).
+  // Shutdown/fatal cleanup: wrap every teardown and request-completion step in try/catch AND route
+  // all fallback completions through zero-allocation `noexcept` helpers so even secondary `bad_alloc`
+  // throws NEVER hang `stream=true, n>1` shared sinks or `/v1/embeddings` waiters (CX R3 P0-3 / R4 P1-8).
   if (active_solo_req) {
     try {
       bool already_done = false;
@@ -7149,29 +7154,17 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
         tmp_st.fail(term_status, term_text, term_msg);
       }
     } catch (...) {
-      try {
-        std::lock_guard<std::mutex> slk(active_solo_req->mu);
-        active_solo_req->error_status = term_status;
-        active_solo_req->finished = true;
-      } catch (...) {
-      }
-      active_solo_req->cv.notify_one();
     }
+    complete_batch_request_fatal_noexcept(*active_solo_req, term_status, term_text, term_msg);
     active_solo_req.reset();
   }
   for (auto& as : active) {
     try {
       as.st->fail(term_status, term_text, term_msg);
     } catch (...) {
-      if (as.st && as.st->req) {
-        try {
-          std::lock_guard<std::mutex> slk(as.st->req->mu);
-          as.st->req->error_status = term_status;
-          as.st->req->finished = true;
-        } catch (...) {
-        }
-        as.st->req->cv.notify_one();
-      }
+    }
+    if (as.st && as.st->req) {
+      complete_batch_request_fatal_noexcept(*as.st->req, term_status, term_text, term_msg);
     }
     if (as.slot_id >= 0 && static_cast<size_t>(as.slot_id) < slot_in_use.size()) {
       slot_in_use[static_cast<size_t>(as.slot_id)] = 0;
@@ -7201,25 +7194,15 @@ void OpenAIServer::ActiveRuntime::scheduler_loop() {
                                 thought_end_tok_id_, muse_eot_tok_id_);
       tmp_st.fail(term_status, term_text, term_msg);
     } catch (...) {
-      try {
-        std::lock_guard<std::mutex> slk(req->mu);
-        req->error_status = term_status;
-        req->finished = true;
-      } catch (...) {
-      }
-      req->cv.notify_one();
+    }
+    if (req) {
+      complete_batch_request_fatal_noexcept(*req, term_status, term_text, term_msg);
     }
   }
   for (auto& er : leftover_emb) {
-    try {
-      std::lock_guard<std::mutex> elk(er->mu);
-      er->error_status = term_status;
-      er->error_status_text = std::string(term_text);
-      er->error_msg = term_msg;
-      er->finished = true;
-    } catch (...) {
+    if (er) {
+      complete_embedding_request_fatal_noexcept(*er, term_status, term_text, term_msg);
     }
-    er->cv.notify_one();
   }
 }
 
@@ -8249,7 +8232,9 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
         }
       }
       if (er->error_status != 0) {
-        send_json_error(csock, er->error_status, er->error_status_text, er->error_msg, cors_origin, ka);
+        const std::string_view st_txt = er->error_status_text.empty() ? "Internal Server Error" : std::string_view(er->error_status_text);
+        const std::string_view st_msg = er->error_msg.empty() ? "Scheduler fatal error" : std::string_view(er->error_msg);
+        send_json_error(csock, er->error_status, st_txt, st_msg, cors_origin, ka);
         return ka;
       }
 
@@ -8429,7 +8414,9 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
           }
           if (all_done) {
             if (!hdrs_sent && err_status != 0) {
-              send_json_error(csock, err_status, err_text, err_msg, cors_origin, false);
+              const std::string_view st_txt = err_text.empty() ? "Internal Server Error" : std::string_view(err_text);
+              const std::string_view st_msg = err_msg.empty() ? "Scheduler fatal error" : std::string_view(err_msg);
+              send_json_error(csock, err_status, st_txt, st_msg, cors_origin, false);
             }
             return false;
           }

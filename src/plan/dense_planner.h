@@ -47,6 +47,7 @@ struct PlanOptions {
   uint64_t mmproj_vram_bytes = 0;                      // Mandatory pre-FFN Vision Encoder VRAM reserve
   uint64_t mmproj_optional_vram_bytes = 0;             // Optional Vision Encoder VRAM claimed from spare VRAM AFTER text FFN
   uint64_t mmproj_offload_activation_bytes = 0;        // Extra transient vision activation headroom reserved before FFN when text already offloads
+  uint64_t mmproj_post_engine_reserve_bytes = 0;       // Post-engine vision VRAM reserve (matched identically in TP2 selection & validation)
   uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Physical GDDR6 guard above WDDM eviction watermark!
   int64_t vram_margin_mb_override = -1;                // >= 0 overrides default WDDM/TCC safety margin (MiB)
   bool enable_pcie_dma_overlap = true;
@@ -245,10 +246,27 @@ inline int resolve_effective_dflash_slots(int requested_max_slots,
   return std::clamp(requested_dflash_slots, 1, cap);
 }
 
+// Single-source TP=2 rank extra VRAM reserve helpers shared between GPU candidate selection,
+// auto-ctx / auto-slot probing, and final TP=2 validation (eliminating selection vs validation drift, P1-2).
+inline uint64_t compute_tp2_rank0_extra_vram_bytes(uint64_t drafter_vram_bytes,
+                                                   uint64_t mmproj_mandatory_bytes,
+                                                   uint64_t mmproj_post_engine_reserve,
+                                                   uint64_t lora_vram_bytes) noexcept {
+  return drafter_vram_bytes + std::max(mmproj_mandatory_bytes, mmproj_post_engine_reserve) + lora_vram_bytes;
+}
+
+inline uint64_t compute_tp2_rank1_extra_vram_bytes(uint64_t drafter_vram_bytes,
+                                                   bool dflash_sharded_tp2,
+                                                   uint64_t lora_vram_bytes) noexcept {
+  return (dflash_sharded_tp2 ? drafter_vram_bytes : 0ull) + lora_vram_bytes;
+}
+
 // Automatically picks the optimal 1-GPU, 2-GPU, or 4-GPU subset from visible/candidate GPUs
 // based on model VRAM fit, symmetric/asymmetric `--tensor-split` VRAM capacity, and P2P/NVLink topology.
-// Optional `required_tp_world` (`0` = auto, `2` or `4` = constrained by explicit `--tensor-split` count)
-// and `tensor_split` (actual weights used for per-rank asymmetric TP=2 VRAM fit scoring during selection).
+// Optional `required_tp_world` (`0` = auto, `2` or `4` = constrained by explicit `--tensor-split` count),
+// `tensor_split` (actual weights used for per-rank asymmetric TP=2 VRAM fit scoring during selection),
+// `auto_ctx` (when true, evaluates feasible smaller contexts down to `max(512, min_required_ctx)`),
+// and `min_required_ctx` (minimum context length required by `--prefill-only`).
 TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
                                               const std::vector<GpuCandidate>& gpus,
                                               const std::vector<GpuPairLink>& links,
@@ -262,7 +280,9 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
                                               uint64_t drafter_vram_tp4 = 0,
                                               uint64_t lora_vram_tp4 = 0,
                                               int required_tp_world = 0,
-                                              const std::vector<float>& tensor_split = {});
+                                              const std::vector<float>& tensor_split = {},
+                                              bool auto_ctx = false,
+                                              int min_required_ctx = 0);
 
 // Automatically sizes `max_slots`, `dflash_slots`, and `batch_spec_m_cap` according to
 // GPU architecture, VRAM headroom (never sacrificing FFN VRAM residency!), and TP link topology.
