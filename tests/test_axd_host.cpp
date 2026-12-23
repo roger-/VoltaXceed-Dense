@@ -8526,8 +8526,13 @@ void test_v020_codex_r16_regressions() {
                    html.find("legacyRawDeletedMsgIds") != std::string::npos &&
                    html.find("origSubmitSnap") != std::string::npos &&
                    html.find("editSessionId") != std::string::npos &&
-                   html.find("removedActiveComposer") != std::string::npos,
-               "[R16/R17/R18 WebUI] HTML embeds unified buildRescuedChatRecord, per-run merged eligibility, immutable origSubmitSnap/editSessionId, removedActiveComposer, and legacyRawDeletedMsgIds");
+                   html.find("pendingSyncSubmits") != std::string::npos &&
+                   html.find("capturePendingSubmitsBeforeRemoval") != std::string::npos &&
+                   html.find("rehomeActiveImageReads") != std::string::npos &&
+                   html.find("rescued_prior_only") != std::string::npos &&
+                   html.find("eligibleRegenParentIds") != std::string::npos &&
+                   html.find("legacyAsstMaxTs") != std::string::npos,
+               "[R16..R19 WebUI] HTML embeds unified buildRescuedChatRecord, per-run merged eligibility, immutable origSubmitSnap/editSessionId, pendingSyncSubmits, rehomeActiveImageReads, rescued_prior_only, eligibleRegenParentIds, and legacyRawDeletedMsgIds/legacyAsstMaxTs");
   }
 
   std::printf(" [PASS] v0.2.0 Codex R16 Regressions (P1-2 single/multi-GPU mandatory residency validation, WebUI R16 markers)\n");
