@@ -228,6 +228,7 @@ const FB_KEY_PREFIX = "vxd_fb_";
 const FB_SAVE_PREFIX = "vxd_fb_save_";
 const FB_DEL_PREFIX = "vxd_fb_del_";
 const FB_KEYS_INDEX = "vxd_fb_keys";
+const DEL_MIRROR_KEY = "vxd_del_mirror";
 const IDB_NAME = "vxd_chat_db";
 const IDB_VER = 1;
 let msgIdSeq = 0;
@@ -389,16 +390,26 @@ function runIdbTx(mode, workFn){
   });
 }
 let _chatBc = null;
+const remoteDeletedChats = new Map();
 function initChatSyncChannel(){
   if (_chatBc || typeof BroadcastChannel === "undefined") return;
   try {
     _chatBc = new BroadcastChannel("vxd_chat_sync");
-    _chatBc.onmessage = () => { syncChatsFromStorage(); };
+    _chatBc.onmessage = ev => {
+      const d = ev && ev.data;
+      if (d && d.type === "chat_deleted" && d.chatId){
+        const cid = String(d.chatId);
+        const ts = Number(d.ts) || Date.now();
+        remoteDeletedChats.set(cid, Math.max(remoteDeletedChats.get(cid) || 0, ts));
+        if (chats.some(x => x.id === cid)) removeDeletedChatFromUi(cid);
+      }
+      syncChatsFromStorage();
+    };
   } catch {}
 }
-function notifyOtherTabs(chatId){
+function notifyOtherTabs(chatId, type, ts){
   if (_chatBc){
-    try { _chatBc.postMessage({ type: "sync", chatId: chatId || "" }); } catch {}
+    try { _chatBc.postMessage({ type: type || "sync", chatId: chatId ? String(chatId) : "", ts: ts || Date.now() }); } catch {}
   }
 }
 let _localStoreQueue = Promise.resolve();
@@ -413,7 +424,39 @@ function withChatStoreLock(fn){
 }
 )HTML";
 
-    static constexpr std::string_view kPart2e = R"HTML(function listFallbackKeys(){
+    static constexpr std::string_view kPart2e = R"HTML(function readDelMirror(){
+  const out = {};
+  const cutoff = Date.now() - 30 * 86400 * 1000;
+  try {
+    const raw = localStorage.getItem(DEL_MIRROR_KEY);
+    if (raw){
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object"){
+        for (const k of Object.keys(parsed)){
+          const ts = Number(parsed[k]) || 0;
+          if (ts >= cutoff) out[k] = ts;
+        }
+      }
+    }
+  } catch {}
+  for (const [k, ts] of remoteDeletedChats.entries()){
+    if (ts >= cutoff) out[k] = Math.max(out[k] || 0, ts);
+  }
+  return out;
+}
+function recordDelMirror(chatId, ts){
+  const cid = String(chatId);
+  const now = Number(ts) || Date.now();
+  remoteDeletedChats.set(cid, Math.max(remoteDeletedChats.get(cid) || 0, now));
+  try {
+    const cur = readDelMirror();
+    cur[cid] = Math.max(cur[cid] || 0, now);
+    const cutoff = now - 30 * 86400 * 1000;
+    for (const k of Object.keys(cur)) if (cur[k] < cutoff) delete cur[k];
+    localStorage.setItem(DEL_MIRROR_KEY, JSON.stringify(cur));
+  } catch {}
+}
+function listFallbackKeys(){
   const keys = new Set();
   try {
     const raw = localStorage.getItem(FB_KEYS_INDEX);
@@ -476,12 +519,14 @@ function applyFallbackEntriesOverlay(byId, tombstones, markSaveFailed, orderOut)
       byId.delete(e.chatId);
       tombstones[e.chatId] = Math.max(tombstones[e.chatId] || 0, e.ts || Date.now());
     } else if (e.kind === "save" && e.rec){
-      if (tombstones[e.chatId] && tombstones[e.chatId] >= (e.ts || 0)) continue;
+      if (tombstones[e.chatId]) continue;
       const prev = byId.has(e.chatId) ? serializeChatRecord(byId.get(e.chatId)) : null;
+      // P0-1: Partial fallback records NEVER infer deletion from message absence (`baseIds: null`),
+      // honoring ONLY explicit `deletedMsgIds` so concurrent 2-tab replies (`A2`, `A3`) never drop each other!
       const merged = computeMergedRecord(attachChatMeta(serializeChatRecord(e.rec)), prev, {
         candidateMessages: e.rec.messages,
         ownedIds: e.ownedIds,
-        baseIds: e.baseIds,
+        baseIds: null,
         deletedMsgIds: e.deletedMsgIds
       });
       // Preserve exact recorded revision when overlaying single snapshot onto empty base:
@@ -501,10 +546,15 @@ function applyFallbackEntriesOverlay(byId, tombstones, markSaveFailed, orderOut)
     }
   }
 }
-// P0-1: Replay all pending `vxd_fb_save_*` and `vxd_fb_del_*` entries INSIDE an active IDB `readwrite` tx
-// (shared identically by `reconcileFallbackWritesToIdb()`, `saveChat()`, AND `deleteChatFromStorage()`!).
+// P0-1 & P1-1: Replay pending `vxd_fb_*` entries for ONE chat inside an active IDB `readwrite` tx.
+// If any `del` entry exists for a chat, skips re-putting prior `save` entries and deletes directly (P1-1),
+// and merges saves with `baseIds: null` so partial fallback records NEVER infer deletion of concurrent messages (P0-1)!
 function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onDone, failTx){
   const committedKeys = [];
+  const delWinsByChat = new Map();
+  for (const e of entries){
+    if (e.kind === "del") delWinsByChat.set(e.chatId, Math.max(delWinsByChat.get(e.chatId) || 0, e.ts || Date.now()));
+  }
   const processNext = i => {
     if (i >= entries.length){
       onDone(curIdx, committedKeys);
@@ -514,13 +564,13 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
     committedKeys.push(e.key);
     if (e.kind === "del"){
       curIdx.ids = curIdx.ids.filter(id => id !== e.chatId);
-      curIdx.tombstones[e.chatId] = Math.max(curIdx.tombstones[e.chatId] || 0, e.ts || Date.now());
+      curIdx.tombstones[e.chatId] = Math.max(curIdx.tombstones[e.chatId] || 0, delWinsByChat.get(e.chatId) || e.ts || Date.now());
       const dReq = chatStore.delete(e.chatId);
       dReq.onerror = () => failTx(dReq.error);
       dReq.onsuccess = () => processNext(i + 1);
       return;
     }
-    if (curIdx.tombstones[e.chatId] || !e.rec){
+    if (delWinsByChat.has(e.chatId) || curIdx.tombstones[e.chatId] || !e.rec){
       processNext(i + 1);
       return;
     }
@@ -531,7 +581,7 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
       const rec = computeMergedRecord(attachChatMeta(serializeChatRecord(e.rec)), stored, {
         candidateMessages: e.rec.messages,
         ownedIds: e.ownedIds,
-        baseIds: e.baseIds,
+        baseIds: null,
         deletedMsgIds: e.deletedMsgIds
       });
       const pReq = chatStore.put(rec);
@@ -547,25 +597,38 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
 async function reconcileFallbackWritesToIdb(){
   const entries = readFallbackEntries();
   if (!entries.length) return { ok: true, count: 0 };
-  const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
-    const idxReq = metaStore.get("index");
-    idxReq.onerror = () => failTx(idxReq.error);
-    idxReq.onsuccess = () => {
-      const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
-        ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
-        : { key: "index", ids: [], tombstones: {} };
-      replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, (finalIdx, committedKeys) => {
-        const putIdx = metaStore.put(finalIdx);
-        putIdx.onerror = () => failTx(putIdx.error);
-        putIdx.onsuccess = () => setRes(committedKeys);
-      }, failTx);
-    };
-  });
-  if (txRes.ok && Array.isArray(txRes.value)){
-    removeCommittedFallbackKeys(txRes.value);
-    return { ok: true, count: txRes.value.length };
+  // P1-1: Isolate fallback replay strictly per `chatId` (one `readwrite` tx per chat) so one unrecoverable
+  // huge chat hitting IDB quota NEVER rolls back recovery of unrelated chats!
+  const byChat = new Map();
+  for (const e of entries){
+    if (!byChat.has(e.chatId)) byChat.set(e.chatId, []);
+    byChat.get(e.chatId).push(e);
   }
-  return { ok: false, count: 0 };
+  let okCount = 0;
+  let allOk = true;
+  for (const [, chatEntries] of byChat.entries()){
+    const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
+      const idxReq = metaStore.get("index");
+      idxReq.onerror = () => failTx(idxReq.error);
+      idxReq.onsuccess = () => {
+        const curIdx = (idxReq.result && Array.isArray(idxReq.result.ids))
+          ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
+          : { key: "index", ids: [], tombstones: {} };
+        replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, chatEntries, (finalIdx, committedKeys) => {
+          const putIdx = metaStore.put(finalIdx);
+          putIdx.onerror = () => failTx(putIdx.error);
+          putIdx.onsuccess = () => setRes(committedKeys);
+        }, failTx);
+      };
+    });
+    if (txRes.ok && Array.isArray(txRes.value)){
+      removeCommittedFallbackKeys(txRes.value);
+      okCount += txRes.value.length;
+    } else {
+      allOk = false;
+    }
+  }
+  return { ok: allOk, count: okCount };
 }
 )HTML";
 
@@ -701,10 +764,13 @@ function migrateLegacyChatsOnce(){
     });
   });
 }
-// Pure read-only localStorage loader returning merged `{ chats, idx }` including ALL `vxd_fb_del_*` tombstones (P0-3)!
+// Pure read-only localStorage loader returning merged `{ chats, idx }` including ALL `vxd_fb_del_*`,
+// `vxd_del_mirror`, and live `BroadcastChannel` deletion tombstones (R7 P0-3 + R8 P0-2)!
 function loadChatsAndIndexFromStorage(){
   const idx = readChatIndex();
   const tombstones = Object.assign({}, idx.tombstones || {});
+  const delMirror = readDelMirror();
+  for (const k of Object.keys(delMirror)) tombstones[k] = Math.max(tombstones[k] || 0, delMirror[k] || 0);
   const byId = new Map();
   const order = [];
   for (const id of idx.ids){
@@ -985,12 +1051,13 @@ function applyTombstonedChat(chatId){
 }
 async function saveChat(chat, opts){
   if (!chat || !chat.id) return { ok: false, reason: "invalid" };
+  const cid = String(chat.id);
   const o = opts || {};
-  pendingSaveChats.add(chat.id);
+  pendingSaveChats.add(cid);
   try {
-  // P0-1 & P0-3: Capture any pending `vxd_fb_*` entries and replay them FIRST inside THIS SAME IDB `readwrite` tx
-  // so mid-turn IDB recovery NEVER drops `Q2` or `A2` and always honors outage tombstones atomically!
-  const fbEntries = readFallbackEntries();
+  // P1-1: Scope IDB fallback replay strictly to THIS `targetChatId` so an unrelated unrecoverable huge
+  // fallback chat hitting IDB quota can NEVER block saving `chat`!
+  const fbEntries = readFallbackEntries().filter(e => e.chatId === cid);
   const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
     const idxReq = metaStore.get("index");
     idxReq.onerror = () => failTx(idxReq.error);
@@ -999,7 +1066,7 @@ async function saveChat(chat, opts){
         ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
         : { key: "index", ids: [], tombstones: {} };
       replayFallbackEntriesInIdbTx(chatStore, metaStore, idx, fbEntries, (idxAfterFb, committedKeys) => {
-        if (idxAfterFb.tombstones[chat.id]){
+        if (idxAfterFb.tombstones[cid]){
           if (committedKeys.length){
             const pIdxDel = metaStore.put(idxAfterFb);
             pIdxDel.onerror = () => failTx(pIdxDel.error);
@@ -1009,7 +1076,7 @@ async function saveChat(chat, opts){
           }
           return;
         }
-        const gReq = chatStore.get(chat.id);
+        const gReq = chatStore.get(cid);
         gReq.onerror = () => failTx(gReq.error);
         gReq.onsuccess = () => {
           const stored = gReq.result ? serializeChatRecord(gReq.result) : null;
@@ -1017,8 +1084,8 @@ async function saveChat(chat, opts){
           const pChat = chatStore.put(rec);
           pChat.onerror = () => failTx(pChat.error);
           pChat.onsuccess = () => {
-            const nextIds = [chat.id];
-            for (const id of idxAfterFb.ids) if (id !== chat.id && !idxAfterFb.tombstones[id]) nextIds.push(id);
+            const nextIds = [cid];
+            for (const id of idxAfterFb.ids) if (id !== cid && !idxAfterFb.tombstones[id]) nextIds.push(id);
             idxAfterFb.ids = nextIds;
             const pIdx = metaStore.put(idxAfterFb);
             pIdx.onerror = () => failTx(pIdx.error);
@@ -1033,62 +1100,64 @@ async function saveChat(chat, opts){
       if (txRes.value && Array.isArray(txRes.value.committedKeys) && txRes.value.committedKeys.length){
         removeCommittedFallbackKeys(txRes.value.committedKeys);
       }
-      if (txRes.value && txRes.value.deleted) return applyTombstonedChat(chat.id);
+      if (txRes.value && txRes.value.deleted) return applyTombstonedChat(cid);
       return applySaveSuccess(chat, txRes.value.rec);
     }
     return applySaveQuotaFailure(chat, o);
   }
-  // P0-2 & P0-3: UNIFIED immutable fallback save (`vxd_fb_save_*`) used identically whether `indexedDB` is
-  // `undefined`, failed to open, or threw on transaction creation — compacted per chat so localStorage never bloats,
-  // and NEVER deleted by `cleanupLegacyLocalStorage()`!
+  // R8 P0-1 & P0-2: UNIFIED immutable fallback save (`vxd_fb_save_*`):
+  //   - Honors `vxd_del_mirror` + `remoteDeletedChats` tombstones from healthy IDB tabs (P0-2).
+  //   - Passes `baseIds: null` so partial fallback snapshots NEVER infer deletion of messages present in IDB
+  //     (preserving BOTH `Q3` and `A3` when two tabs stream through an IDB outage, P0-1)!
   return withChatStoreLock(() => {
     const existingAll = readFallbackEntries();
     const baseIdx = readChatIndex();
     const tombstones = Object.assign({}, baseIdx.tombstones || {});
+    const delMirror = readDelMirror();
+    for (const k of Object.keys(delMirror)) tombstones[k] = Math.max(tombstones[k] || 0, delMirror[k] || 0);
     const byId = new Map();
-    const prevBase = readStoredChat(chat.id);
-    if (prevBase) byId.set(chat.id, prevBase);
+    const prevBase = readStoredChat(cid);
+    if (prevBase) byId.set(cid, prevBase);
     const prevKeysForChat = [];
-    let origBaseIds = (o.baseIds !== undefined) ? o.baseIds : (chat.persistedIds || []);
     const allOwnedSet = new Set([].concat(o.ownedIds || [], chat.unsavedIds || []));
     const allDelSet = new Set([].concat(chat.pendingEditDeleteIds || [], o.deletedMsgIds || []));
-    let sawPrevSave = false;
     for (const e of existingAll){
       if (e.kind === "del"){
         byId.delete(e.chatId);
         tombstones[e.chatId] = Math.max(tombstones[e.chatId] || 0, e.ts || Date.now());
-      } else if (e.kind === "save" && e.rec && e.chatId === String(chat.id)){
-        if (tombstones[e.chatId] && tombstones[e.chatId] >= (e.ts || 0)) continue;
+      } else if (e.kind === "save" && e.rec && e.chatId === cid){
+        if (tombstones[e.chatId]) continue;
         prevKeysForChat.push(e.key);
-        if (!sawPrevSave && e.baseIds !== undefined){
-          origBaseIds = e.baseIds;
-          sawPrevSave = true;
-        }
         for (const id of (e.ownedIds || [])) if (id) allOwnedSet.add(id);
         for (const id of (e.deletedMsgIds || [])) if (id) allDelSet.add(id);
         const prev = byId.has(e.chatId) ? serializeChatRecord(byId.get(e.chatId)) : null;
         const mergedPrev = computeMergedRecord(attachChatMeta(serializeChatRecord(e.rec)), prev, {
           candidateMessages: e.rec.messages,
           ownedIds: e.ownedIds,
-          baseIds: e.baseIds,
+          baseIds: null,
           deletedMsgIds: e.deletedMsgIds
         });
         if (!prev && e.rec.rev) mergedPrev.rev = e.rec.rev;
         byId.set(e.chatId, attachChatMeta(mergedPrev));
       }
     }
-    if (tombstones[chat.id]) return applyTombstonedChat(chat.id);
-    const stored = byId.has(chat.id) ? serializeChatRecord(byId.get(chat.id)) : null;
-    const rec = computeMergedRecord(chat, stored, o);
-    const fbKey = FB_SAVE_PREFIX + chat.id + "_" + rec.rev + "_" + (++fbWriteSeq) + "_" + Math.random().toString(36).slice(2, 6);
+    if (tombstones[cid]) return applyTombstonedChat(cid);
+    const stored = byId.has(cid) ? serializeChatRecord(byId.get(cid)) : null;
+    const rec = computeMergedRecord(chat, stored, {
+      candidateMessages: o.candidateMessages || chat.messages,
+      ownedIds: Array.from(allOwnedSet),
+      baseIds: null,
+      deletedMsgIds: Array.from(allDelSet)
+    });
+    const fbKey = FB_SAVE_PREFIX + cid + "_" + rec.rev + "_" + (++fbWriteSeq) + "_" + Math.random().toString(36).slice(2, 6);
     let wroteFb = false;
     try {
       const payload = {
         kind: "save",
-        chatId: String(chat.id),
+        chatId: cid,
         rec,
         ownedIds: Array.from(allOwnedSet),
-        baseIds: origBaseIds,
+        baseIds: null,
         deletedMsgIds: Array.from(allDelSet),
         ts: Date.now(),
         seq: fbWriteSeq
@@ -1104,12 +1173,16 @@ async function saveChat(chat, opts){
     }
   });
   } finally {
-    pendingSaveChats.delete(chat.id);
+    pendingSaveChats.delete(cid);
   }
 }
 function saveChats(opts){ return saveChat(activeChat(), opts); }
 async function deleteChatFromStorage(chatId){
-  const fbEntries = readFallbackEntries();
+  const cid = String(chatId);
+  const ownFbKeys = readFallbackEntries().filter(e => e.chatId === cid).map(e => e.key);
+  const now = Date.now();
+  // P1-1: NEVER replay pending `vxd_fb_save_*` entries during deletion! Delete directly in IDB, clean up
+  // THIS chat's fallback keys, and mirror the deletion tombstone to `vxd_del_mirror` + `BroadcastChannel` (P0-2).
   const txRes = await runIdbTx("readwrite", (chatStore, metaStore, setRes, failTx) => {
     const idxReq = metaStore.get("index");
     idxReq.onerror = () => failTx(idxReq.error);
@@ -1117,45 +1190,42 @@ async function deleteChatFromStorage(chatId){
       const idx = (idxReq.result && Array.isArray(idxReq.result.ids))
         ? { key: "index", ids: idxReq.result.ids.slice(), tombstones: Object.assign({}, idxReq.result.tombstones || {}) }
         : { key: "index", ids: [], tombstones: {} };
-      replayFallbackEntriesInIdbTx(chatStore, metaStore, idx, fbEntries, (idxAfterFb, committedKeys) => {
-        idxAfterFb.ids = idxAfterFb.ids.filter(id => id !== chatId);
-        const now = Date.now();
-        idxAfterFb.tombstones[chatId] = now;
-        const cutoff = now - 30 * 86400 * 1000;
-        for (const k of Object.keys(idxAfterFb.tombstones)) if (idxAfterFb.tombstones[k] < cutoff) delete idxAfterFb.tombstones[k];
-        const dReq = chatStore.delete(chatId);
-        dReq.onerror = () => failTx(dReq.error);
-        dReq.onsuccess = () => {
-          const pIdx = metaStore.put(idxAfterFb);
-          pIdx.onerror = () => failTx(pIdx.error);
-          pIdx.onsuccess = () => setRes({ committedKeys });
-        };
-      }, failTx);
+      idx.ids = idx.ids.filter(id => id !== cid);
+      idx.tombstones[cid] = now;
+      const cutoff = now - 30 * 86400 * 1000;
+      for (const k of Object.keys(idx.tombstones)) if (idx.tombstones[k] < cutoff) delete idx.tombstones[k];
+      const dReq = chatStore.delete(cid);
+      dReq.onerror = () => failTx(dReq.error);
+      dReq.onsuccess = () => {
+        const pIdx = metaStore.put(idx);
+        pIdx.onerror = () => failTx(pIdx.error);
+        pIdx.onsuccess = () => setRes(true);
+      };
     };
   });
   if (!txRes.useFallback){
     if (txRes.ok){
-      if (txRes.value && Array.isArray(txRes.value.committedKeys) && txRes.value.committedKeys.length){
-        removeCommittedFallbackKeys(txRes.value.committedKeys);
-      }
-      notifyOtherTabs(chatId);
+      if (ownFbKeys.length) removeCommittedFallbackKeys(ownFbKeys);
+      recordDelMirror(cid, now);
+      notifyOtherTabs(cid, "chat_deleted", now);
       return { ok: true };
     }
     return { ok: false, reason: "quota" };
   }
   return withChatStoreLock(() => {
-    const delKey = FB_DEL_PREFIX + chatId + "_" + (++fbWriteSeq) + "_" + Math.random().toString(36).slice(2, 6);
+    const delKey = FB_DEL_PREFIX + cid + "_" + (++fbWriteSeq) + "_" + Math.random().toString(36).slice(2, 6);
     let wroteDel = false;
     try {
       const staleSaveKeys = readFallbackEntries()
-        .filter(e => e.chatId === String(chatId) && e.kind === "save")
+        .filter(e => e.chatId === cid && e.kind === "save")
         .map(e => e.key);
-      localStorage.setItem(delKey, JSON.stringify({ kind: "del", chatId: String(chatId), ts: Date.now(), seq: fbWriteSeq }));
+      localStorage.setItem(delKey, JSON.stringify({ kind: "del", chatId: cid, ts: now, seq: fbWriteSeq }));
       wroteDel = true;
       registerFallbackKey(delKey);
       if (staleSaveKeys.length) removeCommittedFallbackKeys(staleSaveKeys);
-      try { if (localStorage.getItem(CHAT_KEY_PREFIX + chatId) !== null) localStorage.removeItem(CHAT_KEY_PREFIX + chatId); } catch {}
-      notifyOtherTabs(chatId);
+      try { if (localStorage.getItem(CHAT_KEY_PREFIX + cid) !== null) localStorage.removeItem(CHAT_KEY_PREFIX + cid); } catch {}
+      recordDelMirror(cid, now);
+      notifyOtherTabs(cid, "chat_deleted", now);
       return { ok: true };
     } catch {
       if (wroteDel){ try { localStorage.removeItem(delKey); } catch {} }
@@ -1218,7 +1288,8 @@ async function deleteChatFromStorage(chatId){
   });
 }
 window.addEventListener("storage", e => {
-  if (!e || !e.key || e.key === CHAT_INDEX_KEY || e.key.startsWith(CHAT_KEY_PREFIX) || e.key.startsWith(FB_KEY_PREFIX)){
+  if (!e || !e.key || e.key === CHAT_INDEX_KEY || e.key === DEL_MIRROR_KEY ||
+      e.key.startsWith(CHAT_KEY_PREFIX) || e.key.startsWith(FB_KEY_PREFIX)){
     syncChatsFromStorage();
   }
 });

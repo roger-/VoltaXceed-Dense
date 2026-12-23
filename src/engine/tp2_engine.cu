@@ -1097,11 +1097,16 @@ struct HybridDenseEngine::Tp2Impl::State {
       plan::validate_tensor_split_for_tp_world(world, cfg.tensor_split, "Tp2Impl");
     }
 
-    // Resolve symmetric or heterogeneous asymmetric TP=2 split ratio `split_r0` via shared `resolve_tp2_asymmetric_split`:
-    const uint64_t gpu0_extra_res =
-        plan.drafter_vram_bytes + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine);
+    // Resolve symmetric or heterogeneous asymmetric TP=2 split ratio `split_r0` via shared `resolve_tp2_asymmetric_split`
+    // using the EXACT same per-rank extra VRAM reserves as the planner (`compute_tp2_rank0/1_extra_vram_bytes`, P1-6):
+    const uint64_t lora_res =
+        cfg.lora_stack ? cfg.lora_stack->estimate_vram_bytes(world, 512, &spec) : 0ull;
+    const uint64_t gpu0_extra_res = plan::compute_tp2_rank0_extra_vram_bytes(
+        plan.drafter_vram_bytes, plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine, lora_res);
     const uint64_t gpu1_extra_res =
-        (plan.drafter_vram_bytes > 0 && !keep_r0_full_head) ? plan.drafter_vram_bytes : 0ull;
+        cfg.tp2_rank1_extra_vram_explicit
+            ? cfg.tp2_rank1_extra_vram_bytes
+            : plan::compute_tp2_rank1_extra_vram_bytes(plan.drafter_vram_bytes, cfg.tp2_dflash_sharded, lora_res);
     float split_r0 = 0.5f;
     if (world == 2) {
       const bool same_dev = (rk[0].dev == rk[1].dev);

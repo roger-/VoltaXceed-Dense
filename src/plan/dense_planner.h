@@ -57,6 +57,7 @@ struct PlanOptions {
   int tp_world = 1;           // Tensor-parallel GPU count (1 = single GPU, 2 or 4 = multi-GPU TP)
   bool tp_nvlink = true;      // True when TP peers communicate over NVLink P2P
   double tp_rank_share = 0.0; // Optional asymmetric TP rank share in (0, 1); 0.0 = symmetric 1 / tp_world
+  int tp_rank_index = 0;      // Rank index (0 or 1) for exact TP=2 complement head/FFN splitting (P1-5)
   bool tp_keep_full_head_on_rank0 = false;  // True ONLY when Rank 0 retains full [0, n_vocab) LM head (e.g. TP=1 DFlash on TP>1 target)
   int max_slots = 1;          // Concurrent KV cache slots for multi-request continuous batching (1..32)
   int kv_pool_tokens = 0;     // Optional dynamic Global Paged KV pool token budget (0 = max_slots * max_context)
@@ -263,6 +264,52 @@ inline uint64_t compute_tp2_rank1_extra_vram_bytes(uint64_t drafter_vram_bytes,
   return (dflash_sharded_tp2 ? drafter_vram_bytes : 0ull) + lora_vram_bytes;
 }
 
+// Single-source TP=2 integer attention/KV/FFN split shared identically by `resolve_tp2_asymmetric_split()`,
+// `build_split_plan()`, `build_tp2_rank_split_plans()`, and `tp2_engine.cu` (`kv0 + kv1 == n_head_kv`, P1-5).
+struct Tp2LayerHeadSplit {
+  int h0 = 0;
+  int h1 = 0;
+  int kv0 = 0;
+  int kv1 = 0;
+  int blk0 = 0;
+  int blk1 = 0;
+};
+
+inline Tp2LayerHeadSplit compute_tp2_layer_head_split(int n_head,
+                                                      int n_head_kv,
+                                                      int n_ff,
+                                                      double ratio0) noexcept {
+  Tp2LayerHeadSplit s{};
+  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  if (n_head_kv >= 2) {
+    s.kv0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head_kv) * r0)), 1, n_head_kv - 1);
+    s.kv1 = n_head_kv - s.kv0;
+    const int gqa = std::max(1, n_head / n_head_kv);
+    if (gqa * n_head_kv == n_head) {
+      s.h0 = s.kv0 * gqa;
+      s.h1 = n_head - s.h0;
+    } else {
+      s.h0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head) * r0)), 1, std::max(1, n_head - 1));
+      s.h1 = std::max(1, n_head - s.h0);
+    }
+  } else {
+    s.kv0 = n_head_kv;
+    s.kv1 = n_head_kv;
+    s.h0 = (n_head >= 2) ? std::clamp(static_cast<int>(std::lround(static_cast<double>(n_head) * r0)), 1, n_head - 1)
+                         : n_head;
+    s.h1 = std::max(1, n_head - s.h0);
+  }
+  const int tot_blks = (n_ff + 127) / 128;
+  if (tot_blks >= 2) {
+    s.blk0 = std::clamp(static_cast<int>(std::lround(static_cast<double>(tot_blks) * r0)), 1, tot_blks - 1);
+    s.blk1 = tot_blks - s.blk0;
+  } else {
+    s.blk0 = tot_blks;
+    s.blk1 = tot_blks;
+  }
+  return s;
+}
+
 // Single-source context candidate ladder shared across GPU candidate selection AND final `--ctx auto`
 // recommendation (descending tiers from `upper` down to `128`, clamped to `[max(128, min_required_ctx), upper]`, P1-6).
 std::vector<int> build_auto_ctx_probe_ladder(int max_ctx_cap, int ctx_train, int min_required_ctx = 0);
@@ -307,7 +354,8 @@ ServingTopologyPlan build_serving_topology_plan(
     uint64_t dflash_base_vram_bytes,
     uint64_t dflash_kv_per_slot_bytes,
     bool tp_p2p_active,
-    const std::function<bool(int /*cand_slots*/, int /*cand_dflash_slots*/)>& extra_slot_fit_check = {});
+    const std::function<bool(int /*cand_slots*/, int /*cand_dflash_slots*/)>& extra_slot_fit_check = {},
+    const std::function<double(int /*cand_slots*/, int /*cand_dflash_slots*/)>& tp2_rank0_share_for_slots = {});
 
 // Chooses per-slot speculative chain length `K_b` (`1..block_size`) for active batch size `B >= 2`
 // so aggregate throughput increases monotonically across `B = 1..32` on any topology.
@@ -333,7 +381,8 @@ int recommend_auto_context_length(const model::DenseModelSpec& model,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
                                   int preferred_cap = 131072,
                                   const std::function<bool(int)>& extra_fit_check = {},
-                                  int min_required_ctx = 0);
+                                  int min_required_ctx = 0,
+                                  const std::function<double(int)>& tp2_rank0_share_for_ctx = {});
 
 struct Tp2KvLayout {
   int page_size = 16;

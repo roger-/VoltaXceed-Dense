@@ -57,6 +57,9 @@ struct EngineConfig {
   bool tp_force_host_link = false;        // Legacy alias for `TpLinkMode::Host` (merged with `tp_link_mode`)
   bool keep_full_head_on_rank0 = false;   // Keep full [0, n_vocab) LM head on rank 0 for single-GPU DFlash sharing
   bool keep_full_head_if_no_p2p = false;  // Keep full [0, n_vocab) LM head on rank 0 if P2P falls back to Host-LL8 (for DFlash fallback)
+  bool tp2_dflash_sharded = false;        // True iff DFlash drafter is actually TP=2 sharded across both ranks (P1-6)
+  uint64_t tp2_rank1_extra_vram_bytes = 0;       // Exact Rank-1 extra VRAM reserve (0 for rank-0-only companion drafter, P1-6)
+  bool tp2_rank1_extra_vram_explicit = false;    // When true, Tp2Impl uses `tp2_rank1_extra_vram_bytes` directly
   int max_context = 4096;
   int max_slots = 1;            // Concurrent KV slots in [1, kMaxBatchSlots] for multi-request continuous batching
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores

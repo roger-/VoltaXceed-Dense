@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1830,6 +1831,126 @@ std::string sha256_file_hex(const std::filesystem::path& path) {
 
 namespace {
 
+struct OsFileIdentity {
+  bool valid = false;
+  uint64_t dev = 0;
+  uint64_t ino_hi = 0;
+  uint64_t ino_lo = 0;
+  uint64_t size = 0;
+  uint64_t mtime_ns = 0;
+
+  bool operator==(const OsFileIdentity& o) const noexcept {
+    return valid && o.valid && dev == o.dev && ino_hi == o.ino_hi && ino_lo == o.ino_lo &&
+           size == o.size && mtime_ns == o.mtime_ns;
+  }
+};
+
+OsFileIdentity query_path_file_identity(const fs::path& p) {
+  OsFileIdentity id{};
+#if defined(_WIN32)
+  HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return id;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileInformationByHandle(h, &info)) {
+    id.valid = true;
+    id.dev = static_cast<uint64_t>(info.dwVolumeSerialNumber);
+    id.ino_hi = static_cast<uint64_t>(info.nFileIndexHigh);
+    id.ino_lo = static_cast<uint64_t>(info.nFileIndexLow);
+    id.size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | static_cast<uint64_t>(info.nFileSizeLow);
+    id.mtime_ns = (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                  static_cast<uint64_t>(info.ftLastWriteTime.dwLowDateTime);
+  }
+  CloseHandle(h);
+#else
+  struct stat st{};
+  if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    id.valid = true;
+    id.dev = static_cast<uint64_t>(st.st_dev);
+    id.ino_lo = static_cast<uint64_t>(st.st_ino);
+    id.size = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+    id.mtime_ns = static_cast<uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ull +
+                  static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+#else
+    id.mtime_ns = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull +
+                  static_cast<uint64_t>(st.st_mtim.tv_nsec);
+#endif
+  }
+#endif
+  return id;
+}
+
+std::string sha256_file_hex_with_identity(const fs::path& p, OsFileIdentity* out_opened_id) {
+  if (out_opened_id) *out_opened_id = {};
+#if defined(_WIN32)
+  HANDLE h = CreateFileW(p.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (h == INVALID_HANDLE_VALUE) vx::fail("sha256: cannot open '{}'", vx::platform::path_to_utf8(p));
+  if (out_opened_id) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileInformationByHandle(h, &info)) {
+      out_opened_id->valid = true;
+      out_opened_id->dev = static_cast<uint64_t>(info.dwVolumeSerialNumber);
+      out_opened_id->ino_hi = static_cast<uint64_t>(info.nFileIndexHigh);
+      out_opened_id->ino_lo = static_cast<uint64_t>(info.nFileIndexLow);
+      out_opened_id->size =
+          (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | static_cast<uint64_t>(info.nFileSizeLow);
+      out_opened_id->mtime_ns = (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                static_cast<uint64_t>(info.ftLastWriteTime.dwLowDateTime);
+    }
+  }
+  Sha256Ctx ctx;
+  std::vector<uint8_t> buf(1u << 20);
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
+      CloseHandle(h);
+      vx::fail("sha256: read error on '{}'", vx::platform::path_to_utf8(p));
+    }
+    if (got == 0) break;
+    ctx.update(buf.data(), static_cast<size_t>(got));
+  }
+  CloseHandle(h);
+  return ctx.finish_hex();
+#else
+  const int fd = ::open(p.c_str(), O_RDONLY);
+  if (fd < 0) vx::fail("sha256: cannot open '{}'", vx::platform::path_to_utf8(p));
+  if (out_opened_id) {
+    struct stat st{};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+      out_opened_id->valid = true;
+      out_opened_id->dev = static_cast<uint64_t>(st.st_dev);
+      out_opened_id->ino_lo = static_cast<uint64_t>(st.st_ino);
+      out_opened_id->size = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+      out_opened_id->mtime_ns = static_cast<uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ull +
+                                static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+#else
+      out_opened_id->mtime_ns = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull +
+                                static_cast<uint64_t>(st.st_mtim.tv_nsec);
+#endif
+    }
+  }
+  Sha256Ctx ctx;
+  std::vector<uint8_t> buf(1u << 20);
+  for (;;) {
+    const ssize_t got = ::read(fd, buf.data(), buf.size());
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      vx::fail("sha256: read error on '{}'", vx::platform::path_to_utf8(p));
+    }
+    if (got == 0) break;
+    ctx.update(buf.data(), static_cast<size_t>(got));
+  }
+  ::close(fd);
+  return ctx.finish_hex();
+#endif
+}
+
 class RepoPullLock {
  public:
   enum class Mode : uint8_t {
@@ -2074,6 +2195,8 @@ bool is_hex_str_of_len(std::string_view s, size_t expected_len) {
   return true;
 }
 
+}  // namespace
+
 DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
                                                   const std::vector<fs::path>& verified_paths,
                                                   std::string_view preferred_filter) {
@@ -2110,8 +2233,6 @@ DiscoveredBundle discover_model_bundle_from_paths(const fs::path& dir,
   }
   return b;
 }
-
-}  // namespace
 
 std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
                                           std::string_view lfs_oid_hex,
@@ -2177,66 +2298,63 @@ RevPersistStatus try_persist_verified_rev_refs(
     bool quiet,
     std::string* out_warning,
     const std::function<void()>& after_verified_under_lock,
-    const std::function<void()>& validate_before_commit) {
+    const std::function<void()>& validate_before_commit,
+    bool force_readonly_lock_fallback) {
   if (updates.empty()) {
     if (validate_before_commit) validate_before_commit();
     if (after_verified_under_lock) after_verified_under_lock();
     return RevPersistStatus::Persisted;
   }
 
-  struct FileStatSnap {
-    bool valid = false;
-    uint64_t size = 0;
-    fs::file_time_type mtime{};
-  };
-  auto capture_stats = [&]() -> std::vector<FileStatSnap> {
-    std::vector<FileStatSnap> snaps;
-    snaps.reserve(updates.size());
+  auto verify_all_live = [&](std::vector<OsFileIdentity>* out_opened_ids) -> bool {
+    if (out_opened_ids) {
+      out_opened_ids->clear();
+      out_opened_ids->reserve(updates.size());
+    }
     std::error_code ec;
     for (const auto& u : updates) {
-      FileStatSnap s;
-      if (!u.file_path.empty() && fs::is_regular_file(u.file_path, ec)) {
-        s.size = fs::file_size(u.file_path, ec);
-        if (!ec) {
-          s.mtime = fs::last_write_time(u.file_path, ec);
-          s.valid = !ec;
-        }
+      if (u.file_path.empty()) {
+        if (out_opened_ids) out_opened_ids->push_back(OsFileIdentity{});
+        continue;
       }
-      snaps.push_back(s);
-    }
-    return snaps;
-  };
-  auto stats_match = [](const std::vector<FileStatSnap>& a, const std::vector<FileStatSnap>& b) -> bool {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-      if (!a[i].valid || !b[i].valid || a[i].size != b[i].size || a[i].mtime != b[i].mtime) return false;
-    }
-    return true;
-  };
-
-  auto verify_all_live = [&]() -> bool {
-    std::error_code ec;
-    for (const auto& u : updates) {
-      if (u.file_path.empty()) continue;
       if (!fs::is_regular_file(u.file_path, ec)) return false;
       if (u.expected_size > 0 && fs::file_size(u.file_path, ec) != u.expected_size) {
         return false;
       }
+      OsFileIdentity opened_id{};
       if (!u.expected_sha256.empty()) {
-        if (to_lower_ascii(sha256_file_hex(u.file_path)) != to_lower_ascii(u.expected_sha256)) {
+        const std::string got = sha256_file_hex_with_identity(u.file_path, &opened_id);
+        if (to_lower_ascii(got) != to_lower_ascii(u.expected_sha256)) {
           return false;
         }
-      } else if (!u.provenance_token.empty()) {
-        fs::path prov_dst = u.file_path;
-        prov_dst += ".vxd_rev";
-        if (!fs::is_regular_file(prov_dst, ec)) return false;
-        std::ifstream mf(prov_dst);
-        std::string saved;
-        std::getline(mf, saved);
-        if (trim_ws(saved) != trim_ws(u.provenance_token)) {
-          return false;
+      } else {
+        opened_id = query_path_file_identity(u.file_path);
+        if (!u.provenance_token.empty()) {
+          fs::path prov_dst = u.file_path;
+          prov_dst += ".vxd_rev";
+          if (!fs::is_regular_file(prov_dst, ec)) return false;
+          std::ifstream mf(prov_dst);
+          std::string saved;
+          std::getline(mf, saved);
+          if (trim_ws(saved) != trim_ws(u.provenance_token)) {
+            return false;
+          }
         }
       }
+      if (u.expected_size > 0 && opened_id.valid && opened_id.size != u.expected_size) {
+        return false;
+      }
+      if (out_opened_ids) out_opened_ids->push_back(opened_id);
+    }
+    return true;
+  };
+
+  auto live_identities_match = [&](const std::vector<OsFileIdentity>& ref_ids) -> bool {
+    if (ref_ids.size() != updates.size()) return false;
+    for (size_t i = 0; i < updates.size(); ++i) {
+      if (updates[i].file_path.empty()) continue;
+      const OsFileIdentity live_id = query_path_file_identity(updates[i].file_path);
+      if (!(ref_ids[i] == live_id)) return false;
     }
     return true;
   };
@@ -2254,34 +2372,39 @@ RevPersistStatus try_persist_verified_rev_refs(
     return false;
   };
 
-  // P0-4 & P1-1 & P1-4:
-  //   1. Prefer Exclusive `RepoPullLock`; if read-only permissions prevent exclusive lock, fall back to a
-  //      real OS Shared reader lock (`LOCK_SH` / `LockFileEx(0)`) on existing `.vxd_pull.lock` so concurrent
-  //      writers still block!
-  //   2. Run `verify_all_live()` AND `validate_before_commit()` (e.g. `check_filter_main_model()`) BEFORE
-  //      writing or committing ANY `.vxd_rev` sidecars (P1-1: failed pulls NEVER mutate existing `.vxd_rev`!).
-  //   3. Re-evaluate & commit `.vxd_rev` for ALL provenance files under the exclusive lock (P1-4).
-  //   4. Execute `after_verified_under_lock()` (e.g. `discover_model_bundle_from_paths()`) while STILL
-  //      holding the Exclusive or Shared lock (P0-4).
-  //   5. Only if neither Exclusive nor Shared lock can be acquired (e.g. no lock file on a read-only mount),
-  //      re-verify size + mtime + full SHA-256 BOTH BEFORE AND AFTER discovery!
+  // P0-3, P0-4, P1-1, P1-2, P1-4, P1-7:
+  //   1. Prefer Exclusive `RepoPullLock`; if read-only permissions (or `force_readonly_lock_fallback`) prevent
+  //      exclusive lock, acquire real OS Shared reader lock (`LOCK_SH` / `LockFileEx(0)`).
+  //   2. Run `verify_all_live()` AND `validate_before_commit()` (including full `discover_model_bundle_from_paths()`!)
+  //      BEFORE committing ANY `.vxd_rev` sidecars so failed pulls NEVER mutate existing `.vxd_rev`!
+  //   3. On truly lockless read-only caches (neither Exclusive nor Shared lock available), capture OS file identity
+  //      `(dev, ino, size, mtime)` directly from the opened SHA handle AND compare against the live path's OS file
+  //      identity AFTER the final SHA verification completes (blocking `rename()` races mid-hash)!
   std::optional<RepoPullLock> lock;
   std::string ro_err;
-  try {
-    lock.emplace(repo_dir, RepoPullLock::Mode::Exclusive);
-  } catch (const std::exception& e) {
-    ro_err = e.what();
+  if (force_readonly_lock_fallback) {
+    ro_err = "simulated read-only cache";
     try {
       lock.emplace(repo_dir, RepoPullLock::Mode::Shared);
     } catch (const std::exception&) {
     }
+  } else {
+    try {
+      lock.emplace(repo_dir, RepoPullLock::Mode::Exclusive);
+    } catch (const std::exception& e) {
+      ro_err = e.what();
+      try {
+        lock.emplace(repo_dir, RepoPullLock::Mode::Shared);
+      } catch (const std::exception&) {
+      }
+    }
   }
 
   if (lock.has_value() && lock->is_exclusive()) {
-    if (!verify_all_live()) {
+    if (!verify_all_live(nullptr)) {
       return RevPersistStatus::FilesChangedUnderLock;
     }
-    // P1-1: Validate filter/header invariants BEFORE mutating ANY `.vxd_rev` sidecar!
+    // P1-1 & P1-2: Validate filter/header AND full bundle discovery BEFORE mutating ANY `.vxd_rev` sidecar!
     if (validate_before_commit) validate_before_commit();
 
     std::vector<fs::path> staged_tmps;
@@ -2325,7 +2448,7 @@ RevPersistStatus try_persist_verified_rev_refs(
     }
 
     if (write_failed) {
-      if (!verify_all_live()) {
+      if (!verify_all_live(nullptr)) {
         return RevPersistStatus::FilesChangedUnderLock;
       }
       if (any_sidecar_needs_update()) {
@@ -2347,7 +2470,7 @@ RevPersistStatus try_persist_verified_rev_refs(
 
   if (lock.has_value() && !lock->is_exclusive()) {
     // P0-4: Holding real OS Shared reader lock against concurrent exclusive writers!
-    if (!verify_all_live()) {
+    if (!verify_all_live(nullptr)) {
       return RevPersistStatus::FilesChangedUnderLock;
     }
     if (validate_before_commit) validate_before_commit();
@@ -2364,26 +2487,37 @@ RevPersistStatus try_persist_verified_rev_refs(
     return RevPersistStatus::ReadOnlySkipped;
   }
 
-  // Truly unguarded read-only fallback (no `.vxd_pull.lock` file exists & dir is read-only):
-  // Snapshot `{size, mtime}` + verify SHA-256 BEFORE AND AFTER discovery so any concurrent replacement fails closed!
-  const auto pre_snaps = capture_stats();
-  if (!verify_all_live()) {
+  // P0-3: Truly lockless read-only fallback (no `.vxd_pull.lock` exists & dir is read-only):
+  // Capture OS file identity `(dev, ino, size, mtime)` from the opened SHA handle BOTH before and after
+  // validation/discovery, AND re-compare against the live path identity AFTER the final SHA finishes!
+  std::vector<OsFileIdentity> pre_ids;
+  if (!verify_all_live(&pre_ids) || !live_identities_match(pre_ids)) {
     return RevPersistStatus::FilesChangedUnderLock;
   }
   if (validate_before_commit) validate_before_commit();
+  if (after_verified_under_lock) after_verified_under_lock();
+  std::vector<OsFileIdentity> post_opened_ids;
+  if (!verify_all_live(&post_opened_ids)) {
+    return RevPersistStatus::FilesChangedUnderLock;
+  }
+  // Critical P0-3 post-SHA check: verify opened handle identity matches BOTH `pre_ids` AND the LIVE path AFTER SHA finishes!
+  if (pre_ids.size() != post_opened_ids.size()) return RevPersistStatus::FilesChangedUnderLock;
+  for (size_t i = 0; i < pre_ids.size(); ++i) {
+    if (!updates[i].file_path.empty() && !(pre_ids[i] == post_opened_ids[i])) {
+      return RevPersistStatus::FilesChangedUnderLock;
+    }
+  }
+  if (!live_identities_match(post_opened_ids)) {
+    return RevPersistStatus::FilesChangedUnderLock;
+  }
   if (any_sidecar_needs_update()) {
     const std::string msg =
-        std::string("cache appears read-only; verified cached bundle will be served without updating .vxd_rev (") +
+        std::string("cache appears read-only (lockless identity-verified); verified cached bundle will be served without updating .vxd_rev (") +
         ro_err + ")";
     if (out_warning) *out_warning = msg;
     if (!quiet) {
       std::fprintf(stderr, "[HUB][WARN] %s\n", msg.c_str());
     }
-  }
-  if (after_verified_under_lock) after_verified_under_lock();
-  const auto post_snaps = capture_stats();
-  if (!stats_match(pre_snaps, post_snaps) || !verify_all_live()) {
-    return RevPersistStatus::FilesChangedUnderLock;
   }
   return RevPersistStatus::ReadOnlySkipped;
 }
@@ -2725,26 +2859,24 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       all_selected_checks.push_back({dst, want_id, spec.revision, exp_sha, rf.size, needs_write});
     }
     if (all_cached) {
-      // P0-3, P0-4, P1-1, P1-4: Hold `RepoPullLock` (Exclusive or Shared reader lock) continuously across:
+      // P0-3, P0-4, P1-1, P1-2, P1-4: Hold `RepoPullLock` (Exclusive or Shared reader lock) continuously across:
       //   1. SHA/size re-verification of ALL selected files,
-      //   2. `validate_before_commit` (`check_filter_main_model()` BEFORE mutating ANY `.vxd_rev` sidecars!),
-      //   3. atomic `.vxd_rev` commit for ALL provenance files, AND
-      //   4. `discover_model_bundle_from_paths()`!
+      //   2. `validate_before_commit` (`check_filter_main_model()` AND full `discover_model_bundle_from_paths()`
+      //      BEFORE mutating ANY `.vxd_rev` sidecars — even when `spec.filter.empty()`!),
+      //   3. atomic `.vxd_rev` commit for ALL provenance files!
       DiscoveredBundle discovered;
       bool have_discovered = false;
       const RevPersistStatus pst = try_persist_verified_rev_refs(
           repo_dir, all_selected_checks, opts.quiet, nullptr,
-          /*after_verified_under_lock=*/
-          [&]() {
-            discovered = discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
-            have_discovered = true;
-          },
+          /*after_verified_under_lock=*/{},
           /*validate_before_commit=*/
           [&]() {
             if (!check_filter_main_model(cached_paths)) {
               vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
                        spec.filter, spec.repo_id());
             }
+            discovered = discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+            have_discovered = true;
           });
       if (pst != RevPersistStatus::FilesChangedUnderLock && have_discovered) {
         if (!opts.quiet) {

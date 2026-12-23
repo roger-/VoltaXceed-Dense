@@ -115,7 +115,14 @@ RevPersistStatus try_persist_verified_rev_refs(
     bool quiet = false,
     std::string* out_warning = nullptr,
     const std::function<void()>& after_verified_under_lock = {},
-    const std::function<void()>& validate_before_commit = {});
+    const std::function<void()>& validate_before_commit = {},
+    bool force_readonly_lock_fallback = false);
+
+// Discovers a single runnable model bundle directly from an exact list of verified file paths
+// (used inside `RepoPullLock` before sidecar commit so failed discovery never mutates `.vxd_rev`, P1-2).
+DiscoveredBundle discover_model_bundle_from_paths(const std::filesystem::path& dir,
+                                                  const std::vector<std::filesystem::path>& verified_paths,
+                                                  std::string_view preferred_filter = "");
 
 // Probes whether `.vxd_pull.lock` in `repo_dir` is currently locked by an active exclusive or shared
 // `RepoPullLock` handle (non-blocking OS lock test for diagnostics & concurrency tests).

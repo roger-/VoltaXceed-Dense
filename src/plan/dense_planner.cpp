@@ -367,13 +367,19 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.kv_pool_tokens = global_pool_tokens;
   uint64_t kv_opt_total = 0;
   uint64_t kv_naive_total = 0;
+  const double tp2_r0_for_split =
+      (asym_tp && tp == 2) ? ((opts.tp_rank_index == 1) ? (1.0 - rank_share) : rank_share) : 0.5;
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
     const int n_h_local = (tp > 1) ? ((ls.n_head + tp - 1) / tp) : ls.n_head;
     const int gqa = std::max(1, ls.n_head / std::max(1, ls.n_head_kv));
     int n_hkv_local = ls.n_head_kv;
     if (tp > 1) {
-      if (asym_tp && ls.n_head_kv >= tp) {
+      if (asym_tp && tp == 2 && ls.n_head_kv >= 2) {
+        // P1-5: Single-source complement split (`kv0 + kv1 == n_head_kv` exactly, matching `tp2_engine.cu`!).
+        const auto hs = compute_tp2_layer_head_split(ls.n_head, ls.n_head_kv, ls.n_ff, tp2_r0_for_split);
+        n_hkv_local = (opts.tp_rank_index == 1) ? hs.kv1 : hs.kv0;
+      } else if (asym_tp && ls.n_head_kv >= tp) {
         n_hkv_local = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * rank_share)), 1, ls.n_head_kv - 1);
       } else if (ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0)) {
         n_hkv_local = ls.n_head_kv / tp;
@@ -438,27 +444,32 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   uint64_t glob_scratch_kv_bytes = 0;
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
-    const int n_h_local =
-        (tp > 1) ? (asym_tp ? std::clamp(static_cast<int>(std::lround(ls.n_head * rank_share)), 1, std::max(1, ls.n_head - 1))
-                            : ((ls.n_head + tp - 1) / tp))
-                 : ls.n_head;
-    const int gqa = std::max(1, ls.n_head / std::max(1, ls.n_head_kv));
+    int n_h_local = ls.n_head;
     int n_hkv_local = ls.n_head_kv;
+    int ff_local = ls.n_ff;
     if (tp > 1) {
-      if (asym_tp && ls.n_head_kv >= tp) {
-        n_hkv_local = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * rank_share)), 1, ls.n_head_kv - 1);
-      } else if (ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0)) {
-        n_hkv_local = ls.n_head_kv / tp;
+      if (asym_tp && tp == 2) {
+        const auto hs = compute_tp2_layer_head_split(ls.n_head, ls.n_head_kv, ls.n_ff, tp2_r0_for_split);
+        n_h_local = (opts.tp_rank_index == 1) ? hs.h1 : hs.h0;
+        n_hkv_local = (opts.tp_rank_index == 1) ? hs.kv1 : hs.kv0;
+        ff_local = ((opts.tp_rank_index == 1) ? hs.blk1 : hs.blk0) * 128;
       } else {
-        n_hkv_local = std::max(1, (n_h_local + gqa - 1) / gqa);
+        n_h_local = asym_tp ? std::clamp(static_cast<int>(std::lround(ls.n_head * rank_share)), 1, std::max(1, ls.n_head - 1))
+                            : ((ls.n_head + tp - 1) / tp);
+        const int gqa = std::max(1, ls.n_head / std::max(1, ls.n_head_kv));
+        if (asym_tp && ls.n_head_kv >= tp) {
+          n_hkv_local = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * rank_share)), 1, ls.n_head_kv - 1);
+        } else if (ls.n_head_kv >= tp && (ls.n_head_kv % tp == 0)) {
+          n_hkv_local = ls.n_head_kv / tp;
+        } else {
+          n_hkv_local = std::max(1, (n_h_local + gqa - 1) / gqa);
+        }
+        const int tot_blks = (ls.n_ff + 127) / 128;
+        ff_local = asym_tp ? (std::clamp(static_cast<int>(std::lround(tot_blks * rank_share)), 1, std::max(1, tot_blks - 1)) * 128)
+                           : (((tot_blks + tp - 1) / tp) * 128);
       }
     }
     const int kv_dim_local = n_hkv_local * ls.head_dim;
-    const int tot_blks = (ls.n_ff + 127) / 128;
-    const int ff_local =
-        (tp > 1) ? (asym_tp ? (std::clamp(static_cast<int>(std::lround(tot_blks * rank_share)), 1, std::max(1, tot_blks - 1)) * 128)
-                            : (((tot_blks + tp - 1) / tp) * 128))
-                 : ls.n_ff;
     max_q_local = std::max(max_q_local, n_h_local * ls.head_dim);
     max_kv_local = std::max(max_kv_local, kv_dim_local);
     max_ff_local = std::max(max_ff_local, ff_local);
@@ -604,10 +615,15 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   for (int l = 0; l < m.n_layer; ++l) {
     p.layers[l].layer_idx = l;
     const int full_blks = m.layers[l].n_ff / 128;
-    p.layers[l].total_ffn_blocks128 =
-        (tp > 1) ? (asym_tp ? std::clamp(static_cast<int>(std::lround(full_blks * rank_share)), 1, std::max(1, full_blks - 1))
-                            : ((full_blks + tp - 1) / tp))
-                 : full_blks;
+    if (tp == 2 && asym_tp) {
+      const auto hs = compute_tp2_layer_head_split(m.layers[l].n_head, m.layers[l].n_head_kv, m.layers[l].n_ff, tp2_r0_for_split);
+      p.layers[l].total_ffn_blocks128 = (opts.tp_rank_index == 1) ? hs.blk1 : hs.blk0;
+    } else {
+      p.layers[l].total_ffn_blocks128 =
+          (tp > 1) ? (asym_tp ? std::clamp(static_cast<int>(std::lround(full_blks * rank_share)), 1, std::max(1, full_blks - 1))
+                              : ((full_blks + tp - 1) / tp))
+                   : full_blks;
+    }
     total_blocks_all += p.layers[l].total_ffn_blocks128;
   }
 
@@ -1248,6 +1264,30 @@ TopologySelection select_optimal_gpu_topology(
                 ga.vram_free_bytes, ga.hbm_bw_gbs, gb.vram_free_bytes, gb.hbm_bw_gbs,
                 tensor_split, g0_ex, g1_ex, base_opts.kv_pool_tokens, need_full_head_rank0);
             if (dec.fits_both_gpus) {
+              const bool is_asym_split = (std::abs(dec.ratio0 - 0.5f) > 0.01f);
+              PlanOptions probe_po = base_opts;
+              probe_po.max_context = probe_ctx;
+              probe_po.tp_world = 2;
+              probe_po.tp_nvlink = eff_nvlink;
+              probe_po.max_slots = slots_topo;
+              probe_po.drafter_vram_bytes = df_ctx;
+              probe_po.drafter_loaded = base_opts.drafter_loaded || (force_drafter_reserve && df_ctx > 0);
+              if (lora_vram_tp2 > 0) probe_po.lora_vram_bytes = lora_vram_tp2;
+              probe_po.tp_keep_full_head_on_rank0 = need_full_head_rank0;
+              bool full = false;
+              try {
+                const auto plans = build_tp2_rank_split_plans(
+                    model, make_env_single(ga), make_env_single(gb), probe_po,
+                    static_cast<double>(dec.ratio0), is_asym_split, dflash_sharded);
+                const bool f0 = (plans.rank0.ffn_vram_ratio >= 0.999 &&
+                                 plans.rank0.attn_layers_in_vram == model.n_layer && plans.rank0.head_in_vram);
+                const bool f1 = (plans.rank1.ffn_vram_ratio >= 0.999 &&
+                                 plans.rank1.attn_layers_in_vram == model.n_layer && plans.rank1.head_in_vram);
+                full = (f0 && f1);
+              } catch (...) {
+                full = false;
+              }
+              if (!full) continue;
               best_fit_ctx = probe_ctx;
               best_est_gpu0 = dec.est_gpu0_bytes;
               best_est_gpu1 = dec.est_gpu1_bytes;
@@ -1322,15 +1362,12 @@ TopologySelection select_optimal_gpu_topology(
             ga.vram_free_bytes, ga.hbm_bw_gbs, gb.vram_free_bytes, gb.hbm_bw_gbs,
             {}, g0_ex, g1_ex, base_opts.kv_pool_tokens, need_full_head_rank0);
         if (!dec.fits_both_gpus) continue;
-        // P1-2 & P1-6: Share ONE `build_tp2_rank_split_plans()` evaluator between GPU candidate selection
-        // and final serving plan validation! Preserve verified `dec.ratio0` on `TopologySelection`.
+        // P1-2, P1-4, P1-5, P1-6: Honor ANY verified asymmetric `dec.ratio0` (`|dec.ratio0 - 0.5| > 0.01`,
+        // even on equal-VRAM twin GPUs when Rank 0 holds drafter/vision/full-head!) via single-source
+        // `build_tp2_rank_split_plans()` — NO artificial `<= 3%` VRAM-difference symmetry override!
         bool full = false;
         uint64_t sp_try = 0;
-        const double f0_b = static_cast<double>(ga.vram_free_bytes);
-        const double f1_b = static_cast<double>(gb.vram_free_bytes);
-        const double fmax_b = std::max(f0_b, f1_b);
-        const bool pair_is_vram_asym = (fmax_b > 0.0 && std::abs(f0_b - f1_b) / fmax_b > 0.03);
-        const bool is_asym_split = pair_is_vram_asym && (std::abs(dec.ratio0 - 0.5f) > 0.01f);
+        const bool is_asym_split = (std::abs(dec.ratio0 - 0.5f) > 0.01f);
         PlanOptions probe_po = base_opts;
         probe_po.max_context = probe_ctx;
         probe_po.tp_world = 2;
@@ -1597,17 +1634,27 @@ ServingTopologyPlan build_serving_topology_plan(
     uint64_t dflash_base_vram_bytes,
     uint64_t dflash_kv_per_slot_bytes,
     bool tp_p2p_active,
-    const std::function<bool(int /*cand_slots*/, int /*cand_dflash_slots*/)>& extra_slot_fit_check) {
+    const std::function<bool(int /*cand_slots*/, int /*cand_dflash_slots*/)>& extra_slot_fit_check,
+    const std::function<double(int /*cand_slots*/, int /*cand_dflash_slots*/)>& tp2_rank0_share_for_slots) {
   ServingTopologyPlan tp_plan;
   tp_plan.tp_world = std::max(1, base_opts.tp_world);
   tp_plan.tp_p2p = (tp_plan.tp_world > 1) && tp_p2p_active;
   tp_plan.tp_nvlink = (tp_plan.tp_world > 1) && base_opts.tp_nvlink && tp_p2p_active;
+
+  auto apply_tp2_share = [&](PlanOptions& po, int sl, int df_sl) {
+    if (po.tp_world == 2 && tp2_rank0_share_for_slots) {
+      const double r0 = tp2_rank0_share_for_slots(sl, df_sl);
+      po.tp_rank_index = 0;
+      po.tp_rank_share = (std::abs(r0 - 0.5) > 0.01) ? std::clamp(r0, 0.10, 0.90) : 0.0;
+    }
+  };
 
   // Baseline single-slot plan (guarantees we NEVER sacrifice FFN VRAM residency when auto-sizing batch/DFlash slots!).
   PlanOptions o1 = base_opts;
   o1.max_slots = 1;
   o1.drafter_vram_bytes = has_dflash ? (dflash_base_vram_bytes + dflash_kv_per_slot_bytes) : base_opts.drafter_vram_bytes;
   o1.drafter_loaded = base_opts.drafter_loaded || has_dflash;
+  apply_tp2_share(o1, 1, has_dflash ? 1 : 0);
   const auto sp1 = build_split_plan(model, hw, o1);
   // P1-2: Enforce mandatory full attention + output head VRAM residency even at `slots=1` (matching `hybrid_engine.cu`)!
   if (sp1.attn_layers_in_vram != model.n_layer || !sp1.head_in_vram) {
@@ -1637,6 +1684,7 @@ ServingTopologyPlan build_serving_topology_plan(
     if (has_dflash && eff_df_req > 0 && dflash_kv_per_slot_bytes > 0) {
       oreq.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(eff_df_req) * dflash_kv_per_slot_bytes;
     }
+    apply_tp2_share(oreq, tp_plan.max_slots, eff_df_req);
     const uint64_t expected_req_df = (oreq.spec_window_m > 1 || oreq.drafter_loaded) ? oreq.drafter_vram_bytes : 0ull;
     if (extra_slot_fit_check && !extra_slot_fit_check(tp_plan.max_slots, eff_df_req)) {
       vx::fail("dense_planner: insufficient per-GPU VRAM for --max-slots {}, --dflash-slots {} at ctx={}",
@@ -1669,6 +1717,7 @@ ServingTopologyPlan build_serving_topology_plan(
       if (has_dflash && requested_dflash_slots > 0 && dflash_kv_per_slot_bytes > 0) {
         oc.drafter_vram_bytes = dflash_base_vram_bytes + static_cast<uint64_t>(df_c) * dflash_kv_per_slot_bytes;
       }
+      apply_tp2_share(oc, cand, df_c);
       const uint64_t expected_df_vram = (oc.spec_window_m > 1 || oc.drafter_loaded) ? oc.drafter_vram_bytes : 0ull;
       try {
         const auto spc = build_split_plan(model, hw, oc);
@@ -1729,6 +1778,7 @@ ServingTopologyPlan build_serving_topology_plan(
         od.drafter_vram_bytes = dflash_base_vram_bytes +
                                 static_cast<uint64_t>(cand) * dflash_kv_per_slot_bytes +
                                 kHeadroomGuardBytes;
+        apply_tp2_share(od, tp_plan.max_slots, cand);
         try {
           const auto spd = build_split_plan(model, hw, od);
           if (spd.attn_layers_in_vram == model.n_layer && spd.head_in_vram &&
@@ -1800,7 +1850,8 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx,
                                   int preferred_cap,
                                   const std::function<bool(int)>& extra_fit_check,
-                                  int min_required_ctx) {
+                                  int min_required_ctx,
+                                  const std::function<double(int)>& tp2_rank0_share_for_ctx) {
   const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
   const uint64_t eff_vram = hw.vram_total_bytes * static_cast<uint64_t>(std::max(1, base_opts.tp_world));
   const int hw_cap = std::max((eff_vram >= (28ull << 30)) ? 65536 : 32768, min_required_ctx);
@@ -1819,6 +1870,11 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
       po.max_context = cand;
       if (drafter_vram_for_ctx) {
         po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
+      }
+      if (po.tp_world == 2 && tp2_rank0_share_for_ctx) {
+        const double r0 = tp2_rank0_share_for_ctx(cand);
+        po.tp_rank_index = 0;
+        po.tp_rank_share = (std::abs(r0 - 0.5) > 0.01) ? std::clamp(r0, 0.10, 0.90) : 0.0;
       }
       const SplitPlan sp = build_split_plan(m, hw, po);
       // P1-1: Single-GPU HybridDenseEngine always uploads ALL attention layers + full output head to VRAM
@@ -2118,22 +2174,8 @@ Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
                                              bool dflash_sharded_tp2) {
   Tp2RankSplitPlans out{};
   const double min_bw = std::min(hw0.gddr_bw_gbs, hw1.gddr_bw_gbs);
-  if (!asymmetric || std::abs(ratio0 - 0.5) <= 0.01) {
-    HardwareEnvelope sym = hw0;
-    sym.vram_total_bytes = std::min(hw0.vram_total_bytes, hw1.vram_total_bytes);
-    sym.vram_free_bytes = std::min(hw0.vram_free_bytes, hw1.vram_free_bytes);
-    sym.gddr_bw_gbs = min_bw;
-    PlanOptions po_sym = rank0_opts;
-    po_sym.tp_world = 2;
-    po_sym.tp_rank_share = 0.0;
-    out.rank0 = build_split_plan(model, sym, po_sym);
-    out.rank1 = out.rank0;
-    out.ratio0 = 0.5;
-    out.asymmetric = false;
-    return out;
-  }
-
-  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  const bool is_asym = asymmetric && (std::abs(ratio0 - 0.5) > 0.01);
+  const double r0 = is_asym ? std::clamp(ratio0, 0.10, 0.90) : 0.5;
   const double r1 = 1.0 - r0;
   HardwareEnvelope env0 = hw0;
   HardwareEnvelope env1 = hw1;
@@ -2142,12 +2184,14 @@ Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
 
   PlanOptions po0 = rank0_opts;
   po0.tp_world = 2;
-  po0.tp_rank_share = r0;
+  po0.tp_rank_index = 0;
+  po0.tp_rank_share = is_asym ? r0 : 0.0;
   out.rank0 = build_split_plan(model, env0, po0);
 
   PlanOptions po1 = rank0_opts;
   po1.tp_world = 2;
-  po1.tp_rank_share = r1;
+  po1.tp_rank_index = 1;
+  po1.tp_rank_share = is_asym ? r1 : 0.0;
   po1.drafter_vram_bytes = dflash_sharded_tp2 ? rank0_opts.drafter_vram_bytes : 0ull;
   po1.drafter_loaded = dflash_sharded_tp2 && (po1.drafter_vram_bytes > 0);
   po1.mmproj_vram_bytes = 0;
@@ -2157,7 +2201,7 @@ Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
   po1.tp_keep_full_head_on_rank0 = false;
   out.rank1 = build_split_plan(model, env1, po1);
   out.ratio0 = r0;
-  out.asymmetric = true;
+  out.asymmetric = is_asym;
   return out;
 }
 

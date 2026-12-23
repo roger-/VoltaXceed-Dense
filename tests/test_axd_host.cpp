@@ -2671,28 +2671,48 @@ void test_gpu_topology_and_batched_spec_planner() {
     lpo.kv_q4_fwht = true;
     lpo.spec_window_m = 16;
 
-    // Measure exact TP=2 target-only VRAM without companion, then pick card free VRAM strictly between
-    // old `+128 MiB` reserve and unified `+256 MiB` reserve (plus 256 MiB safety margin).
+    // Measure exact TP=2 target-only VRAM without companion; verify BOTH:
+    //  (a) explicit symmetric 50:50 rejects `tight_free` (strictly between old `+128 MiB` and unified `+256 MiB`)
+    //      and accepts `roomy_free`;
+    //  (b) `--tensor-split auto` rejects `tight_asym_free` (below 2-GPU total with unified `+256 MiB` reserve)
+    //      and accepts `roomy_free`!
     axd::plan::PlanOptions probe_tp2 = lpo;
     probe_tp2.tp_world = 2;
     probe_tp2.drafter_vram_bytes = 0;
     const auto sp_base = axd::plan::build_split_plan(l70, axd::plan::make_preset_card("v100-32g"), probe_tp2);
     const uint64_t margin = 256ull * 1024 * 1024;
     const uint64_t tight_free = sp_base.total_vram_used_bytes + c1b.total_model_bytes() + 192ull * kMiB + margin;
-    const uint64_t roomy_free = sp_base.total_vram_used_bytes + comp_reserve + 128ull * kMiB + margin;
+    const uint64_t tight_asym_free = sp_base.total_vram_used_bytes + 256ull * kMiB + margin;
+    const uint64_t roomy_free = sp_base.total_vram_used_bytes + comp_reserve + 512ull * kMiB + margin;
 
     std::vector<axd::plan::GpuCandidate> tight_gpus = {
         {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_free, 830.0, false},
         {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_free, 830.0, false},
     };
+    std::vector<axd::plan::GpuCandidate> tight_asym_gpus = {
+        {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_asym_free, 830.0, false},
+        {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, tight_asym_free, 830.0, false},
+    };
     std::vector<axd::plan::GpuPairLink> host_links = {
         {0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Sys},
     };
+    const std::vector<float> sym_split = {50.0f, 50.0f};
+    bool sym_tight_threw = false;
+    try {
+      (void)axd::plan::select_optimal_gpu_topology(
+          l70, tight_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
+          axd::plan::DrafterTopologyKind::Companion, false, 0, 0, /*required_tp_world=*/0, sym_split);
+    } catch (const std::exception&) {
+      sym_tight_threw = true;
+    }
+    AXD_EXPECT(sym_tight_threw,
+               "Explicit symmetric 50:50 rejects tight VRAM strictly below unified +256 MiB companion reserve");
+
     const auto sel_tight = axd::plan::select_optimal_gpu_topology(
-        l70, tight_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
+        l70, tight_asym_gpus, host_links, lpo, comp_reserve, comp_reserve, true, 0,
         axd::plan::DrafterTopologyKind::Companion, false);
     AXD_EXPECT(sel_tight.tp_world == 1 && sel_tight.devices.size() == 1,
-               "Auto topology rejects infeasible TP=2 when unified +256 MiB companion reserve exceeds VRAM");
+               "Auto topology rejects infeasible TP=2 when unified +256 MiB companion reserve exceeds 2-GPU VRAM");
 
     std::vector<axd::plan::GpuCandidate> roomy_gpus = {
         {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, roomy_free, 830.0, false},
@@ -2708,7 +2728,7 @@ void test_gpu_topology_and_batched_spec_planner() {
   // 8) PR #5 P1-4 regression: Auto P2P requires `p2p_atomic` (NativeAtomicSupported) AND accounts for unsharded DFlash
   //    + full Rank-0 LM head whenever P2P is unavailable or downgraded by live LL16 probe!
   {
-    const uint64_t df_tp1 = 1800 * kMiB;
+    const uint64_t df_tp1 = 3400 * kMiB;
     const uint64_t df_tp2 = 1050 * kMiB;
     axd::plan::PlanOptions po_sh = po;
     po_sh.tp_world = 2;
@@ -2721,18 +2741,19 @@ void test_gpu_topology_and_batched_spec_planner() {
     po_unsh.drafter_vram_bytes = df_tp1;
     po_unsh.tp_keep_full_head_on_rank0 = true;
     const auto sp_unsharded = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-16g"), po_unsh);
-    AXD_EXPECT(sp_unsharded.total_vram_used_bytes > sp_sharded.total_vram_used_bytes + 512 * kMiB,
+    AXD_EXPECT(sp_unsharded.total_vram_used_bytes > sp_sharded.total_vram_used_bytes + 1500 * kMiB,
                "Unsharded DFlash + full Rank-0 head requires significantly more Rank-0 VRAM than sharded DFlash TP=2");
 
-    // Pick GPU free VRAM strictly between sharded TP=2 requirement and unsharded TP=2 requirement (and < 1-GPU full fit):
+    // Pick GPU free VRAM strictly above sharded TP=2 requirement (+512 MiB resolver guard) yet strictly below
+    // 2-GPU total requirement for unsharded DFlash + full Rank-0 head even with asymmetric TP=2 balancing!
     const uint64_t margin = 256ull * 1024 * 1024;
-    const uint64_t mid_free = (sp_sharded.total_vram_used_bytes + sp_unsharded.total_vram_used_bytes) / 2 + margin;
+    const uint64_t mid_free = sp_sharded.total_vram_used_bytes + 640 * kMiB;
     std::vector<axd::plan::GpuCandidate> mid_gpus = {
         {0, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, mid_free, 830.0, false},
         {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, mid_free, 830.0, false},
     };
     // Case A: PCIe NODE (`p2p_supported=true`, `p2p_atomic=false`) under Auto mode -> downgraded to Host-LL8 -> unsharded
-    // DFlash + full head does NOT fit -> falls back cleanly to 1-GPU hybrid!
+    // DFlash + full head overflows 2-GPU VRAM -> falls back cleanly to 1-GPU hybrid!
     std::vector<axd::plan::GpuPairLink> no_atomic_links = {
         {0, 1, true, false, false, 0, 16.0, vx::probe::PairTopo::Node},
     };
@@ -2763,26 +2784,29 @@ void test_gpu_topology_and_batched_spec_planner() {
 
     // Case D (PR #5 R2 P1 regression): 3-GPU asymmetric host (32G/16G/16G) with explicit `--max-slots 4 --dflash-slots 4`:
     //   - GPU 0 & 1 have peer access without native atomic (`p2p_atomic=false` -> Auto treats as Host-LL8).
-    //   - GPU 1 & 2 have identical 16G total capacity (symmetry bonus), but GPU 2 only fits 1-slot DFlash and NOT 4-slot DFlash!
-    //   - Passing explicit 4-slot DFlash VRAM (`df_4slots`) rejects `{1, 2}` and selects `{0, 1}` so final `build_split_plan` succeeds!
+    //   - GPU 1 & 2 have identical 16G total capacity (symmetry bonus), fitting 1-slot DFlash across `{1,2}`
+    //     but overflowing 2-GPU VRAM for 4-slot DFlash even with asymmetric TP=2 balancing!
+    //   - Passing explicit 4-slot DFlash VRAM (`df_4slot`) rejects `{1, 2}` and selects `{0, 1}`!
     axd::plan::PlanOptions po4 = po;
     po4.max_context = 4096;
     po4.max_slots = 4;
     po4.tp_world = 2;
     po4.tp_keep_full_head_on_rank0 = true;
     const uint64_t df_base_4k = 1400 * kMiB;
-    const uint64_t df_kv_slot = 81 * kMiB;
+    const uint64_t df_kv_slot = 512 * kMiB;
     const uint64_t df_1slot = df_base_4k + df_kv_slot;
     const uint64_t df_4slot = df_base_4k + 4ull * df_kv_slot;
-    po4.drafter_vram_bytes = df_1slot;
-    const auto sp_4m_1df = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
+    po4.drafter_vram_bytes = 0;
+    const auto sp_4m_nodf = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
     po4.drafter_vram_bytes = df_4slot;
     const auto sp_4m_4df = axd::plan::build_split_plan(muse_vtq4, axd::plan::make_preset_card("v100-32g"), po4);
-    const uint64_t g2_free = sp_4m_1df.total_vram_used_bytes + 80 * kMiB + margin;  // Fits 1-slot, FAILS 4-slot!
-    const uint64_t g1_free = sp_4m_4df.total_vram_used_bytes + 120 * kMiB + margin; // Fits 4-slot!
-    const uint64_t g0_free = g1_free + 90 * kMiB;
+    // Twin `{1,2}` fits 1-slot DFlash asymmetrically (`sp_4m_nodf + df_1slot/2 + 640 MiB`) but CANNOT fit 4-slot DFlash
+    // (`df_4slot` adds +1536 MiB total -> +768 MiB/GPU)!
+    const uint64_t g2_free = sp_4m_nodf.total_vram_used_bytes + df_1slot / 2 + 512 * kMiB;
+    const uint64_t g1_free = g2_free;
+    const uint64_t g0_free = sp_4m_4df.total_vram_used_bytes + 768 * kMiB + margin;
     AXD_EXPECT(g2_free < sp_4m_4df.total_vram_used_bytes + margin,
-               "GPU 2 sits strictly between 1-slot and 4-slot DFlash TP=2 requirement");
+               "GPU 1/2 sit strictly between 1-slot and 4-slot DFlash TP=2 requirement");
     std::vector<axd::plan::GpuCandidate> gpus3 = {
         {0, "Tesla V100-PCIE-32GB", 7, 0, 80, 32 * kGiB, g0_free, 810.0, false},
         {1, "Tesla V100-SXM2-16GB", 7, 0, 80, 16 * kGiB, g1_free, 830.0, false},
@@ -2806,7 +2830,7 @@ void test_gpu_topology_and_batched_spec_planner() {
     // Case E: `build_serving_topology_plan` with `--max-slots auto` + explicit `--dflash-slots 8` accounts for
     // explicit DFlash KV slots during `max_slots` auto-expansion so final `build_split_plan` never fails!
     axd::plan::HardwareEnvelope tight_env = axd::plan::make_preset_card("v100-16g");
-    tight_env.vram_free_bytes = g1_free;
+    tight_env.vram_free_bytes = g0_free;
     axd::plan::PlanOptions srv_base = base4;
     srv_base.tp_world = 2;
     srv_base.tp_keep_full_head_on_rank0 = true;
@@ -6633,8 +6657,9 @@ void test_v020_codex_r7_regressions() {
                "[R7 P1-1] Failed validate_before_commit leaves DFlash .vxd_rev untouched at @v1 preserving offline consistency");
   }
 
-  // [R7 P0-4] Read-only `.vxd_pull.lock` acquires REAL OS Shared reader lock (`LOCK_SH` / `LockFileEx(0)`) blocking
-  // exclusive writer attempts during discovery!
+  // [R7 P0-4 + R8 P1-7] Root-safe deterministic shared reader lock (`Mode::Shared`, `LOCK_SH` / `LockFileEx(0)`):
+  // uses explicit `force_readonly_lock_fallback=true` instead of `chmod 0444` so Linux `root` (`CAP_DAC_OVERRIDE`)
+  // deterministically exercises the shared reader lock blocking concurrent exclusive writers during discovery!
   {
     const fs::path p04_dir = r7_root / "p0_4_shared_ro_lock";
     fs::create_directories(p04_dir, ec);
@@ -6645,12 +6670,10 @@ void test_v020_codex_r7_regressions() {
     const std::string commit_v1 = "3333333333333333333333333333333333333333";
     axd::cli::record_file_rev_ref(main_p, commit_v1 + "|" + sha_m + "|" + std::to_string(sz_m), "v1");
 
-    // Pre-create `.vxd_pull.lock` and set it read-only so exclusive `GENERIC_WRITE`/`O_RDWR` fails and
-    // `RepoPullLock::Mode::Shared` is exercised!
+    // Pre-create `.vxd_pull.lock` so `force_readonly_lock_fallback=true` opens it read-only and acquires
+    // a real OS shared reader lock without depending on `chmod 0444` (which Linux root bypasses)!
     const fs::path lock_p = p04_dir / ".vxd_pull.lock";
     { std::ofstream lf(lock_p, std::ios::binary | std::ios::trunc); }
-    fs::permissions(lock_p, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
-                    fs::perm_options::replace, ec);
 
     bool shared_lock_blocked_exclusive_probe = false;
     std::string warn;
@@ -6661,15 +6684,15 @@ void test_v020_codex_r7_regressions() {
         &warn,
         /*after_verified_under_lock=*/[&]() {
           shared_lock_blocked_exclusive_probe = axd::cli::is_repo_pull_lock_held(p04_dir);
-        });
+        },
+        /*validate_before_commit=*/{},
+        /*force_readonly_lock_fallback=*/true);
 
-    // Restore writable permissions for cleanup:
-    fs::permissions(lock_p, fs::perms::owner_all, fs::perm_options::replace, ec);
     const bool lock_released = !axd::cli::is_repo_pull_lock_held(p04_dir);
     AXD_EXPECT(st == axd::cli::RevPersistStatus::ReadOnlySkipped &&
                    shared_lock_blocked_exclusive_probe && lock_released &&
                    warn.find("shared reader lock") != std::string::npos,
-               "[R7 P0-4] Read-only .vxd_pull.lock acquires OS shared reader lock blocking concurrent writers across discovery");
+               "[R7 P0-4 / R8 P1-7] Deterministic read-only fallback acquires OS shared reader lock even as Linux root");
   }
 
   // [R7 P1-2] Exact Codex R7 repro: Qwen3-32B, 2x V100 (14.625 / 11.375 GiB free), FP16 KV, ctx=8192, 4 slots,
@@ -6738,6 +6761,263 @@ void test_v020_codex_r7_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R7 Regressions (P0-4, P1-1, P1-2 + WebUI markers verified)\n");
 }
 
+void test_v020_codex_r8_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r8_root = fs::temp_directory_path() / "vxd_codex_r8_regressions";
+  fs::remove_all(r8_root, ec);
+  fs::create_directories(r8_root, ec);
+
+  // [R8 P0-3] Lockless read-only cache (no `.vxd_pull.lock` file + `force_readonly_lock_fallback=true`):
+  // detects file replacement (different bytes OR atomic rename replacing OS file identity/inode) across discovery!
+  {
+    const fs::path p03_dir = r8_root / "p0_3_lockless_identity";
+    fs::create_directories(p03_dir, ec);
+    const fs::path main_p = p03_dir / "Model-VTQ_T4.gguf";
+    write_min_gguf_for_test(main_p, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    const std::string sha_m = axd::cli::sha256_file_hex(main_p);
+    const uint64_t sz_m = fs::file_size(main_p, ec);
+    const std::string commit_v1 = "4444444444444444444444444444444444444444";
+
+    // Case A: Unchanged file under lockless read-only fallback succeeds with ReadOnlySkipped + lockless warning.
+    std::string warn_ok;
+    const auto st_ok = axd::cli::try_persist_verified_rev_refs(
+        p03_dir,
+        {{main_p, commit_v1 + "|" + sha_m + "|" + std::to_string(sz_m), "v1", sha_m, sz_m, true}},
+        /*quiet=*/true, &warn_ok, /*after_verified_under_lock=*/{}, /*validate_before_commit=*/{},
+        /*force_readonly_lock_fallback=*/true);
+    AXD_EXPECT(st_ok == axd::cli::RevPersistStatus::ReadOnlySkipped &&
+                   warn_ok.find("lockless") != std::string::npos,
+               "[R8 P0-3a] Lockless read-only cache without .vxd_pull.lock succeeds when file identity & SHA stay unchanged");
+
+    // Case B: Atomic rename replaces `main_p` with a fresh file (even with identical size!) during discovery ->
+    // post-SHA OS file identity comparison catches it and returns FilesChangedUnderLock!
+    const fs::path replacement_p = p03_dir / "Model-VTQ_T4.gguf.new";
+    write_min_gguf_for_test(replacement_p, {{"general.architecture", "llama"}}, {{"llama.block_count", 8u}});
+    std::string warn_race;
+    const auto st_race = axd::cli::try_persist_verified_rev_refs(
+        p03_dir,
+        {{main_p, commit_v1 + "|" + sha_m + "|" + std::to_string(sz_m), "v1", sha_m, sz_m, true}},
+        /*quiet=*/true, &warn_race,
+        /*after_verified_under_lock=*/[&]() {
+          std::error_code rec;
+          fs::remove(main_p, rec);
+          fs::rename(replacement_p, main_p, rec);
+        },
+        /*validate_before_commit=*/{},
+        /*force_readonly_lock_fallback=*/true);
+    AXD_EXPECT(st_race == axd::cli::RevPersistStatus::FilesChangedUnderLock,
+               "[R8 P0-3b] Lockless read-only cache detects file replacement during discovery via OS file identity + SHA re-verify");
+  }
+
+  // [R8 P1-2] Unfiltered pull (`spec.filter.empty()`) running `discover_model_bundle_from_paths()` inside
+  // `validate_before_commit`: when @v2 has ONLY DFlash (no runnable main model), fails BEFORE writing `.vxd_rev`,
+  // leaving DFlash's `.vxd_rev` strictly at @v1 so the cached @v1 bundle remains 100% consistent offline!
+  {
+    const fs::path p12_dir = r8_root / "p1_2_unfiltered_discovery";
+    fs::create_directories(p12_dir, ec);
+    const fs::path main_p = p12_dir / "Target-VTQ_T4.gguf";
+    const fs::path draft_p = p12_dir / "Target-DFlash2.gguf";
+    write_min_gguf_for_test(main_p, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(draft_p, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 4u}});
+    const std::string sha_m = axd::cli::sha256_file_hex(main_p);
+    const std::string sha_d = axd::cli::sha256_file_hex(draft_p);
+    const uint64_t sz_m = fs::file_size(main_p, ec);
+    const uint64_t sz_d = fs::file_size(draft_p, ec);
+    const std::string commit_v1 = "5555555555555555555555555555555555555555";
+    const std::string commit_v2 = "6666666666666666666666666666666666666666";
+    axd::cli::record_file_rev_ref(main_p, commit_v1 + "|" + sha_m + "|" + std::to_string(sz_m), "v1");
+    axd::cli::record_file_rev_ref(draft_p, commit_v1 + "|" + sha_d + "|" + std::to_string(sz_d), "v1");
+
+    bool threw_discovery = false;
+    try {
+      (void)axd::cli::try_persist_verified_rev_refs(
+          p12_dir,
+          {{draft_p, commit_v2 + "|" + sha_d + "|" + std::to_string(sz_d), "v2", sha_d, sz_d, true}},
+          /*quiet=*/true, nullptr, {},
+          /*validate_before_commit=*/[&]() {
+            // Simulate unfiltered @v2 pull whose selected paths contain ONLY `draft_p` (no runnable main model!):
+            (void)axd::cli::discover_model_bundle_from_paths(p12_dir, {draft_p}, "");
+          });
+    } catch (const std::exception&) {
+      threw_discovery = true;
+    }
+    const auto b_after = axd::cli::discover_model_bundle(p12_dir);
+    std::ifstream din(vx::platform::utf8_path(vx::platform::path_to_utf8(draft_p) + ".vxd_rev"));
+    std::string draft_rev((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+    AXD_EXPECT(threw_discovery &&
+                   draft_rev.find(commit_v1) != std::string::npos &&
+                   draft_rev.find(commit_v2) == std::string::npos &&
+                   axd::cli::cached_bundle_matches_requested_revision(b_after, "v1") &&
+                   axd::cli::cached_bundle_matches_requested_revision(b_after, ""),
+               "[R8 P1-2] Unfiltered pull bundle discovery failure in validate_before_commit leaves DFlash .vxd_rev untouched at @v1");
+  }
+
+  // [R8 P1-3] Exact Codex R8 repro: Qwen3-32B, 2x V100-16G (15.58 GiB free), `--tensor-split 40,60`,
+  // `ctx=10240`, `--max-slots auto`, `--kv-f16`, `--drafter none`, `--vram-margin-mb 1024` ->
+  // auto-slots validates BOTH Rank 0 & Rank 1 via `build_tp2_rank_split_plans()`, rejecting 4 slots on Rank 1
+  // (14.91 > 14.58 GiB) and automatically selecting 2 slots (11.78 <= 14.58 GiB)!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    auto hw0 = axd::plan::make_preset_card("v100-16g");
+    auto hw1 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions po;
+    po.max_context = 10240;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    po.drafter_loaded = false;
+    po.tp_world = 2;
+    po.tp_rank_share = 0.40;
+    po.vram_margin_mb_override = 1024;
+    const std::vector<float> split4060 = {40.0f, 60.0f};
+
+    auto fit_both_ranks = [&](int cand_slots, int /*cand_df*/) -> bool {
+      const auto dec = axd::plan::resolve_tp2_asymmetric_split(
+          q32, po.max_context, /*kv_fmt=*/0, cand_slots,
+          hw0.vram_free_bytes, hw0.gddr_bw_gbs, hw1.vram_free_bytes, hw1.gddr_bw_gbs,
+          split4060, 0, 0, 0, false);
+      if (!dec.fits_both_gpus) return false;
+      axd::plan::PlanOptions cp = po;
+      cp.max_slots = cand_slots;
+      try {
+        const auto plans = axd::plan::build_tp2_rank_split_plans(
+            q32, hw0, hw1, cp, static_cast<double>(dec.ratio0), true, false);
+        return plans.rank0.attn_layers_in_vram == q32.n_layer && plans.rank0.head_in_vram &&
+               plans.rank1.attn_layers_in_vram == q32.n_layer && plans.rank1.head_in_vram;
+      } catch (...) {
+        return false;
+      }
+    };
+    const auto srv_topo = axd::plan::build_serving_topology_plan(
+        q32, hw0, po, /*requested_max_slots=*/0, /*requested_dflash_slots=*/0,
+        /*has_dflash=*/false, 0, 0, /*tp_p2p_active=*/true, fit_both_ranks);
+    axd::plan::PlanOptions final_po = po;
+    final_po.max_slots = srv_topo.max_slots;
+    const auto final_plans = axd::plan::build_tp2_rank_split_plans(q32, hw0, hw1, final_po, 0.40, true, false);
+    AXD_EXPECT(!fit_both_ranks(4, 0) && srv_topo.max_slots == 2 &&
+                   final_plans.rank0.total_vram_used_bytes <= final_plans.rank0.usable_vram_budget &&
+                   final_plans.rank1.total_vram_used_bytes <= final_plans.rank1.usable_vram_budget,
+               "[R8 P1-3] TP2 auto-slots validates BOTH ranks with real --vram-margin-mb (rejects 4 slots on Rank 1, selects 2)");
+  }
+
+  // [R8 P1-4] Exact Codex R8 repro: Qwen3-32B, twin equal-VRAM V100-16G (0% VRAM diff!), `--tensor-split auto`,
+  // `ctx=16384`, 3 slots, FP16 KV, 2280 MiB Rank-0 companion drafter -> selects TP=2 with asymmetric 45:55 split
+  // (NO <=3% symmetry override!) and passes BOTH ranks in `build_tp2_rank_split_plans()`!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100 = axd::plan::make_preset_card("v100-16g");
+    const uint64_t df_comp = 2280ull * 1024 * 1024;
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = df_comp;
+    auto mk_v100 = [&](int id) {
+      axd::plan::GpuCandidate c;
+      c.device_id = id;
+      c.name = v100.gpu_name;
+      c.cc_major = 7; c.cc_minor = 0; c.sm_count = 80;
+      c.vram_total_bytes = v100.vram_total_bytes;
+      c.vram_free_bytes = v100.vram_free_bytes;
+      c.hbm_bw_gbs = v100.gddr_bw_gbs;
+      return c;
+    };
+    const std::vector<axd::plan::GpuCandidate> twin = {mk_v100(0), mk_v100(1)};
+    const std::vector<axd::plan::GpuPairLink> nv = {{0, 1, true, true, true, 4, 150.0, vx::probe::PairTopo::NvLink}};
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        q32, twin, nv, po, df_comp, df_comp, true, 0, axd::plan::DrafterTopologyKind::Companion, false);
+    po.tp_world = 2;
+    const auto plans = axd::plan::build_tp2_rank_split_plans(
+        q32, v100, v100, po, sel.tp2_rank0_share, sel.tp2_asym_split, /*dflash_sharded_tp2=*/false);
+    AXD_EXPECT(sel.tp_world == 2 && sel.tp2_asym_split && std::abs(sel.tp2_rank0_share - 0.45) <= 0.015 &&
+                   plans.asymmetric &&
+                   plans.rank0.total_vram_used_bytes <= plans.rank0.usable_vram_budget &&
+                   plans.rank1.total_vram_used_bytes <= plans.rank1.usable_vram_budget,
+               "[R8 P1-4] Equal-VRAM twin V100-16G with 2280 MiB Rank-0 drafter applies asymmetric 45:55 TP=2 split");
+  }
+
+  // [R8 P1-5] Exact Codex R8 repro: Qwen3-32B (8 KV heads) with `--tensor-split 7,9` ->
+  // single-source complement head split assigns 4 + 4 = 8 KV heads (NEVER 4 + 5 = 9!), fitting BOTH ranks on V100-16G!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const double r0 = 7.0 / 16.0;
+    const auto hs = axd::plan::compute_tp2_layer_head_split(q32.layers[0].n_head, q32.layers[0].n_head_kv, q32.layers[0].n_ff, r0);
+    AXD_EXPECT(hs.kv0 == 4 && hs.kv1 == 4 && (hs.kv0 + hs.kv1) == q32.layers[0].n_head_kv &&
+                   (hs.h0 + hs.h1) == q32.layers[0].n_head && (hs.blk0 + hs.blk1) == (q32.layers[0].n_ff + 127) / 128,
+               "[R8 P1-5a] Single-source TP2 complement split assigns 4+4=8 KV heads for 7:9 (never 4+5=9)");
+
+    const auto v100 = axd::plan::make_preset_card("v100-16g");
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    po.tp_world = 2;
+    const auto plans = axd::plan::build_tp2_rank_split_plans(q32, v100, v100, po, r0, true, false);
+    AXD_EXPECT(plans.rank0.kv_cache_vram_bytes == plans.rank1.kv_cache_vram_bytes &&
+                   plans.rank0.total_vram_used_bytes <= plans.rank0.usable_vram_budget &&
+                   plans.rank1.total_vram_used_bytes <= plans.rank1.usable_vram_budget,
+               "[R8 P1-5b] Qwen3-32B 7:9 TP2 at ctx=16384/3-slots FP16 KV has equal 4+4 KV bytes and fits BOTH V100-16G ranks");
+  }
+
+  // [R8 P1-6] EngineConfig carries explicit rank-1 drafter reserve matching `compute_tp2_rank1_extra_vram_bytes()`
+  // (0 for Rank-0-only companion drafter, preventing +2.23 GiB over-reservation on Rank 1 in `tp2_engine.cu`)!
+  {
+    const uint64_t df_comp = 2280ull * 1024 * 1024;
+    axd::engine::EngineConfig ecfg;
+    ecfg.tp2_dflash_sharded = false;
+    ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(df_comp, false, 0);
+    ecfg.tp2_rank1_extra_vram_explicit = true;
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    const auto v100 = axd::plan::make_preset_card("v100-16g");
+    const auto dec_fixed = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 16384, 0, 3, v100.vram_free_bytes, v100.gddr_bw_gbs, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        {}, df_comp, ecfg.tp2_rank1_extra_vram_bytes, 0, false);
+    const auto dec_buggy = axd::plan::resolve_tp2_asymmetric_split(
+        q32, 16384, 0, 3, v100.vram_free_bytes, v100.gddr_bw_gbs, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        {}, df_comp, df_comp, 0, false);
+    AXD_EXPECT(ecfg.tp2_rank1_extra_vram_explicit && ecfg.tp2_rank1_extra_vram_bytes == 0 &&
+                   dec_fixed.fits_both_gpus && !dec_buggy.fits_both_gpus,
+               "[R8 P1-6] Companion drafter reserves 0 on Rank 1 via EngineConfig (fits 45:55 instead of failing Rank 1)");
+  }
+
+  // [R8 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("vxd_del_mirror") != std::string::npos &&
+                   html.find("chat_deleted") != std::string::npos &&
+                   html.find("remoteDeletedChats") != std::string::npos &&
+                   html.find("recordDelMirror") != std::string::npos,
+               "[R8 WebUI] HTML embeds vxd_del_mirror, chat_deleted, remoteDeletedChats, and recordDelMirror");
+  }
+
+  fs::remove_all(r8_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R8 Regressions (P0-3, P1-2, P1-3, P1-4, P1-5, P1-6, P1-7 + WebUI markers verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6765,6 +7045,7 @@ int main() {
     test_v020_codex_r5_regressions();
     test_v020_codex_r6_regressions();
     test_v020_codex_r7_regressions();
+    test_v020_codex_r8_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
