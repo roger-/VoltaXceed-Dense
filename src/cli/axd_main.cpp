@@ -2296,12 +2296,17 @@ int cmd_run(int argc, char** argv) {
     ecfg.keep_full_head_on_rank0 = use_dflash && !dflash_tp2_active;
     ecfg.keep_full_head_if_no_p2p = use_dflash;
     if (devices.size() == 2) {
-      // P1-8 + R11 P1-3: Propagate planner-verified split ratio AND Rank 1's own VRAM margin explicitly!
+      // P1-8 + R11 P1-3 + R12 P1-3: Propagate planner-verified split ratio, Rank 1's own VRAM margin,
+      // AND Rank 1's verified usable budget / planned VRAM usage explicitly!
       if (devices[0] != devices[1]) {
         ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(final_tp2_vs_run.decision.ratio0);
         const auto hw1_eng = axd::plan::envelope_from_probe(gtopo.pr, devices[1]);
         ecfg.tp2_rank1_vram_margin_bytes =
             static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(hw1_eng, popts));
+        if (final_tp2_vs_run.has_plans) {
+          ecfg.tp2_rank1_usable_vram_budget = final_tp2_vs_run.plans.rank1.usable_vram_budget;
+          ecfg.tp2_rank1_total_vram_used_bytes = final_tp2_vs_run.plans.rank1.total_vram_used_bytes;
+        }
       }
       ecfg.tp2_dflash_sharded = dflash_tp2_active;
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
@@ -3275,12 +3280,17 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
     ecfg.keep_full_head_on_rank0 = use_dflash && !dflash_tp2_active;
     ecfg.keep_full_head_if_no_p2p = use_dflash;
     if (devices.size() == 2) {
-      // P1-8 + R11 P1-3: Propagate planner-verified split ratio AND Rank 1's own VRAM margin explicitly!
+      // P1-8 + R11 P1-3 + R12 P1-3: Propagate planner-verified split ratio, Rank 1's own VRAM margin,
+      // AND Rank 1's verified usable budget / planned VRAM usage explicitly!
       if (devices[0] != devices[1]) {
         ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(final_tp2_vs_srv.decision.ratio0);
         const auto hw1_eng = axd::plan::envelope_from_probe(gtopo.pr, devices[1]);
         ecfg.tp2_rank1_vram_margin_bytes =
             static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(hw1_eng, popts));
+        if (final_tp2_vs_srv.has_plans) {
+          ecfg.tp2_rank1_usable_vram_budget = final_tp2_vs_srv.plans.rank1.usable_vram_budget;
+          ecfg.tp2_rank1_total_vram_used_bytes = final_tp2_vs_srv.plans.rank1.total_vram_used_bytes;
+        }
       }
       ecfg.tp2_dflash_sharded = dflash_tp2_active;
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
@@ -3976,12 +3986,17 @@ int cmd_chat(int argc, char** argv) {
     ecfg.keep_full_head_on_rank0 = comp.use_dflash && !comp.dflash_tp2_active;
     ecfg.keep_full_head_if_no_p2p = comp.use_dflash;
     if (devices.size() == 2) {
-      // P1-8 + R11 P1-3: Propagate planner-verified split ratio AND Rank 1's own VRAM margin explicitly!
+      // P1-8 + R11 P1-3 + R12 P1-3: Propagate planner-verified split ratio, Rank 1's own VRAM margin,
+      // AND Rank 1's verified usable budget / planned VRAM usage explicitly!
       if (devices[0] != devices[1]) {
         ecfg.tensor_split = axd::plan::make_verified_tp2_engine_tensor_split(final_tp2_vs_chat.decision.ratio0);
         const auto hw1_eng = axd::plan::envelope_from_probe(gtopo.pr, devices[1]);
         ecfg.tp2_rank1_vram_margin_bytes =
             static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(hw1_eng, popts));
+        if (final_tp2_vs_chat.has_plans) {
+          ecfg.tp2_rank1_usable_vram_budget = final_tp2_vs_chat.plans.rank1.usable_vram_budget;
+          ecfg.tp2_rank1_total_vram_used_bytes = final_tp2_vs_chat.plans.rank1.total_vram_used_bytes;
+        }
       }
       ecfg.tp2_dflash_sharded = comp.dflash_tp2_active;
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(

@@ -1115,16 +1115,21 @@ struct HybridDenseEngine::Tp2Impl::State {
     const int eff_prefill_chunk = std::max(1, plan.opts.prefill_chunk_tokens);
     const int eff_spec_window = std::max(32, plan.opts.spec_window_m);
     float split_r0 = 0.5f;
+    int64_t eff_margin1_b = margin1_b;
+    uint64_t tp2_dec_est_gpu0_bytes = 0;
+    uint64_t tp2_dec_est_gpu1_bytes = 0;
     if (world == 2) {
       const bool same_dev = (rk[0].dev == rk[1].dev);
       if (same_dev) {
+        const auto dec = plan::resolve_tp2_asymmetric_split(
+            spec, cfg.max_context, kv_fmt, num_slots, 0, 0.0, 0, 0.0, cfg.tensor_split,
+            gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head,
+            margin0_b, margin1_b, eff_prefill_chunk, eff_spec_window);
         if (!cfg.tensor_split.empty()) {
-          split_r0 = plan::resolve_tp2_asymmetric_split(
-                         spec, cfg.max_context, kv_fmt, num_slots, 0, 0.0, 0, 0.0, cfg.tensor_split,
-                         gpu0_extra_res, gpu1_extra_res, eff_kv_pool_tokens, keep_r0_full_head,
-                         margin0_b, margin1_b, eff_prefill_chunk, eff_spec_window)
-                         .ratio0;
+          split_r0 = dec.ratio0;
         }
+        tp2_dec_est_gpu0_bytes = dec.est_gpu0_bytes;
+        tp2_dec_est_gpu1_bytes = dec.est_gpu1_bytes;
       } else {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         int clk0 = 0, bus0 = 0, clk1 = 0, bus1 = 0;
@@ -1144,7 +1149,6 @@ struct HybridDenseEngine::Tp2Impl::State {
 
         // If caller did not explicitly pass `tp2_rank1_vram_margin_bytes` and no `--vram-margin-mb` override
         // was set, derive Rank 1's own WDDM vs TCC margin directly from CUDA device attribute `cudaDevAttrTccDriver`!
-        int64_t eff_margin1_b = margin1_b;
         if (cfg.tp2_rank1_vram_margin_bytes < 0 && plan.opts.vram_margin_mb_override < 0 && tcc1 >= 0) {
           plan::HardwareEnvelope hw1_probe = plan.hw;
           hw1_probe.is_wddm = (tcc1 == 0);
@@ -1171,6 +1175,8 @@ struct HybridDenseEngine::Tp2Impl::State {
                    rk[1].dev, static_cast<double>(dec.est_gpu1_bytes) / g, static_cast<double>(free1) / g);
         }
         split_r0 = plan::canonical_tp2_ratio0(static_cast<double>(dec.ratio0));
+        tp2_dec_est_gpu0_bytes = dec.est_gpu0_bytes;
+        tp2_dec_est_gpu1_bytes = dec.est_gpu1_bytes;
       }
       if (std::abs(split_r0 - 0.5f) > 1e-4f || !cfg.tensor_split.empty()) {
         std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
@@ -1322,109 +1328,178 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     max_batch = std::min(kPrefillChunkSize, max_batch_cap);
     {
-      const uint64_t plan_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
-                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
-                                      : 0ull;
-      uint64_t live_spare = plan_spare;
-      for (int r = 0; r < world; ++r) {
-        AXD_TP2_CK(cudaSetDevice(rk[r].dev));
-        size_t live_free_b = 0, live_total_b = 0;
-        if (cudaMemGetInfo(&live_free_b, &live_total_b) == cudaSuccess) {
-          const uint64_t r_spare = (static_cast<uint64_t>(live_free_b) > plan.total_vram_used_bytes)
-                                       ? (static_cast<uint64_t>(live_free_b) - plan.total_vram_used_bytes)
-                                       : 0ull;
-          live_spare = std::min(live_spare, r_spare);
-        }
-      }
-      const uint64_t raw_spare = std::min(plan_spare, live_spare);
-      const uint64_t extra_post_reserve =
+      const uint64_t extra_post_reserve0 =
           (cfg.reserved_vram_after_engine > plan.mmproj_vram_bytes)
               ? (cfg.reserved_vram_after_engine - plan.mmproj_vram_bytes)
               : 0ull;
-      const uint64_t spare_vram = (raw_spare > extra_post_reserve) ? (raw_spare - extra_post_reserve) : 0ull;
-
-      int pre_max_q = 0, pre_max_kv = 0, pre_max_ff = 0;
       bool pre_any_gate = false;
+      int pre_max_q[2] = {0, 0};
+      int pre_max_kv[2] = {0, 0};
+      int pre_max_ff[2] = {0, 0};
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& ls = spec.layers[l];
-        int ql = 0, nhkv_l = 0, ffl = 0;
+        if (ls.has_attn_gate) pre_any_gate = true;
         if (world == 2) {
           const auto& sg = layer_splits[static_cast<size_t>(l)];
-          ql = std::max(sg.h0, sg.h1) * ls.head_dim;
-          nhkv_l = std::max(sg.kv0, sg.kv1);
-          ffl = std::max(sg.blk0, sg.blk1) * sg.ffn_unit;
+          pre_max_q[0] = std::max(pre_max_q[0], sg.h0 * ls.head_dim);
+          pre_max_q[1] = std::max(pre_max_q[1], sg.h1 * ls.head_dim);
+          pre_max_kv[0] = std::max(pre_max_kv[0], sg.kv0 * ls.head_dim);
+          pre_max_kv[1] = std::max(pre_max_kv[1], sg.kv1 * ls.head_dim);
+          pre_max_ff[0] = std::max(pre_max_ff[0], sg.blk0 * sg.ffn_unit);
+          pre_max_ff[1] = std::max(pre_max_ff[1], sg.blk1 * sg.ffn_unit);
         } else {
-          ql = (ls.n_head / world) * ls.head_dim;
-          int kv_h0_tmp = 0;
+          const int ql = (ls.n_head / world) * ls.head_dim;
+          int kv_h0_tmp = 0, nhkv_l = 0;
           tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
-          ffl = (((ls.n_ff / 128) + world - 1) / world) * 128;
+          const int ffl = (((ls.n_ff / 128) + world - 1) / world) * 128;
+          pre_max_q[0] = pre_max_q[1] = std::max(pre_max_q[0], ql);
+          pre_max_kv[0] = pre_max_kv[1] = std::max(pre_max_kv[0], nhkv_l * ls.head_dim);
+          pre_max_ff[0] = pre_max_ff[1] = std::max(pre_max_ff[0], ffl);
         }
-        const int kvl = nhkv_l * ls.head_dim;
-        pre_max_q = std::max(pre_max_q, ql);
-        pre_max_kv = std::max(pre_max_kv, kvl);
-        pre_max_ff = std::max(pre_max_ff, ffl);
-        if (ls.has_attn_gate) pre_any_gate = true;
       }
-      AXD_TP2_CK(cudaSetDevice(rk[0].dev));
-      const bool wmma_preview = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
-                                (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
-      const int pre_max_k = std::max({spec.n_embd, pre_max_q, pre_max_ff});
-      const int pre_max_nb128 = (pre_max_k + 127) / 128;
-      uint64_t act_bytes_per_tok =
-          4ull * static_cast<uint64_t>(spec.n_embd) * sizeof(float) +
-          2ull * static_cast<uint64_t>(pre_max_q) * sizeof(float) +
-          2ull * static_cast<uint64_t>(pre_max_kv) * sizeof(float) +
-          (pre_any_gate ? (static_cast<uint64_t>(pre_max_q) * sizeof(float)) : 0ull) +
-          2ull * static_cast<uint64_t>(pre_max_ff) * sizeof(float) +
-          2ull * sizeof(int32_t);
-      if (wmma_preview) act_bytes_per_tok += static_cast<uint64_t>(pre_max_nb128) * 128ull * sizeof(__half);
-      if (is_vtq_type(embd_type) && (spec.n_embd % 128 == 0)) act_bytes_per_tok += embd_rb;
-      if (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && !rw.ple_model_proj.empty()) {
-        act_bytes_per_tok += (2ull * static_cast<uint64_t>(spec.n_layer) * static_cast<uint64_t>(spec.ple_dim) +
-                              static_cast<uint64_t>(spec.ple_dim)) * sizeof(float);
-      }
-      if (cfg.lora_stack && !cfg.lora_stack->empty()) {
-        act_bytes_per_tok += static_cast<uint64_t>(std::max(1, cfg.lora_stack->max_rank)) * sizeof(float);
-      }
+      auto build_rank_act_bytes = [&](int r_idx, bool wmma_r, uint64_t& out_act_per_tok,
+                                      uint64_t& out_wmma_unpack) {
+        const int mq = pre_max_q[r_idx];
+        const int mkv = pre_max_kv[r_idx];
+        const int mff = pre_max_ff[r_idx];
+        const int mk = std::max({spec.n_embd, mq, mff});
+        const uint64_t mnb128 = static_cast<uint64_t>((mk + 127) / 128);
+        uint64_t ab =
+            4ull * static_cast<uint64_t>(spec.n_embd) * sizeof(float) +
+            2ull * static_cast<uint64_t>(mq) * sizeof(float) +
+            2ull * static_cast<uint64_t>(mkv) * sizeof(float) +
+            (pre_any_gate ? (static_cast<uint64_t>(mq) * sizeof(float)) : 0ull) +
+            2ull * static_cast<uint64_t>(mff) * sizeof(float) +
+            2ull * sizeof(int32_t);
+        if (!(wmma_r && !cfg.exact_fp32_fitq)) ab += mnb128 * sizeof(kern::gpu::FitqAct128);
+        if (cfg.exact_fp32_fitq) ab += mnb128 * (128ull + 1ull) * sizeof(float);
+        if (wmma_r) ab += mnb128 * 128ull * sizeof(__half);
+        if (is_vtq_type(embd_type) && (spec.n_embd % 128 == 0)) ab += embd_rb;
+        if (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && !rw.ple_model_proj.empty()) {
+          ab += (2ull * static_cast<uint64_t>(spec.n_layer) * static_cast<uint64_t>(spec.ple_dim) +
+                 static_cast<uint64_t>(spec.ple_dim)) * sizeof(float);
+        }
+        if (cfg.lora_stack && !cfg.lora_stack->empty()) {
+          ab += static_cast<uint64_t>(std::max(1, cfg.lora_stack->max_rank)) * sizeof(float);
+        }
+        out_act_per_tok = ab;
+        out_wmma_unpack =
+            wmma_r ? (static_cast<uint64_t>(mff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
+      };
       const uint64_t tap_bytes_per_tok =
           (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
-      const uint64_t extra_wmma_unpack =
-          wmma_preview ? (static_cast<uint64_t>(pre_max_ff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
       // `OPT-7` Tp2DeviceArena eliminates per-layer 2 MiB VMM rounding; 256 MiB cushion preserves full 4096 promotion.
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
-      for (int cand : {4096, 2048, 1024}) {
-        const int eff_cand = std::min({cand, max_batch_cap, std::max(kPrefillChunkSize, cfg.max_context)});
-        if (eff_cand <= max_batch) continue;
-        const uint64_t extra_toks = static_cast<uint64_t>(eff_cand - kPrefillChunkSize);
-        uint64_t swa_extra_bytes = 0;
-        for (int l = 0; l < spec.n_layer; ++l) {
-          const auto& ls = spec.layers[l];
-          if (!ls.is_sliding) continue;
-          const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
-          const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
-          if (new_alloc > cur_alloc) {
-            int nhkv_l = 0;
-            if (world == 2) {
+
+      if (world == 2) {
+        size_t live_free_r[2] = {0, 0};
+        bool wmma_r[2] = {false, false};
+        for (int r = 0; r < 2; ++r) {
+          AXD_TP2_CK(cudaSetDevice(rk[r].dev));
+          size_t lf = 0, lt = 0;
+          if (cudaMemGetInfo(&lf, &lt) == cudaSuccess) live_free_r[r] = lf;
+          wmma_r[r] = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
+                      (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
+        }
+        AXD_TP2_CK(cudaSetDevice(rk[0].dev));
+
+        // R12 P1-3: Evaluate Rank 0 AND Rank 1 INDEPENDENTLY using each rank's OWN verified VRAM budget,
+        // planned usage, live free VRAM, per-rank margin, activation width, and SWA expansion so an
+        // asymmetric split (e.g. `24.5:75.5` where Rank 1 only has 28 MiB spare) NEVER expands into OOM!
+        plan::Tp2PrefillBatchRankInputs r0_in{};
+        r0_in.planned_usable_bytes = plan.usable_vram_budget;
+        r0_in.planned_used_bytes =
+            (plan.total_vram_used_bytes > 0) ? plan.total_vram_used_bytes : tp2_dec_est_gpu0_bytes;
+        r0_in.live_free_bytes = static_cast<uint64_t>(live_free_r[0]);
+        r0_in.margin_bytes = static_cast<uint64_t>(std::max<int64_t>(0, margin0_b));
+        r0_in.extra_post_reserve_bytes = extra_post_reserve0;
+        r0_in.tap_bytes_per_tok = tap_bytes_per_tok;
+        build_rank_act_bytes(0, wmma_r[0], r0_in.act_bytes_per_tok, r0_in.extra_wmma_unpack_bytes);
+
+        plan::Tp2PrefillBatchRankInputs r1_in{};
+        r1_in.planned_usable_bytes = cfg.tp2_rank1_usable_vram_budget;
+        r1_in.planned_used_bytes =
+            (cfg.tp2_rank1_total_vram_used_bytes > 0)
+                ? cfg.tp2_rank1_total_vram_used_bytes
+                : ((tp2_dec_est_gpu1_bytes > 0) ? tp2_dec_est_gpu1_bytes : plan.total_vram_used_bytes);
+        r1_in.live_free_bytes = static_cast<uint64_t>(live_free_r[1]);
+        r1_in.margin_bytes = static_cast<uint64_t>(std::max<int64_t>(0, eff_margin1_b));
+        r1_in.extra_post_reserve_bytes = 0ull;
+        r1_in.tap_bytes_per_tok = cfg.tp2_dflash_sharded ? tap_bytes_per_tok : 0ull;
+        build_rank_act_bytes(1, wmma_r[1], r1_in.act_bytes_per_tok, r1_in.extra_wmma_unpack_bytes);
+
+        if (rk[0].dev == rk[1].dev) {
+          // Single-GPU simulated TP=2 (`same_dev`): both ranks allocate on one physical GPU.
+          r0_in.live_free_bytes /= 2;
+          r1_in.live_free_bytes /= 2;
+        }
+        auto swa_extra_for_cand = [&](int eff_cand) -> std::pair<uint64_t, uint64_t> {
+          uint64_t swa0 = 0, swa1 = 0;
+          for (int l = 0; l < spec.n_layer; ++l) {
+            const auto& ls = spec.layers[l];
+            if (!ls.is_sliding) continue;
+            const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
+            const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
+            if (new_alloc > cur_alloc) {
               const auto& sg = layer_splits[static_cast<size_t>(l)];
-              nhkv_l = std::max(sg.kv0, sg.kv1);
-            } else {
-              int kv_h0_tmp = 0;
-              tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
+              const uint64_t delta_rows = static_cast<uint64_t>(new_alloc - cur_alloc) * static_cast<uint64_t>(num_slots) * 2ull;
+              const size_t row0 = tp2_kv_row_bytes(sg.kv0 * ls.head_dim, kv_fmt);
+              const size_t sc0 = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull : (static_cast<size_t>(sg.kv0) * sizeof(__half));
+              const size_t row1 = tp2_kv_row_bytes(sg.kv1 * ls.head_dim, kv_fmt);
+              const size_t sc1 = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull : (static_cast<size_t>(sg.kv1) * sizeof(__half));
+              swa0 += delta_rows * static_cast<uint64_t>(row0 + sc0);
+              swa1 += delta_rows * static_cast<uint64_t>(row1 + sc1);
             }
-            const int kvl = nhkv_l * ls.head_dim;
-            const size_t row_b = tp2_kv_row_bytes(kvl, kv_fmt);
-            const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull
-                                                                  : (static_cast<size_t>(nhkv_l) * sizeof(__half));
-            swa_extra_bytes += static_cast<uint64_t>(new_alloc - cur_alloc) * static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
+          }
+          return {swa0, swa1};
+        };
+        max_batch = plan::select_tp2_prefill_max_batch(
+            kPrefillChunkSize, max_batch_cap, cfg.max_context, r0_in, r1_in,
+            swa_extra_for_cand, kPromoteSafetyCushion);
+      } else {
+        // Symmetric TP=4: take minimum margin-adjusted live free VRAM across all 4 ranks.
+        uint64_t min_live_free = UINT64_MAX;
+        bool wmma_sym = false;
+        for (int r = 0; r < world; ++r) {
+          AXD_TP2_CK(cudaSetDevice(rk[r].dev));
+          size_t lf = 0, lt = 0;
+          if (cudaMemGetInfo(&lf, &lt) == cudaSuccess) {
+            min_live_free = std::min(min_live_free, static_cast<uint64_t>(lf));
+          }
+          if (r == 0) {
+            wmma_sym = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
+                       (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
           }
         }
-        const uint64_t need =
-            swa_extra_bytes + extra_toks * (act_bytes_per_tok + tap_bytes_per_tok) +
-            extra_wmma_unpack + kPromoteSafetyCushion;
-        if (spare_vram >= need) {
-          max_batch = eff_cand;
-          break;
-        }
+        AXD_TP2_CK(cudaSetDevice(rk[0].dev));
+        plan::Tp2PrefillBatchRankInputs sym_in{};
+        sym_in.planned_usable_bytes = plan.usable_vram_budget;
+        sym_in.planned_used_bytes = plan.total_vram_used_bytes;
+        sym_in.live_free_bytes = (min_live_free == UINT64_MAX) ? 0ull : min_live_free;
+        sym_in.margin_bytes = static_cast<uint64_t>(std::max<int64_t>(0, margin0_b));
+        sym_in.extra_post_reserve_bytes = extra_post_reserve0;
+        sym_in.tap_bytes_per_tok = tap_bytes_per_tok;
+        build_rank_act_bytes(0, wmma_sym, sym_in.act_bytes_per_tok, sym_in.extra_wmma_unpack_bytes);
+        auto swa_extra_sym = [&](int eff_cand) -> std::pair<uint64_t, uint64_t> {
+          uint64_t swa = 0;
+          for (int l = 0; l < spec.n_layer; ++l) {
+            const auto& ls = spec.layers[l];
+            if (!ls.is_sliding) continue;
+            const int cur_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, kPrefillChunkSize, kMaxSpecWindow);
+            const int new_alloc = plan::compute_swa_kv_alloc_tokens(ls.sliding_window, cfg.max_context, eff_cand, kMaxSpecWindow);
+            if (new_alloc > cur_alloc) {
+              int kv_h0_tmp = 0, nhkv_l = 0;
+              tp_kv_head_slice(ls.n_head, ls.n_head_kv, world, 0, kv_h0_tmp, nhkv_l);
+              const size_t row_b = tp2_kv_row_bytes(nhkv_l * ls.head_dim, kv_fmt);
+              const size_t sc_b = (kv_fmt == kern::gpu::kKvFmtFp16) ? 0ull : (static_cast<size_t>(nhkv_l) * sizeof(__half));
+              swa += static_cast<uint64_t>(new_alloc - cur_alloc) * static_cast<uint64_t>(num_slots) * 2ull * (row_b + sc_b);
+            }
+          }
+          return {swa, swa};
+        };
+        max_batch = plan::select_tp2_prefill_max_batch(
+            kPrefillChunkSize, max_batch_cap, cfg.max_context, sym_in, sym_in,
+            swa_extra_sym, kPromoteSafetyCushion);
       }
     }
     const int def_host_tile = (max_batch >= 1024) ? 512 : 256;
@@ -1960,7 +2035,8 @@ struct HybridDenseEngine::Tp2Impl::State {
           size_t free_b = 0, total_b = 0;
           if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const uint64_t post_init_reserve =
-                (r == 0) ? (plan.drafter_vram_bytes + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine)) : 0ull;
+                (r == 0) ? (plan.drafter_vram_bytes + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine))
+                         : (cfg.tp2_dflash_sharded ? plan.drafter_vram_bytes : 0ull);
             const uint64_t avail_after = (static_cast<uint64_t>(free_b) > post_init_reserve)
                                              ? (static_cast<uint64_t>(free_b) - post_init_reserve)
                                              : 0ull;

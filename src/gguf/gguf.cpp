@@ -274,8 +274,23 @@ Shard read_shard(const fs::path& p, int shard_index) {
   return sh;
 }
 
-ModelFiles ModelFiles::open(const fs::path& path) {
+ModelFiles ModelFiles::open_shards(const std::vector<fs::path>& files) {
+  if (files.empty()) fail("open_shards: empty shard path list");
   ModelFiles mf;
+  for (size_t k = 0; k < files.size(); ++k) {
+    if (!fs::exists(files[k])) fail("missing shard {}", files[k].string());
+    mf.shards_.push_back(read_shard(files[k], static_cast<int>(k)));
+  }
+  for (size_t s = 0; s < mf.shards_.size(); ++s)
+    for (size_t k = 0; k < mf.shards_[s].tensors.size(); ++k) {
+      const auto& t = mf.shards_[s].tensors[k];
+      if (!mf.by_name_.emplace(t.name, std::make_pair(static_cast<int>(s), k)).second)
+        fail("tensor {} appears in more than one shard", t.name);
+    }
+  return mf;
+}
+
+ModelFiles ModelFiles::open(const fs::path& path) {
   static const std::regex split(R"(^(.*)-(\d{4,6})-of-(\d{4,6})\.(gguf|fitq)$)", std::regex::icase);
   std::smatch m;
   const auto u8name = path.filename().u8string();
@@ -295,17 +310,7 @@ ModelFiles ModelFiles::open(const fs::path& path) {
   } else {
     files.push_back(path);
   }
-  for (size_t k = 0; k < files.size(); ++k) {
-    if (!fs::exists(files[k])) fail("missing shard {}", files[k].string());
-    mf.shards_.push_back(read_shard(files[k], static_cast<int>(k)));
-  }
-  for (size_t s = 0; s < mf.shards_.size(); ++s)
-    for (size_t k = 0; k < mf.shards_[s].tensors.size(); ++k) {
-      const auto& t = mf.shards_[s].tensors[k];
-      if (!mf.by_name_.emplace(t.name, std::make_pair(static_cast<int>(s), k)).second)
-        fail("tensor {} appears in more than one shard", t.name);
-    }
-  return mf;
+  return ModelFiles::open_shards(files);
 }
 
 const Value* ModelFiles::kv(std::string_view key) const {

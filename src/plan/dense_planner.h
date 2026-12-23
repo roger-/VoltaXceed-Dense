@@ -611,6 +611,107 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model
                                               int prefill_chunk_tokens = 512,
                                               int spec_window_m = 32);
 
+// Single-source TP=2 activation + logits + global-KV-scratch + TP-P2P + PLE workspace calculation
+// shared between `build_split_plan()` and `compute_tp2_pair_vram_bytes()` (eliminates workspace formula drift, R12 P2).
+inline uint64_t compute_dense_base_workspace_bytes(int n_embd,
+                                                   int max_q_local,
+                                                   int max_kv_local,
+                                                   int max_ff_local,
+                                                   bool any_attn_gate,
+                                                   int vocab_local,
+                                                   uint64_t glob_scratch_kv_bytes,
+                                                   int tp_world,
+                                                   int prefill_chunk_tokens,
+                                                   int spec_window_m,
+                                                   int n_layer,
+                                                   int ple_dim,
+                                                   uint64_t bytes_ple_vram) noexcept {
+  const uint64_t mb_ws = static_cast<uint64_t>(std::max(1, prefill_chunk_tokens));
+  const int max_k_local = std::max({n_embd, max_q_local, max_ff_local});
+  const uint64_t max_nb128_local = static_cast<uint64_t>((max_k_local + 127) / 128);
+  const uint64_t act_ws_bytes =
+      mb_ws * (4ull * static_cast<uint64_t>(n_embd) * sizeof(float) +
+               static_cast<uint64_t>(any_attn_gate ? 3 : 2) * static_cast<uint64_t>(max_q_local) * sizeof(float) +
+               2ull * static_cast<uint64_t>(max_kv_local) * sizeof(float) +
+               2ull * static_cast<uint64_t>(max_ff_local) * sizeof(float) +
+               max_nb128_local * 128ull * 2ull /* d_x_rot_f16 */ +
+               2ull * sizeof(int32_t));
+  const uint64_t logits_ws_bytes =
+      static_cast<uint64_t>(std::max(32, spec_window_m)) * static_cast<uint64_t>(vocab_local) * sizeof(float);
+  const uint64_t tp_p2p_ws = (tp_world >= 4) ? (96ull * 1024 * 1024) : ((tp_world > 1) ? (64ull * 1024 * 1024) : 0ull);
+  const uint64_t ple_ws_bytes =
+      (ple_dim > 0 && bytes_ple_vram > 0)
+          ? (mb_ws *
+             (2ull * static_cast<uint64_t>(n_layer) * static_cast<uint64_t>(ple_dim) +
+              static_cast<uint64_t>(ple_dim)) * sizeof(float))
+          : 0ull;
+  return std::max<uint64_t>(264ull * 1024 * 1024,
+                            act_ws_bytes + logits_ws_bytes + glob_scratch_kv_bytes + 64ull * 1024 * 1024) +
+         tp_p2p_ws + ple_ws_bytes;
+}
+
+// Single-source per-rank TP=2 prefill batch promotion calculator shared by `tp2_engine.cu` and host unit tests
+// (R12 P1-3): checks EACH rank independently against THAT rank's own planned + live VRAM headroom & margin so
+// an asymmetric split like `24.5:75.5` (where Rank 0 has 10.3 GiB free but Rank 1 only has 28 MiB free) NEVER
+// expands `max_batch` into Rank 1 OOM!
+struct Tp2PrefillBatchRankInputs {
+  uint64_t planned_usable_bytes = 0;
+  uint64_t planned_used_bytes = 0;
+  uint64_t live_free_bytes = 0;     // 0 = unavailable / use planned headroom only
+  uint64_t margin_bytes = 0;
+  uint64_t extra_post_reserve_bytes = 0;
+  uint64_t act_bytes_per_tok = 0;
+  uint64_t tap_bytes_per_tok = 0;
+  uint64_t extra_wmma_unpack_bytes = 0;
+};
+
+inline uint64_t compute_tp2_rank_prefill_spare_bytes(const Tp2PrefillBatchRankInputs& r) noexcept {
+  const uint64_t plan_spare =
+      (r.planned_usable_bytes > r.planned_used_bytes) ? (r.planned_usable_bytes - r.planned_used_bytes) : 0ull;
+  uint64_t raw_spare = plan_spare;
+  if (r.live_free_bytes > 0) {
+    const uint64_t live_usable =
+        (r.live_free_bytes > r.margin_bytes) ? (r.live_free_bytes - r.margin_bytes) : (r.live_free_bytes / 2);
+    const uint64_t live_spare = (live_usable > r.planned_used_bytes) ? (live_usable - r.planned_used_bytes) : 0ull;
+    raw_spare = (r.planned_usable_bytes > 0) ? std::min(plan_spare, live_spare) : live_spare;
+  }
+  return (raw_spare > r.extra_post_reserve_bytes) ? (raw_spare - r.extra_post_reserve_bytes) : 0ull;
+}
+
+inline int select_tp2_prefill_max_batch(int base_chunk,
+                                        int max_batch_cap,
+                                        int max_context,
+                                        const Tp2PrefillBatchRankInputs& rank0,
+                                        const Tp2PrefillBatchRankInputs& rank1,
+                                        const std::function<std::pair<uint64_t, uint64_t>(int /*eff_cand*/)>& swa_extra_for_cand = {},
+                                        uint64_t safety_cushion_bytes = 256ull * 1024 * 1024) {
+  int max_batch = std::min(base_chunk, max_batch_cap);
+  const uint64_t spare0 = compute_tp2_rank_prefill_spare_bytes(rank0);
+  const uint64_t spare1 = compute_tp2_rank_prefill_spare_bytes(rank1);
+  for (int cand : {4096, 2048, 1024}) {
+    const int eff_cand = std::min({cand, max_batch_cap, std::max(base_chunk, max_context)});
+    if (eff_cand <= max_batch) continue;
+    const uint64_t extra_toks = static_cast<uint64_t>(eff_cand - base_chunk);
+    uint64_t swa0 = 0, swa1 = 0;
+    if (swa_extra_for_cand) {
+      const auto p = swa_extra_for_cand(eff_cand);
+      swa0 = p.first;
+      swa1 = p.second;
+    }
+    const uint64_t need0 =
+        swa0 + extra_toks * (rank0.act_bytes_per_tok + rank0.tap_bytes_per_tok) +
+        rank0.extra_wmma_unpack_bytes + safety_cushion_bytes;
+    const uint64_t need1 =
+        swa1 + extra_toks * (rank1.act_bytes_per_tok + rank1.tap_bytes_per_tok) +
+        rank1.extra_wmma_unpack_bytes + safety_cushion_bytes;
+    if (spare0 >= need0 && spare1 >= need1) {
+      max_batch = eff_cand;
+      break;
+    }
+  }
+  return max_batch;
+}
+
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

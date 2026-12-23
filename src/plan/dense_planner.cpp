@@ -500,13 +500,6 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t mb_ws = static_cast<uint64_t>(std::max(1, opts.prefill_chunk_tokens));
   const int max_k_local = std::max({m.n_embd, max_q_local, max_ff_local});
   const uint64_t max_nb128_local = static_cast<uint64_t>((max_k_local + 127) / 128);
-  const uint64_t act_ws_bytes =
-      mb_ws * (4ull * static_cast<uint64_t>(m.n_embd) * sizeof(float) +
-               static_cast<uint64_t>(any_attn_gate ? 3 : 2) * static_cast<uint64_t>(max_q_local) * sizeof(float) +
-               2ull * static_cast<uint64_t>(max_kv_local) * sizeof(float) +
-               2ull * static_cast<uint64_t>(max_ff_local) * sizeof(float) +
-               max_nb128_local * 128ull * 2ull /* d_x_rot_f16 */ +
-               2ull * sizeof(int32_t));
   const int vocab_local =
       (tp > 1 && !opts.tp_keep_full_head_on_rank0)
           ? ((tp == 2)
@@ -517,19 +510,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                  : (asym_tp ? std::clamp(static_cast<int>(std::lround(m.n_vocab * rank_share)), 1, std::max(1, m.n_vocab - 1))
                             : ((m.n_vocab + tp - 1) / tp)))
           : m.n_vocab;
-  const uint64_t logits_ws_bytes =
-      static_cast<uint64_t>(std::max(32, opts.spec_window_m)) * static_cast<uint64_t>(vocab_local) * sizeof(float);
-  const uint64_t tp_p2p_ws = (tp >= 4) ? (96ull * 1024 * 1024) : ((tp > 1) ? (64ull * 1024 * 1024) : 0ull);
-  const uint64_t ple_ws_bytes =
-      (m.ple_dim > 0 && m.bytes_ple_vram > 0)
-          ? (mb_ws *
-             (2ull * static_cast<uint64_t>(m.n_layer) * static_cast<uint64_t>(m.ple_dim) +
-              static_cast<uint64_t>(m.ple_dim)) * sizeof(float))
-          : 0ull;
-  const uint64_t base_ws =
-      std::max<uint64_t>(264ull * 1024 * 1024,
-                         act_ws_bytes + logits_ws_bytes + glob_scratch_kv_bytes + 64ull * 1024 * 1024) +
-      tp_p2p_ws + ple_ws_bytes;
+  const uint64_t base_ws = compute_dense_base_workspace_bytes(
+      m.n_embd, max_q_local, max_kv_local, max_ff_local, any_attn_gate, vocab_local,
+      glob_scratch_kv_bytes, tp, opts.prefill_chunk_tokens, opts.spec_window_m,
+      m.n_layer, m.ple_dim, m.bytes_ple_vram);
   p.ple_lora_vram_bytes = m.bytes_ple_vram + opts.lora_vram_bytes;
   p.mmproj_vram_bytes = opts.mmproj_vram_bytes;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.ple_lora_vram_bytes +
@@ -1933,12 +1917,13 @@ namespace {
 
 // R11 P1-2: Mathematically exhaustive TP=2 rounding-transition midpoint enumerator in `[0.15, 0.85]`.
 // `compute_tp2_layer_head_split()` & `compute_tp2_head_vocab_split()` change discrete integer splits ONLY at
-// half-integer `lround()` boundaries `(k + 0.5) / N` across distinct FFN-block counts, KV-head/Q-head group counts,
-// and vocab/8 bins. Evaluating one midpoint per adjacent transition interval guarantees 100% coverage of EVERY
-// feasible `(kv0, blk0)` combination (e.g. Gemma4-31B `46.8:53.2` = 79 FFN blocks + 7 KV heads)!
-std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseModelSpec& model, double target_r) {
-  constexpr double kLo = 0.15;
-  constexpr double kHi = 0.85;
+// Collects sorted unique `(k + 0.5) / N` transition boundaries in `[0.10, 0.90]` where ANY layer's discrete
+// FFN-block, KV-head, or Q-head split can change. Inside every open interval `(bounds[i], bounds[i+1])`,
+// all `(kv0, h0, blk0)` values are strictly constant and only the 8-aligned LM-head vocab split `v0` varies
+// monotonically, enabling 100%-complete exact auto-split search across `[0.10, 0.90]` (R11 P1-2, R12 P1-2)!
+std::vector<double> collect_tp2_transition_bounds(const model::DenseModelSpec& model) {
+  constexpr double kLo = 0.10;
+  constexpr double kHi = 0.90;
   std::vector<double> bounds;
   bounds.reserve(512);
   bounds.push_back(kLo);
@@ -1997,11 +1982,17 @@ std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseM
   for (double t : bounds) {
     if (uniq_bounds.empty() || (t - uniq_bounds.back()) > 1e-7) uniq_bounds.push_back(t);
   }
+  return uniq_bounds;
+}
 
+std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseModelSpec& model,
+                                                             double target_r,
+                                                             const std::vector<double>& uniq_bounds) {
   std::vector<float> cands;
-  cands.reserve(uniq_bounds.size() + 72);
-  // Include exact integer percentages 15..85% first so clean ratios like `50.0%` or `47.5%` are preferred when tied:
-  for (int pct = 15; pct <= 85; ++pct) {
+  cands.reserve(uniq_bounds.size() + 85);
+  // Phase-1 clean candidates: exact integer percentages 10..90% + exact interval midpoints `0.5 * (lo + hi)`,
+  // ordered by ascending distance from BW-optimal `target_r` and deduplicated by FULL `(v0, kv0, h0, blk0)`!
+  for (int pct = 10; pct <= 90; ++pct) {
     cands.push_back(canonical_tp2_ratio0(static_cast<double>(pct) / 100.0));
   }
   for (size_t i = 0; i + 1 < uniq_bounds.size(); ++i) {
@@ -2017,9 +2008,8 @@ std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseM
     return a < b;
   });
 
-  // Deduplicate exact identical `(kv0, blk0)` geometry across distinct layer shapes (keeping the candidate closest
-  // to BW-optimal `target_r` for each unique integer split tuple!). Note: vocab rows only vary by ~38 KB across
-  // sub-0.1% shifts inside the same `(kv0, blk0)` interval so keeping the midpoint closest to `target_r` is exact.
+  // R12 P1-2: Deduplicate by FULL `(v0, kv0, h0, blk0)` geometry across distinct layer shapes so distinct
+  // 8-aligned LM-head splits inside the same `(kv0, blk0)` plateau are NEVER collapsed!
   std::vector<int> repr_layers;
   for (int l = 0; l < model.n_layer; ++l) {
     const auto& ls = model.layers[static_cast<size_t>(l)];
@@ -2040,10 +2030,12 @@ std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseM
   filtered.reserve(cands.size());
   for (float r0_f : cands) {
     std::vector<int> sig;
-    sig.reserve(repr_layers.size() * 2);
+    sig.reserve(repr_layers.size() * 3 + 1);
+    sig.push_back(compute_tp2_head_vocab_split(model.n_vocab, static_cast<double>(r0_f)).v0);
     for (int rl : repr_layers) {
       const auto hs = compute_tp2_layer_head_split(model.layers[static_cast<size_t>(rl)], static_cast<double>(r0_f));
       sig.push_back(hs.kv0);
+      sig.push_back(hs.h0);
       sig.push_back(hs.blk0);
     }
     if (std::find(seen_sigs.begin(), seen_sigs.end(), sig) == seen_sigs.end()) {
@@ -2052,6 +2044,68 @@ std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseM
     }
   }
   return filtered;
+}
+
+// Phase-2 exact LM-head monotonicity search over all `(lo, hi)` transition intervals ordered by distance from
+// `target_r`: because `(kv0, h0, blk0)` are strictly constant on `(lo, hi)` while `v0` is monotonic, checking
+// endpoints `(lo + eps, hi - eps)` + 16-step binary search is 100% mathematically complete across `[0.10, 0.90]`!
+template <typename EvalPairFn>
+bool search_tp2_intervals_lm_head_exact(const std::vector<double>& uniq_bounds,
+                                        double target_r,
+                                        uint64_t usable0,
+                                        uint64_t usable1,
+                                        EvalPairFn&& eval_pair,
+                                        float& out_ratio0,
+                                        uint64_t& out_e0,
+                                        uint64_t& out_e1) {
+  std::vector<size_t> order;
+  order.reserve(uniq_bounds.size());
+  for (size_t i = 0; i + 1 < uniq_bounds.size(); ++i) order.push_back(i);
+  std::stable_sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+    const double ma = 0.5 * (uniq_bounds[ia] + uniq_bounds[ia + 1]);
+    const double mb = 0.5 * (uniq_bounds[ib] + uniq_bounds[ib + 1]);
+    return std::abs(ma - target_r) < std::abs(mb - target_r);
+  });
+  for (size_t idx : order) {
+    const double lo = uniq_bounds[idx];
+    const double hi = uniq_bounds[idx + 1];
+    const double eps = std::min(1e-5, 0.25 * (hi - lo));
+    const float r_lo = canonical_tp2_ratio0((idx == 0) ? lo : (lo + eps));
+    const float r_hi = canonical_tp2_ratio0((idx + 2 == uniq_bounds.size()) ? hi : (hi - eps));
+    const auto [lo0, lo1] = eval_pair(r_lo);
+    if (lo0 <= usable0 && lo1 <= usable1) {
+      out_ratio0 = r_lo;
+      out_e0 = lo0;
+      out_e1 = lo1;
+      return true;
+    }
+    const auto [hi0, hi1] = eval_pair(r_hi);
+    if (hi0 <= usable0 && hi1 <= usable1) {
+      out_ratio0 = r_hi;
+      out_e0 = hi0;
+      out_e1 = hi1;
+      return true;
+    }
+    // If `r_lo` fits Rank 0 (too heavy on Rank 1) and `r_hi` fits Rank 1 (too heavy on Rank 0),
+    // bisect monotonic `v0(r)` inside `(r_lo, r_hi)` to find any exact 8-row aligned sweet spot:
+    if (lo0 <= usable0 && hi1 <= usable1) {
+      double a = static_cast<double>(r_lo);
+      double b = static_cast<double>(r_hi);
+      for (int it = 0; it < 16 && (b - a) > 1e-6; ++it) {
+        const float mid_f = canonical_tp2_ratio0(0.5 * (a + b));
+        const auto [m0, m1] = eval_pair(mid_f);
+        if (m0 <= usable0 && m1 <= usable1) {
+          out_ratio0 = mid_f;
+          out_e0 = m0;
+          out_e1 = m1;
+          return true;
+        }
+        if (m0 <= usable0) a = static_cast<double>(mid_f);
+        else b = static_cast<double>(mid_f);
+      }
+    }
+  }
+  return false;
 }
 
 // R11 P1-1: Single-source exact TP=2 per-rank VRAM calculation matching `build_split_plan()` byte-for-byte
@@ -2128,31 +2182,16 @@ std::pair<uint64_t, uint64_t> compute_tp2_pair_vram_bytes(const model::DenseMode
     }
   }
 
-  const uint64_t mb_ws = static_cast<uint64_t>(eff_chunk);
-  const uint64_t tp_p2p_ws = 64ull * 1024 * 1024;
-  const uint64_t ple_ws_bytes =
-      (m.ple_dim > 0 && m.bytes_ple_vram > 0)
-          ? (mb_ws *
-             (2ull * static_cast<uint64_t>(m.n_layer) * static_cast<uint64_t>(m.ple_dim) +
-              static_cast<uint64_t>(m.ple_dim)) * sizeof(float))
-          : 0ull;
-  auto calc_ws = [&](int mq, int mkv, int mff, int v_loc, uint64_t g_scr) -> uint64_t {
-    const int mk = std::max({m.n_embd, mq, mff});
-    const uint64_t mnb = static_cast<uint64_t>((mk + 127) / 128);
-    const uint64_t act_ws =
-        mb_ws * (4ull * static_cast<uint64_t>(m.n_embd) * sizeof(float) +
-                 static_cast<uint64_t>(any_attn_gate ? 3 : 2) * static_cast<uint64_t>(mq) * sizeof(float) +
-                 2ull * static_cast<uint64_t>(mkv) * sizeof(float) +
-                 2ull * static_cast<uint64_t>(mff) * sizeof(float) +
-                 mnb * 128ull * 2ull + 2ull * sizeof(int32_t));
-    const uint64_t logits_ws = static_cast<uint64_t>(eff_spec_m) * static_cast<uint64_t>(v_loc) * sizeof(float);
-    return std::max<uint64_t>(264ull * 1024 * 1024, act_ws + logits_ws + g_scr + 64ull * 1024 * 1024) +
-           tp_p2p_ws + ple_ws_bytes;
-  };
   const int v_loc0 = keep_r0_full_head ? m.n_vocab : vs.v0;
   const int v_loc1 = vs.v1;
-  b0 += calc_ws(max_q0, max_kv0, max_ff0, v_loc0, glob_scratch_kv0) + gpu0_extra_reserve;
-  b1 += calc_ws(max_q1, max_kv1, max_ff1, v_loc1, glob_scratch_kv1) + gpu1_extra_reserve;
+  b0 += compute_dense_base_workspace_bytes(
+            m.n_embd, max_q0, max_kv0, max_ff0, any_attn_gate, v_loc0, glob_scratch_kv0,
+            2, eff_chunk, eff_spec_m, m.n_layer, m.ple_dim, m.bytes_ple_vram) +
+        gpu0_extra_reserve;
+  b1 += compute_dense_base_workspace_bytes(
+            m.n_embd, max_q1, max_kv1, max_ff1, any_attn_gate, v_loc1, glob_scratch_kv1,
+            2, eff_chunk, eff_spec_m, m.n_layer, m.ple_dim, m.bytes_ple_vram) +
+        gpu1_extra_reserve;
   return {b0, b1};
 }
 
@@ -2229,13 +2268,15 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
     return dec;
   }
 
-  // R11 P1-2: Search exhaustive `(k + 0.5) / N` rounding-transition midpoints sorted by distance from `target_r`:
-  const auto cands = enumerate_exhaustive_tp2_candidate_ratios(m, target_r);
+  // R11 P1-2 + R12 P1-2: Phase 1 evaluates clean integer percentages & interval midpoints deduped by
+  // `(v0, kv0, h0, blk0)`; Phase 2 performs exact LM-head monotonicity bisection over every `(lo, hi)` interval!
+  const auto uniq_bounds = collect_tp2_transition_bounds(m);
+  const auto cands = enumerate_exhaustive_tp2_candidate_ratios(m, target_r, uniq_bounds);
   bool found_feasible = false;
   float best_feas_r = canonical_tp2_ratio0(target_r);
   uint64_t best_feas_e0 = 0, best_feas_e1 = 0;
 
-  float best_fallback_r = canonical_tp2_ratio0(std::clamp(r_vram, 0.15, 0.85));
+  float best_fallback_r = canonical_tp2_ratio0(std::clamp(r_vram, 0.10, 0.90));
   double best_fallback_peak = 1e9;
   uint64_t best_fb_e0 = 0, best_fb_e1 = 0;
 
@@ -2258,6 +2299,12 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
       best_fb_e0 = e0;
       best_fb_e1 = e1;
     }
+  }
+  if (!found_feasible) {
+    found_feasible = search_tp2_intervals_lm_head_exact(
+        uniq_bounds, target_r, usable0, usable1,
+        [&](float r_f) { return estimate_pair(static_cast<double>(r_f)); },
+        best_feas_r, best_feas_e0, best_feas_e1);
   }
 
   if (found_feasible) {
@@ -2403,9 +2450,10 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
                               ? 0.5
                               : std::clamp(r_bw, 0.15, 0.85);
 
-  // R11 P1-2: Evaluate EVERY unique `(kv0, blk0)` rounding-transition interval midpoint in `[0.15, 0.85]`,
-  // ordered by ascending distance from BW-optimal `target_r`:
-  const auto cand_ratios = enumerate_exhaustive_tp2_candidate_ratios(model, target_r);
+  // R11 P1-2 + R12 P1-2: Phase 1 evaluates clean integer percentages & interval midpoints deduped by
+  // `(v0, kv0, h0, blk0)`; Phase 2 performs exact LM-head monotonicity bisection over every `(lo, hi)` interval!
+  const auto uniq_bounds = collect_tp2_transition_bounds(model);
+  const auto cand_ratios = enumerate_exhaustive_tp2_candidate_ratios(model, target_r, uniq_bounds);
   for (float cand : cand_ratios) {
     Tp2SplitDecision dec_c{};
     Tp2RankSplitPlans plans_c{};
@@ -2416,6 +2464,38 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
       out.plans = std::move(plans_c);
       out.has_plans = true;
       return out;
+    }
+  }
+  {
+    const uint64_t usable0_est =
+        (hw0.vram_free_bytes > static_cast<uint64_t>(margin0_b))
+            ? (hw0.vram_free_bytes - static_cast<uint64_t>(margin0_b))
+            : (hw0.vram_free_bytes / 2);
+    const uint64_t usable1_est =
+        (hw1.vram_free_bytes > static_cast<uint64_t>(margin1_b))
+            ? (hw1.vram_free_bytes - static_cast<uint64_t>(margin1_b))
+            : (hw1.vram_free_bytes / 2);
+    float exact_r = 0.5f;
+    uint64_t ex_e0 = 0, ex_e1 = 0;
+    if (search_tp2_intervals_lm_head_exact(
+            uniq_bounds, target_r, usable0_est, usable1_est,
+            [&](float r_f) {
+              return compute_tp2_pair_vram_bytes(
+                  model, rank0_opts.max_context, kv_fmt, slots, static_cast<double>(r_f),
+                  g0_ex, g1_ex, rank0_opts.kv_pool_tokens, rank0_opts.tp_keep_full_head_on_rank0,
+                  rank0_opts.prefill_chunk_tokens, rank0_opts.spec_window_m);
+            },
+            exact_r, ex_e0, ex_e1)) {
+      Tp2SplitDecision dec_c{};
+      Tp2RankSplitPlans plans_c{};
+      if (evaluate_candidate(exact_r, dec_c, plans_c)) {
+        out.decision = dec_c;
+        out.decision.ratio0 = exact_r;
+        out.decision.fits_both_gpus = true;
+        out.plans = std::move(plans_c);
+        out.has_plans = true;
+        return out;
+      }
     }
   }
 

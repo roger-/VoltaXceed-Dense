@@ -20,6 +20,7 @@
 #include "gguf/gguf.h"
 #include "platform/platform.h"
 #include "server/openai_server.h"
+#include "tokenizer/tokenizer.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -561,7 +562,8 @@ struct DuplicateSplitGroupInfo {
 
 std::vector<ScannedGgufEntry> scan_gguf_entries_from_staged_map(
     const std::vector<std::pair<fs::path, fs::path>>& logical_to_physical,
-    std::vector<DuplicateSplitGroupInfo>* out_dup_groups = nullptr) {
+    std::vector<DuplicateSplitGroupInfo>* out_dup_groups = nullptr,
+    std::vector<std::string>* out_incomplete_groups = nullptr) {
   std::vector<ScannedGgufEntry> out;
   std::error_code ec;
 
@@ -635,9 +637,11 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_staged_map(
     }
     // Reject incomplete, inconsistent, or duplicate-shard-index split groups
     // (must have exact unique shards `1..shard_total` on disk!).
-    if (g.inconsistent || g.has_duplicate_shard || shard_total < 1 || g.shard1_logical.empty()) continue;
-    if (static_cast<int>(g.shard_paths.size()) != shard_total ||
+    if (g.has_duplicate_shard) continue;
+    if (g.inconsistent || shard_total < 1 || g.shard1_logical.empty() ||
+        static_cast<int>(g.shard_paths.size()) != shard_total ||
         g.shard_paths.begin()->first != 1 || g.shard_paths.rbegin()->first != shard_total) {
+      if (out_incomplete_groups) out_incomplete_groups->push_back(stem);
       continue;
     }
     ScannedGgufEntry e;
@@ -2219,17 +2223,8 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
     std::string_view preferred_filter) {
   std::unordered_map<std::string, fs::path> phys_by_logical;
   phys_by_logical.reserve(logical_to_physical.size());
-  fs::path staged_tok_logical;
-  fs::path staged_tok_phys;
   for (const auto& [lp, pp] : logical_to_physical) {
     phys_by_logical[vx::platform::path_to_utf8(lp)] = pp;
-    if (to_lower_ascii(vx::platform::path_to_utf8(lp.filename())) == "tokenizer.json") {
-      std::error_code tec;
-      if (fs::is_regular_file(pp, tec)) {
-        staged_tok_logical = lp;
-        staged_tok_phys = pp;
-      }
-    }
   }
   auto physical_for_logical = [&](const fs::path& lp) -> fs::path {
     const auto it = phys_by_logical.find(vx::platform::path_to_utf8(lp));
@@ -2256,10 +2251,15 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
   }
 
   std::vector<DuplicateSplitGroupInfo> dup_groups;
-  const auto entries = scan_gguf_entries_from_staged_map(logical_to_physical, &dup_groups);
+  std::vector<std::string> incomplete_groups;
+  const auto entries = scan_gguf_entries_from_staged_map(logical_to_physical, &dup_groups, &incomplete_groups);
   if (!dup_groups.empty()) {
     vx::fail("vxd pull: duplicate split shard index {:05d} in staged bundle '{}'",
              dup_groups[0].dup_shard_no, dup_groups[0].base_stem);
+  }
+  if (!incomplete_groups.empty()) {
+    vx::fail("vxd pull: incomplete split model '{}' in staged bundle before commit",
+             incomplete_groups[0]);
   }
   const ScannedGgufEntry* main_e = pick_best_main_model(entries, 0, preferred_filter);
   if (!main_e) {
@@ -2270,16 +2270,33 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
     vx::fail("No runnable MainModel GGUF found in '{}'", vx::platform::path_to_utf8(dir));
   }
 
-  // R10 P1-5 + R11 P1-4: Enforce that EVERY MainModel entry in the commit set requiring an external
-  // `tokenizer.json` (e.g. a smaller FITQ quantization alongside a larger GGUF) has `tokenizer.json`
-  // strictly present in `logical_to_physical` for THIS revision — NEVER reusing stale `@v1` `tokenizer.json`!
+  // R12 P1-4 + P1-5: Validate EVERY model entry in the commit set through the EXACT SAME multi-shard
+  // loader (`vx::gguf::ModelFiles::open_shards()`, catching cross-shard duplicate tensor names!) AND
+  // for every `MainModel`, verify the ACTUAL runtime GGUF tokenizer (`axd::tok::load_vocab_from_gguf(mf)`)
+  // BEFORE `commit_staged_files_atomic()` can overwrite `@v1`! (External `tokenizer.json`-only bundles
+  // without embedded `tokenizer.ggml.tokens` cannot be executed by `vxd run/serve/chat` and are rejected.)
   for (const auto& e : entries) {
-    if (e.role != GgufRole::MainModel) continue;
-    const fs::path ep = physical_for_logical(e.path);
-    if (file_requires_external_tokenizer_json(e.path, ep)) {
-      if (staged_tok_logical.empty() || staged_tok_phys.empty()) {
-        vx::fail("vxd pull: external-tokenizer model '{}' requires 'tokenizer.json' in the verified revision bundle",
-                 vx::platform::path_to_utf8(e.path.filename()));
+    std::vector<fs::path> phys_shards;
+    phys_shards.reserve(e.shard_paths.size());
+    for (const auto& sp : e.shard_paths) {
+      phys_shards.push_back(physical_for_logical(sp));
+    }
+    vx::gguf::ModelFiles mf;
+    try {
+      mf = vx::gguf::ModelFiles::open_shards(phys_shards);
+    } catch (const std::exception& ex) {
+      vx::fail("vxd pull: staged model '{}' failed pre-commit multi-shard validation: {}",
+               vx::platform::path_to_utf8(e.path.filename()), ex.what());
+    }
+    if (e.role == GgufRole::MainModel) {
+      try {
+        const auto vocab = axd::tok::load_vocab_from_gguf(mf);
+        if (vocab.tokens.empty()) {
+          vx::fail("tokenizer.ggml.tokens is empty");
+        }
+      } catch (const std::exception& ex) {
+        vx::fail("vxd pull: model '{}' lacks an embedded GGUF tokenizer required by VoltaXceed-Dense runtime ({})",
+                 vx::platform::path_to_utf8(e.path.filename()), ex.what());
       }
     }
   }
@@ -2299,10 +2316,6 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
   b.source_dir = vx::platform::path_to_utf8(dir);
   if (dr) { b.drafter_path = dr->path; b.drafter_shard_paths = dr->shard_paths; b.drafter_bytes = dr->total_bytes; }
   if (vi) { b.mmproj_path = vi->path; b.mmproj_shard_paths = vi->shard_paths; b.mmproj_bytes = vi->total_bytes; }
-  const fs::path main_phys = physical_for_logical(b.main_path);
-  if (file_requires_external_tokenizer_json(b.main_path, main_phys)) {
-    b.tokenizer_json_path = staged_tok_logical;
-  }
   return b;
 }
 

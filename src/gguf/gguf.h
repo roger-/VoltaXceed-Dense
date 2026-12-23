@@ -62,6 +62,9 @@ class ModelFiles {
  public:
   // `path` is any shard of a split model ("…-00001-of-00003.gguf") or a single-file model.
   static ModelFiles open(const std::filesystem::path& path);
+  // Opens and validates an explicit ordered list of physical shard files (sharing the exact same
+  // shard parsing and cross-shard duplicate tensor-name rejection as `open()`, used by pre-commit hub validation).
+  static ModelFiles open_shards(const std::vector<std::filesystem::path>& files);
 
   const std::vector<Shard>& shards() const { return shards_; }
   const Value* kv(std::string_view key) const;      // first shard that has it
