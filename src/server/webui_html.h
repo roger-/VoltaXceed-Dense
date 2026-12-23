@@ -604,6 +604,7 @@ function cloneReqMeta(r){
     parentUserMsgId: r.parentUserMsgId ? String(r.parentUserMsgId) : "",
     ownedIds: normalizeIdArr(r.ownedIds),
     deletedMsgIds: normalizeIdArr(r.deletedMsgIds),
+    archivedMsgs: Array.isArray(r.archivedMsgs) ? r.archivedMsgs.filter(m => m && m.id).map(m => Object.assign({}, m)) : [],
     baselineMsgIds: normalizeIdArr(r.baselineMsgIds),
     fromOutage: Boolean(r.fromOutage),
     isLegacy: Boolean(r.isLegacy)
@@ -630,6 +631,7 @@ function upsertReqMetaList(list, incoming){
     if (!cur.baselineMsgIds.length && inc.baselineMsgIds.length) cur.baselineMsgIds = inc.baselineMsgIds.slice();
     cur.ownedIds = normalizeIdArr(cur.ownedIds.concat(inc.ownedIds));
     cur.deletedMsgIds = normalizeIdArr(cur.deletedMsgIds.concat(inc.deletedMsgIds));
+    cur.archivedMsgs = mergeArchivedMsgs(cur.archivedMsgs, inc.archivedMsgs);
     cur.isLegacy = cur.isLegacy && inc.isLegacy;
   } else {
     out.push(inc);
@@ -690,64 +692,119 @@ function synthesizeLegacyReqMeta(e){
   const ownedIds = normalizeIdArr(e.ownedIds);
   const ownedSet = new Set(ownedIds);
   const msgs = (e.rec && Array.isArray(e.rec.messages)) ? e.rec.messages : [];
-  let createdUserMsgId = "";
-  let parentFromAsst = "";
-  let minOwnedUserTs = 0;
-  let minOwnedAsstTs = 0;
-  let hasOwnedAssistant = false;
+  const msgById = new Map();
+  for (const m of msgs) if (m && m.id) msgById.set(String(m.id), m);
+  const keyBase = "leg_" + String(e.key || e.seq || "0");
+  const recDelIds = normalizeIdArr(e.deletedMsgIds);
+  const recReqTs = Number(e.requestStartedAt) || 0;
+  const recUserTs = Number(e.lastUserTurnTs) || 0;
+
+  // R15 P0-7 + R16 P0-5: Partition compacted legacy (`7f67d27`) fallback entries into INDEPENDENT per-request
+  // turn groups (each owned user turn + its paired owned assistant(s), plus any standalone owned assistant turns)
+  // so a pre-delete turn's timestamp NEVER taints an independent proven post-delete turn in the same legacy key!
+  const ownedUsers = [];
+  const ownedAsstsByParent = new Map();
+  const standaloneOwnedAssts = [];
+  let lastUserIdSeen = "";
   for (const m of msgs){
-    if (!m || !ownedSet.has(m.id)) continue;
-    const cts = (typeof m.createdAt === "number" && m.createdAt > 0) ? m.createdAt : 0;
+    if (!m || !m.id) continue;
     if (m.role === "user"){
-      if (!createdUserMsgId) createdUserMsgId = m.id;
-      if (cts > 0) minOwnedUserTs = (minOwnedUserTs > 0) ? Math.min(minOwnedUserTs, cts) : cts;
-    } else if (m.role === "assistant"){
-      hasOwnedAssistant = true;
-      if (!parentFromAsst && m.parentUserMsgId) parentFromAsst = String(m.parentUserMsgId);
-      if (cts > 0) minOwnedAsstTs = (minOwnedAsstTs > 0) ? Math.min(minOwnedAsstTs, cts) : cts;
+      lastUserIdSeen = String(m.id);
+      if (ownedSet.has(m.id)) ownedUsers.push(m);
+    } else if (m.role === "assistant" && ownedSet.has(m.id)){
+      const pid = m.parentUserMsgId ? String(m.parentUserMsgId) : lastUserIdSeen;
+      if (pid && ownedSet.has(pid)){
+        if (!ownedAsstsByParent.has(pid)) ownedAsstsByParent.set(pid, []);
+        ownedAsstsByParent.get(pid).push(m);
+      } else {
+        standaloneOwnedAssts.push({ msg: m, pid });
+      }
     }
   }
-  const isRegen = Boolean(e.isRegenerate);
-  const hasUser = (e.hasUserTurn !== undefined) ? Boolean(e.hasUserTurn) : Boolean(createdUserMsgId);
-  const isUserInit = (e.isUserInitiated !== undefined) ? Boolean(e.isUserInitiated) : (hasUser || isRegen);
-  // R15 P0-7: Legacy `7f67d27` fallback payloads could overwrite `e.requestStartedAt` with completion `Date.now()`
-  // while actual click time remained on owned message `createdAt`! Derive start time FIRST from owned message
-  // `createdAt` (never trusting a later `e.requestStartedAt` over an earlier `createdAt`, and never auto-resurrecting
-  // legacy records whose user-action start time cannot be reliably proven!).
-  let startTs = 0;
-  if (isRegen){
-    if (minOwnedAsstTs > 0){
-      const recReqTs = Number(e.requestStartedAt) || 0;
-      startTs = (recReqTs > 0) ? Math.min(minOwnedAsstTs, recReqTs) : minOwnedAsstTs;
+  const totalGroups = ownedUsers.length + standaloneOwnedAssts.length;
+  const out = [];
+
+  for (const u of ownedUsers){
+    const uid = String(u.id);
+    const paired = ownedAsstsByParent.get(uid) || [];
+    const gOwned = [uid].concat(paired.map(a => String(a.id)));
+    const uTs = (typeof u.createdAt === "number" && u.createdAt > 0) ? u.createdAt : 0;
+    let aMinTs = 0;
+    for (const a of paired){
+      const ats = (typeof a.createdAt === "number" && a.createdAt > 0) ? a.createdAt : 0;
+      if (ats > 0) aMinTs = (aMinTs > 0) ? Math.min(aMinTs, ats) : ats;
     }
-  } else if (createdUserMsgId){
-    const ownedMin = (minOwnedUserTs > 0 && minOwnedAsstTs > 0)
-      ? Math.min(minOwnedUserTs, minOwnedAsstTs)
-      : (minOwnedUserTs || minOwnedAsstTs);
-    if (ownedMin > 0){
-      const recUserTs = Number(e.lastUserTurnTs) || 0;
-      const recReqTs = Number(e.requestStartedAt) || 0;
-      startTs = ownedMin;
-      if (recUserTs > 0) startTs = Math.min(startTs, recUserTs);
-      if (recReqTs > 0) startTs = Math.min(startTs, recReqTs);
-    } else if (!hasOwnedAssistant){
+    let startTs = 0;
+    if (uTs > 0){
+      startTs = (aMinTs > 0) ? Math.min(uTs, aMinTs) : uTs;
+      if (totalGroups === 1){
+        if (recUserTs > 0) startTs = Math.min(startTs, recUserTs);
+        if (recReqTs > 0) startTs = Math.min(startTs, recReqTs);
+      }
+    } else if (aMinTs > 0){
+      startTs = aMinTs;
+    } else if (totalGroups === 1 && !paired.length){
       startTs = Number(e.lastUserTurnTs || e.ts || 0);
     }
-  } else if (hasOwnedAssistant){
-    const recReqTs = Number(e.requestStartedAt) || 0;
-    if (minOwnedAsstTs > 0) startTs = (recReqTs > 0) ? Math.min(minOwnedAsstTs, recReqTs) : minOwnedAsstTs;
-    else startTs = recReqTs;
+    out.push(cloneReqMeta({
+      reqId: keyBase + "_u_" + uid,
+      requestStartedAt: startTs,
+      isUserInitiated: true,
+      isRegenerate: false,
+      hadMirrorAtStart: false,
+      createdUserMsgId: uid,
+      parentUserMsgId: uid,
+      ownedIds: gOwned,
+      deletedMsgIds: (totalGroups === 1) ? recDelIds : [],
+      baselineMsgIds: [],
+      fromOutage: true,
+      isLegacy: true
+    }));
   }
+
+  for (const item of standaloneOwnedAssts){
+    const a = item.msg;
+    const aid = String(a.id);
+    const pid = item.pid || (e.parentUserMsgId ? String(e.parentUserMsgId) : "");
+    const pMsg = pid ? msgById.get(pid) : null;
+    const aTs = (typeof a.createdAt === "number" && a.createdAt > 0) ? a.createdAt : 0;
+    const pTs = (pMsg && typeof pMsg.createdAt === "number" && pMsg.createdAt > 0) ? pMsg.createdAt : 0;
+    const isRegen = Boolean(e.isRegenerate);
+    let startTs = 0;
+    if (isRegen){
+      if (aTs > 0){
+        startTs = (totalGroups === 1 && recReqTs > 0) ? Math.min(aTs, recReqTs) : aTs;
+      }
+    } else {
+      startTs = (pTs > 0 && aTs > 0) ? Math.min(pTs, aTs) : (pTs || aTs || 0);
+    }
+    out.push(cloneReqMeta({
+      reqId: keyBase + "_a_" + aid,
+      requestStartedAt: startTs,
+      isUserInitiated: isRegen,
+      isRegenerate: isRegen,
+      hadMirrorAtStart: false,
+      createdUserMsgId: "",
+      parentUserMsgId: pid,
+      ownedIds: [aid],
+      deletedMsgIds: (isRegen && totalGroups === 1) ? recDelIds : [],
+      baselineMsgIds: [],
+      fromOutage: true,
+      isLegacy: true
+    }));
+  }
+
+  if (out.length) return out;
   return [cloneReqMeta({
-    reqId: "leg_" + String(e.key || e.seq || "0"),
-    requestStartedAt: startTs,
-    isUserInitiated: isUserInit,
-    isRegenerate: isRegen,
+    reqId: keyBase,
+    requestStartedAt: 0,
+    isUserInitiated: Boolean(e.isUserInitiated || e.isRegenerate),
+    isRegenerate: Boolean(e.isRegenerate),
     hadMirrorAtStart: false,
-    createdUserMsgId,
-    parentUserMsgId: e.parentUserMsgId ? String(e.parentUserMsgId) : (parentFromAsst || createdUserMsgId),
+    createdUserMsgId: "",
+    parentUserMsgId: e.parentUserMsgId ? String(e.parentUserMsgId) : "",
     ownedIds,
-    deletedMsgIds: normalizeIdArr(e.deletedMsgIds),
+    deletedMsgIds: recDelIds,
     baselineMsgIds: [],
     fromOutage: true,
     isLegacy: true
@@ -783,6 +840,7 @@ function buildSaveReqMeta(o, chat, cid){
     parentUserMsgId: req.parentUserMsgId ? String(req.parentUserMsgId) : createdUserMsgId,
     ownedIds: owned,
     deletedMsgIds: delIds,
+    archivedMsgs: Array.isArray(req.archivedMsgs) ? req.archivedMsgs : [],
     baselineMsgIds: baseIds,
     fromOutage: Boolean(req.fromOutage),
     isLegacy: false
@@ -802,7 +860,8 @@ function buildActiveRunReqMeta(run){
     createdUserMsgId: run.createdUserMsgId || "",
     parentUserMsgId: run.parentUserMsgId || "",
     ownedIds: owned,
-    deletedMsgIds: [],
+    deletedMsgIds: Array.isArray(run.deletedMsgIds) ? run.deletedMsgIds : [],
+    archivedMsgs: Array.isArray(run.archivedMsgs) ? run.archivedMsgs : [],
     baselineMsgIds: run.baselineMsgIds || [],
     fromOutage: Boolean(run.fromOutage),
     isLegacy: false
@@ -964,23 +1023,125 @@ function mergeArchivedMsgs(listA, listB){
   }
   return Array.from(byId.values());
 }
-function rehydrateNonDeletedArchivedMsgs(msgs, archivedMsgs, eligibleDeletedIds, ineligibleMsgIds){
-  const out = (Array.isArray(msgs) ? msgs : []).map(m => Object.assign({}, m));
+function rehydrateNonDeletedArchivedMsgs(msgs, archivedMsgs, eligibleDeletedIds, ineligibleMsgIds, baselineOrder){
   const delSet = new Set(eligibleDeletedIds || []);
   const ineligSet = ineligibleMsgIds || new Set();
-  const haveIds = new Set(out.map(m => m && m.id).filter(Boolean));
-  for (const am of (Array.isArray(archivedMsgs) ? archivedMsgs : [])){
-    if (!am || !am.id || haveIds.has(am.id) || delSet.has(am.id) || ineligSet.has(am.id)) continue;
-    if (am.parentUserMsgId && (delSet.has(am.parentUserMsgId) || ineligSet.has(am.parentUserMsgId))) continue;
+  const isDropped = m => !m || !m.id || delSet.has(m.id) || ineligSet.has(m.id) ||
+    (m.parentUserMsgId && (delSet.has(m.parentUserMsgId) || ineligSet.has(m.parentUserMsgId)));
+  const poolById = new Map();
+  const rawOrder = [];
+  for (const arr of [msgs, archivedMsgs]){
+    for (const m of (Array.isArray(arr) ? arr : [])){
+      if (isDropped(m) || poolById.has(m.id)) continue;
+      const cl = Object.assign({}, m);
+      poolById.set(cl.id, cl);
+      rawOrder.push(cl.id);
+    }
+  }
+  // R16 P0-2: Reconstruct rehydrated messages strictly in `baselineOrder` FIRST (inserting any non-baseline
+  // regenerated assistant immediately after its `parentUserMsgId`), followed by remaining post-baseline turns!
+  const baseList = normalizeIdArr(baselineOrder);
+  const baseSet = new Set(baseList);
+  const out = [];
+  const placed = new Set();
+  for (const bid of baseList){
+    if (!poolById.has(bid) || placed.has(bid)) continue;
+    const bm = poolById.get(bid);
+    out.push(bm);
+    placed.add(bid);
+    if (bm.role === "user"){
+      for (const rid of rawOrder){
+        if (placed.has(rid) || baseSet.has(rid)) continue;
+        const rm = poolById.get(rid);
+        if (rm && rm.role === "assistant" && rm.parentUserMsgId === bid){
+          out.push(rm);
+          placed.add(rid);
+        }
+      }
+    }
+  }
+  for (const rid of rawOrder){
+    if (placed.has(rid)) continue;
+    const rm = poolById.get(rid);
+    if (!rm) continue;
     let insertAt = out.length;
-    if (am.role === "assistant" && am.parentUserMsgId){
-      const pIdx = out.findIndex(x => x && x.id === am.parentUserMsgId);
+    if (rm.role === "assistant" && rm.parentUserMsgId){
+      const pIdx = out.findIndex(x => x && x.id === rm.parentUserMsgId);
       if (pIdx >= 0) insertAt = pIdx + 1;
     }
-    out.splice(insertAt, 0, Object.assign({}, am));
-    haveIds.add(am.id);
+    out.splice(insertAt, 0, rm);
+    placed.add(rid);
   }
   return out;
+}
+// R16 P0-1/P0-2 + P2 Unification: ONE shared rescue-record builder used identically by fallback replay,
+// direct IDB tombstone save, AND `syncChatsFromStorage()` rescue migration — guarantees stale local
+// `deletedMsgIds` from ineligible pre-delete requests are NEVER re-applied, and archived baseline turns
+// are ALWAYS restored in exact `baselineOrder`!
+function buildRescuedChatRecord(params){
+  const p = params || {};
+  const evalRes = p.evalRes;
+  if (!evalRes || !evalRes.eligible) return null;
+  const stored = p.storedRec ? serializeChatRecord(p.storedRec) : null;
+  const src = serializeChatRecord(p.srcRec || {});
+  const tombTs = Number(p.tombTs) || 0;
+  let allArchived = mergeArchivedMsgs(p.archivedMsgs, null);
+  for (const r of (Array.isArray(p.reqs) ? p.reqs : [])){
+    if (r && Array.isArray(r.archivedMsgs) && r.archivedMsgs.length){
+      allArchived = mergeArchivedMsgs(allArchived, r.archivedMsgs);
+    }
+  }
+  const baseOrder = [];
+  const seenBase = new Set();
+  const pushBase = id => { if (id && !seenBase.has(id)){ seenBase.add(id); baseOrder.push(String(id)); } };
+  if (stored) for (const m of (stored.messages || [])) if (m && m.id) pushBase(m.id);
+  for (const r of (evalRes.eligibleReqs || [])){
+    for (const id of (r.baselineMsgIds || [])) pushBase(id);
+  }
+  for (const r of (Array.isArray(p.reqs) ? p.reqs : [])){
+    for (const id of (r && r.baselineMsgIds ? r.baselineMsgIds : [])) pushBase(id);
+  }
+  for (const id of (p.baselineOrder || [])) pushBase(id);
+  for (const id of (evalRes.allowedBaselineIds || [])) pushBase(id);
+  for (const m of allArchived) if (m && m.id) pushBase(m.id);
+
+  const restoredMsgs = rehydrateNonDeletedArchivedMsgs(
+    src.messages, allArchived, evalRes.eligibleDeletedIds, evalRes.ineligibleMsgIds, baseOrder
+  );
+  const candMsgs = filterMessagesForRescue(restoredMsgs, stored, evalRes, tombTs);
+  if (!candMsgs.length) return null;
+  const recTitle = (stored && stored.title)
+    ? stored.title
+    : ((src.title && !src.title.endsWith(" (Recovered)"))
+       ? (src.title + " (Recovered)")
+       : (src.title || p.fallbackTitle || "Recovered Chat"));
+  const cleanSrc = attachChatMeta({
+    id: String(p.rescueId),
+    title: recTitle,
+    messages: candMsgs,
+    deletedMsgIds: [],
+    rev: src.rev || 0,
+    updatedAt: src.updatedAt || 0
+  });
+  cleanSrc.unsavedIds = [];
+  cleanSrc.pendingEditDeleteIds = [];
+  return computeMergedRecord(cleanSrc, stored, {
+    candidateMessages: candMsgs,
+    ownedIds: evalRes.eligibleOwnedIds,
+    baseIds: null,
+    deletedMsgIds: evalRes.eligibleDeletedIds
+  });
+}
+// R16 P0-4: Shared post-delete eligibility check used by BOTH direct IDB delete AND fallback delete
+// so lock-delayed deletes NEVER wipe fallback save keys containing eligible requests started `>= deleteTs`!
+function fallbackEntryHasPostDeleteEligibleReq(e, deleteTs){
+  if (!e || e.kind !== "save" || !e.rec) return false;
+  const delTs = Number(deleteTs) || 0;
+  if (delTs <= 0) return false;
+  const reqs = synthesizeLegacyReqMeta(e);
+  if (!reqs.length) return false;
+  const evalRes = evaluateRequestsAgainstTombstone(reqs, delTs, null, false);
+  return Boolean(evalRes.eligible && evalRes.canCreateNewRescue);
 }
 // R15 P0-5: Strictly separate PRESERVING outage work from ALLOWING new inference requests!
 // Returns true iff `cid` has an unverified `vxd_rescue_mirror` entry OR known pre-delete outage turns
@@ -1230,31 +1391,20 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
         // clear global compacted `srcRec.deletedMsgIds`, rehydrate any archived message whose deleting request was
         // INELIGIBLE (e.g. pre-delete Regenerate!), and apply ONLY `evalRes.eligibleDeletedIds`!
         const evalRes = evaluateRequestsAgainstTombstone(reqs, tombTs, storedRec, Boolean(hasActiveRescue || storedRec));
-        if (!evalRes.eligible){
-          committedKeys.push(e.key);
-          processNext(i + 1);
-          return;
-        }
-        const srcRec = serializeChatRecord(e.rec);
-        srcRec.id = rescueId;
-        srcRec.deletedMsgIds = [];
-        if (srcRec.title && !srcRec.title.endsWith(" (Recovered)")) srcRec.title += " (Recovered)";
-        else if (!srcRec.title) srcRec.title = "Recovered Chat";
-        const restoredMsgs = rehydrateNonDeletedArchivedMsgs(
-          srcRec.messages, e.archivedMsgs, evalRes.eligibleDeletedIds, evalRes.ineligibleMsgIds
-        );
-        const candMsgs = filterMessagesForRescue(restoredMsgs, storedRec, evalRes, tombTs);
-        if (!candMsgs.length){
-          committedKeys.push(e.key);
-          processNext(i + 1);
-          return;
-        }
-        const rescued = computeMergedRecord(attachChatMeta(srcRec), storedRec, {
-          candidateMessages: candMsgs,
-          ownedIds: evalRes.eligibleOwnedIds,
-          baseIds: null,
-          deletedMsgIds: evalRes.eligibleDeletedIds
+        const rescued = buildRescuedChatRecord({
+          rescueId,
+          srcRec: e.rec,
+          storedRec,
+          evalRes,
+          tombTs,
+          reqs,
+          archivedMsgs: e.archivedMsgs
         });
+        if (!rescued){
+          committedKeys.push(e.key);
+          processNext(i + 1);
+          return;
+        }
         const pRec = chatStore.put(rescued);
         pRec.onerror = () => failTx(pRec.error);
         pRec.onsuccess = () => {
@@ -1880,8 +2030,16 @@ function applyTombstonedChat(chatId){
               return;
             }
             const targetRescueId = existingRescueId || allocateRescueChatId(idxAfterFb, cid);
-            const candMsgs = filterMessagesForRescue(o.candidateMessages || chat.messages, storedRec, evalRes, tombTs);
-            if (!candMsgs.length){
+            const mergedRec = buildRescuedChatRecord({
+              rescueId: targetRescueId,
+              srcRec: Object.assign({}, serializeChatRecord(chat), { messages: o.candidateMessages || chat.messages }),
+              storedRec,
+              evalRes,
+              tombTs,
+              reqs: saveReqs,
+              archivedMsgs: o.archivedMsgs
+            });
+            if (!mergedRec){
               if (committedKeys.length){
                 const pIdxDel = metaStore.put(idxAfterFb);
                 pIdxDel.onerror = () => failTx(pIdxDel.error);
@@ -1891,20 +2049,6 @@ function applyTombstonedChat(chatId){
               }
               return;
             }
-            const srcChat = Object.assign({}, chat, {
-              id: targetRescueId,
-              deletedMsgIds: [],
-              pendingEditDeleteIds: [],
-              title: (chat.title && !chat.title.endsWith(" (Recovered)"))
-                ? (chat.title + " (Recovered)")
-                : (chat.title || (storedRec && storedRec.title) || "Recovered Chat")
-            });
-            const mergedRec = computeMergedRecord(srcChat, storedRec, {
-              candidateMessages: candMsgs,
-              ownedIds: evalRes.eligibleOwnedIds,
-              baseIds: null,
-              deletedMsgIds: evalRes.eligibleDeletedIds
-            });
             const pChat = chatStore.put(mergedRec);
             pChat.onerror = () => failTx(pChat.error);
             pChat.onsuccess = () => {
@@ -2014,11 +2158,11 @@ function applyTombstonedChat(chatId){
     if (tombTs > 0 && curReq.requestStartedAt > 0 && curReq.requestStartedAt < tombTs){
       return applyTombstonedChat(cid);
     }
-    // R15 P0-5: If `cid` has an unverified `vxd_rescue_mirror` (or known pre-delete outage turns) and IDB is STILL
-    // unreachable, HOLD/BLOCK any new user-initiated Send/Edit (returning `pending_rescue_sync` without touching
-    // unsaved turns or deleting `cid`!) so deleted pre-delete turns can NEVER leak into `/v1/chat/completions`!
+    // R15 P0-5 + R16 P0-3: Block ONLY starting a NEW user action (`!o.isCompletionSave`), NEVER saving the
+    // completion of an ALREADY-started eligible Regenerate/Send when `vxd_rescue_mirror` arrives mid-stream!
     const hadPriorEligibleWork = hasEligibleNonMirrorWork(cid, tombTs, true);
-    if (tombTs > 0 && Boolean(o.isUserInitiated || o.isRegenerate) && isBlockedByUnverifiedRescueState(cid, tombTs)){
+    const isNewUserActionStart = Boolean((o.isUserInitiated || o.isRegenerate) && !o.isCompletionSave);
+    if (tombTs > 0 && isNewUserActionStart && isBlockedByUnverifiedRescueState(cid, tombTs)){
       if (hadPriorEligibleWork){
         return { ok: false, reason: "pending_rescue_sync" };
       }
@@ -2034,9 +2178,29 @@ function applyTombstonedChat(chatId){
     // Keep fallback saves for tombstoned `origId` keyed under `cid` so IDB replay validates every request independently!
     const saveCid = cid;
     const stored = byId.has(saveCid) ? serializeChatRecord(byId.get(saveCid)) : null;
+    for (const r of compactedReqs){
+      if (r && Array.isArray(r.archivedMsgs) && r.archivedMsgs.length){
+        archivedMsgs = mergeArchivedMsgs(archivedMsgs, r.archivedMsgs);
+      }
+    }
+    // R16 P0-2: Archive ANY message from `stored`/`chat`/`candidateMessages` about to be removed by `allDelSet`,
+    // `chat.deletedMsgIds`, or `stored.deletedMsgIds` (even if an earlier Edit fallback key was invalidated)!
+    const effArchDelSet = new Set(allDelSet);
+    for (const id of (chat && chat.deletedMsgIds ? chat.deletedMsgIds : [])) if (id) effArchDelSet.add(id);
+    for (const id of (stored && stored.deletedMsgIds ? stored.deletedMsgIds : [])) if (id) effArchDelSet.add(id);
     for (const srcArr of [stored && stored.messages, chat && chat.messages, o.candidateMessages]){
       for (const m of (srcArr || [])){
-        if (m && m.id && allDelSet.has(m.id)) archivedMsgs = mergeArchivedMsgs(archivedMsgs, [m]);
+        if (m && m.id && (effArchDelSet.has(m.id) || (m.parentUserMsgId && effArchDelSet.has(m.parentUserMsgId)))){
+          archivedMsgs = mergeArchivedMsgs(archivedMsgs, [m]);
+        }
+      }
+    }
+    if (archivedMsgs.length && curReq.deletedMsgIds && curReq.deletedMsgIds.length){
+      const cDelSet = new Set(curReq.deletedMsgIds);
+      const curArch = archivedMsgs.filter(m => m && (cDelSet.has(m.id) || (m.parentUserMsgId && cDelSet.has(m.parentUserMsgId))));
+      if (curArch.length){
+        curReq.archivedMsgs = mergeArchivedMsgs(curReq.archivedMsgs, curArch);
+        compactedReqs = upsertReqMetaList(compactedReqs, curReq);
       }
     }
     const rec = computeMergedRecord(chat, stored, {
@@ -2098,7 +2262,10 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
           if (relatedSet.has(orig) || relatedSet.has(idx.rescuedFrom[orig])) delete idx.rescuedFrom[orig];
         }
       }
-      const ownFbKeys = readFallbackEntries().filter(e => relatedSet.has(e.chatId)).map(e => e.key);
+      // R16 P0-4: Keep fallback save keys containing ANY eligible request started `>= now` for unified replay!
+      const ownFbKeys = readFallbackEntries()
+        .filter(e => relatedSet.has(e.chatId) && !fallbackEntryHasPostDeleteEligibleReq(e, now))
+        .map(e => e.key);
       idx.ids = idx.ids.filter(id => !relatedSet.has(id));
       for (const tid of targets){
         idx.tombstones[tid] = Math.max(idx.tombstones[tid] || 0, now);
@@ -2140,8 +2307,9 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
     const tSet = new Set(targets);
     const writtenDelKeys = [];
     try {
+      // R16 P0-4: Match direct IDB delete — keep fallback save keys with eligible requests started `>= now`!
       const staleSaveKeys = readFallbackEntries()
-        .filter(e => tSet.has(e.chatId) && e.kind === "save")
+        .filter(e => tSet.has(e.chatId) && e.kind === "save" && !fallbackEntryHasPostDeleteEligibleReq(e, now))
         .map(e => e.key);
       for (const tid of targets){
         const delKey = FB_DEL_PREFIX + tid + "_" + (++fbWriteSeq) + "_" + Math.random().toString(36).slice(2, 6);
@@ -2190,39 +2358,49 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
             ? evaluateRequestsAgainstTombstone(localReqs, tombTs, rc, true)
             : { eligible: false, eligibleOwnedIds: [], eligibleDeletedIds: [], ineligibleMsgIds: new Set(), ineligibleReqIds: new Set(), allowedBaselineIds: new Set() };
           if (evalRes.eligible){
+            // R16 P0-1 + P2 Unification: Route rescue sync through the EXACT SAME `buildRescuedChatRecord()`
+            // so stale local `deletedMsgIds` from ineligible pre-delete Regenerate/Edit NEVER delete valid
+            // rescued turns (`A1`) during sync or subsequent `Q4` sends!
+            const curSnap = serializeChatRecord(c);
+            const mergedRec = buildRescuedChatRecord({
+              rescueId,
+              srcRec: curSnap,
+              storedRec: rc,
+              evalRes,
+              tombTs,
+              reqs: localReqs
+            });
             migrateChatIdInMemory(origId, rescueId);
             c.id = rescueId;
             c._autoBlankOriginId = null;
-            const curSnap = serializeChatRecord(c);
-            const filteredCur = filterMessagesForRescue(curSnap.messages, rc, evalRes, tombTs);
-            const mergedRec = computeMergedRecord(
-              attachChatMeta(serializeChatRecord(rc)),
-              Object.assign({}, curSnap, { messages: filteredCur }),
-              {
-                candidateMessages: rc.messages,
-                ownedIds: rc._fbOwnedIds || [],
-                baseIds: null,
-                deletedMsgIds: rc.deletedMsgIds || []
-              }
-            );
-            c.title = mergedRec.title || rc.title || c.title;
-            c.messages = mergedRec.messages;
-            c.deletedMsgIds = mergedRec.deletedMsgIds;
+            if (mergedRec){
+              c.title = mergedRec.title || rc.title || c.title;
+              c.messages = mergedRec.messages;
+              c.deletedMsgIds = mergedRec.deletedMsgIds;
+            } else {
+              c.title = rc.title || c.title;
+              c.messages = rc.messages.map(m => Object.assign({}, m));
+              c.deletedMsgIds = (rc.deletedMsgIds || []).slice();
+            }
             c.rev = Math.max(c.rev || 0, rc.rev || 0);
             c.updatedAt = Math.max(c.updatedAt || 0, rc.updatedAt || 0);
             c.persistedIds = rc.messages.map(m => m.id).filter(Boolean);
             idbBaselineByChatId.set(rescueId, c.persistedIds.slice());
             c._bootFromLs = false;
+            const eligDelSet = new Set(evalRes.eligibleDeletedIds || []);
+            c.pendingEditDeleteIds = (c.pendingEditDeleteIds || []).filter(id => eligDelSet.has(id));
             if (c.unsavedIds && c.unsavedIds.length){
               const pSet = new Set(c.persistedIds);
               const eligSet = new Set(evalRes.eligibleOwnedIds || []);
               c.unsavedIds = c.unsavedIds.filter(id => !pSet.has(id) && eligSet.has(id));
-              if (!c.unsavedIds.length){ c.saveFailed = false; c.saveErrorMsg = ""; }
+              if (!c.unsavedIds.length && !c.pendingEditDeleteIds.length){ c.saveFailed = false; c.saveErrorMsg = ""; }
               else if (!activeRuns.has(rescueId) && !pendingSaveChats.has(rescueId)){
                 pendingFlushRescued.push(c);
               }
+            } else if (c.pendingEditDeleteIds.length && !activeRuns.has(rescueId) && !pendingSaveChats.has(rescueId)){
+              pendingFlushRescued.push(c);
             }
-            if (!(c.unsavedIds && c.unsavedIds.length) && !activeRuns.has(rescueId)){
+            if (!(c.unsavedIds && c.unsavedIds.length) && !c.pendingEditDeleteIds.length && !activeRuns.has(rescueId)){
               clearOutageState(rescueId);
             }
             byId.set(rescueId, c);
@@ -2329,6 +2507,7 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
           ownedIds: (fc.unsavedIds || []).slice(),
           baseIds: fc.persistedIds,
           deletedMsgIds: (fc.pendingEditDeleteIds || []).slice(),
+          isCompletionSave: true,
           requests: stReqs
         });
         if (sv && sv.ok){
@@ -2614,14 +2793,18 @@ function buildMsgNode(msg, idx){
     rgBtn.onclick = async () => {
       let rc = activeChat();
       if (!rc || activeRuns.has(rc.id) || pendingSaveChats.has(rc.id)) return;
-      // R15 P0-5: If this chat has an unverified `vxd_rescue_mirror` (or known pre-delete outage turns),
-      // sync from IDB FIRST; if IDB is still unreachable, HOLD Regenerate so deleted turns NEVER enter API requests!
-      if (isBlockedByUnverifiedRescueState(rc.id)){
-        const origId = rc.id;
+      // R15 P0-5 + R16 P1-1: Whenever a known tombstone (`readDelMirror()[cid]`) OR unverified rescue/pre-delete
+      // state exists for `rc.id`, verify authoritative IDB state FIRST via `syncChatsFromStorage()` before starting
+      // ANY Regenerate inference — NEVER fire `/v1/chat/completions` on a deleted chat or missing parent message!
+      const origId = rc.id;
+      const knownDelTs = Number(readDelMirror()[origId] || 0);
+      if (knownDelTs > 0 || isBlockedByUnverifiedRescueState(origId, knownDelTs)){
         await syncChatsFromStorage();
-        if (isBlockedByUnverifiedRescueState(origId) && chats.some(x => x.id === origId)){
+        const delTsAfter = Number(readDelMirror()[origId] || 0);
+        const stillHasOrig = chats.some(x => x.id === origId);
+        if (stillHasOrig && (delTsAfter > 0 || isBlockedByUnverifiedRescueState(origId, delTsAfter))){
           const stillC = chats.find(x => x.id === origId);
-          if (stillC){
+          if (stillC && hasEligibleNonMirrorWork(origId, delTsAfter, true)){
             stillC.saveFailed = true;
             stillC.saveErrorMsg = t("storageFull");
             refreshLoadBanner();
@@ -2629,21 +2812,24 @@ function buildMsgNode(msg, idx){
           return;
         }
         rc = activeChat();
-        if (!rc || !rc.messages.some(m => m && m.id === msg.id)) return;
+        if (!rc || (rc.id === origId && delTsAfter > 0)) return;
+        if (!rc.messages.some(m => m && m.id === msg.id)) return;
       }
       if (editingState) clearEditMode(false);
       // P0-4 + CX R4 P0-1: Pin targetChatId, targetUserMsgId, and regenOldMsgId BEFORE any await,
       // and NEVER delete/tombstone the existing answer until the regenerated turn completes cleanly!
       let parentUserMsgId = msg.parentUserMsgId || null;
-      if (!parentUserMsgId || !rc.messages.some(m => m.id === parentUserMsgId)){
+      if (!parentUserMsgId || !rc.messages.some(m => m && m.id === parentUserMsgId)){
         parentUserMsgId = null;
-        for (let k = idx - 1; k >= 0; k--){
+        const liveMsgIdx = rc.messages.findIndex(m => m && m.id === msg.id);
+        for (let k = (liveMsgIdx >= 0 ? liveMsgIdx : idx) - 1; k >= 0; k--){
           if (rc.messages[k] && rc.messages[k].role === "user" && rc.messages[k].id){
             parentUserMsgId = rc.messages[k].id;
             break;
           }
         }
       }
+      if (!parentUserMsgId || !rc.messages.some(m => m && m.id === parentUserMsgId)) return;
       const reqId = makeReqId();
       const reqStartedAt = Date.now();
       const hadMirrorAtStart = Boolean(readDelMirror()[rc.id] || readRescueMirrorEntries()[rc.id]);
@@ -2922,6 +3108,8 @@ async function runAssistantTurn(opts){
       hadMirrorAtStart: Boolean(o.hadMirrorAtStart),
       createdUserMsgId: o.createdUserMsgId ? String(o.createdUserMsgId) : "",
       parentUserMsgId: o.targetUserMsgId ? String(o.targetUserMsgId) : "",
+      deletedMsgIds: Array.isArray(o.deletedMsgIds) ? o.deletedMsgIds.slice() : [],
+      archivedMsgs: Array.isArray(o.archivedMsgs) ? o.archivedMsgs.map(m => Object.assign({}, m)) : [],
       baselineMsgIds: Array.isArray(o.baselineMsgIds) ? o.baselineMsgIds.slice() : []
     };
     activeRuns.set(targetChatId, runToken);
@@ -3182,6 +3370,7 @@ async function runAssistantTurn(opts){
               reqId: runToken.reqId,
               isRegenerate: true,
               isUserInitiated: true,
+              isCompletionSave: true,
               hadMirrorAtStart: runToken.hadMirrorAtStart,
               createdUserMsgId: "",
               requestStartedAt,
@@ -3192,8 +3381,17 @@ async function runAssistantTurn(opts){
               targetChatId = saveRes.redirectedChatId;
               runToken.chatId = targetChatId;
             }
-            if (!saveRes.ok && saveRes.reason === "quota"){
-              // Keep regenerated answer visible in memory with per-chat warning, without losing old stored answer!
+            if (!saveRes.ok && saveRes.reason !== "deleted"){
+              // R16 P0-3: Preserve unsaved regenerated completion + warning on any non-delete failure!
+              const uSet = new Set(liveChat.unsavedIds || []);
+              uSet.add(aMsg.id);
+              liveChat.unsavedIds = Array.from(uSet);
+              const dSet = new Set(liveChat.pendingEditDeleteIds || []);
+              dSet.add(regenOldMsgId);
+              liveChat.pendingEditDeleteIds = Array.from(dSet);
+              liveChat.saveFailed = true;
+              liveChat.saveErrorMsg = t("storageFull");
+              refreshLoadBanner();
             }
           } else {
             removeOutageReq(targetChatId, runToken.reqId);
@@ -3218,9 +3416,12 @@ async function runAssistantTurn(opts){
             candidateMessages: liveChat.messages,
             ownedIds: [aMsg.id],
             baseIds: liveChat.persistedIds,
+            deletedMsgIds: Array.isArray(runToken.deletedMsgIds) ? runToken.deletedMsgIds.slice() : [],
+            archivedMsgs: Array.isArray(runToken.archivedMsgs) ? runToken.archivedMsgs.map(m => Object.assign({}, m)) : [],
             reqId: runToken.reqId,
             isRegenerate: false,
             isUserInitiated: false,
+            isCompletionSave: true,
             hadMirrorAtStart: runToken.hadMirrorAtStart,
             createdUserMsgId: runToken.createdUserMsgId || "",
             requestStartedAt,
@@ -3249,17 +3450,82 @@ async function runAssistantTurn(opts){
 }
 )HTML";
 
-    static constexpr std::string_view kPart5 = R"HTML(async function sendOrStop(){
+    static constexpr std::string_view kPart5 = R"HTML(function restoreDeletedDraftSafely(origChatId, origPromptText, origImages, delRes){
+  const hasOrigInput = Boolean((origPromptText && origPromptText.length) || (origImages && origImages.length));
+  if (!hasOrigInput) return;
+  const curAfter = activeChat();
+  const curIsUnusedBlank = Boolean(
+    curAfter && curAfter.id === activeChatId &&
+    !curAfter.title &&
+    !(curAfter.messages && curAfter.messages.length) &&
+    !(curAfter.persistedIds && curAfter.persistedIds.length) &&
+    !promptEl.value && !pendingImages.length &&
+    !chatDrafts.has(curAfter.id) &&
+    !(inFlightImageReads.get(activeChatId) || 0)
+  );
+  const explicitAutoBlank = curIsUnusedBlank && (
+    Boolean(delRes && delRes.createdBlank && delRes.newChatId && activeChatId === delRes.newChatId) ||
+    Boolean(curAfter._autoBlankOriginId && curAfter._autoBlankOriginId === origChatId)
+  );
+  if (explicitAutoBlank){
+    curAfter._autoBlankOriginId = null;
+    promptEl.value = origPromptText;
+    promptEl.style.height = "auto";
+    promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+    pendingImages = origImages.slice();
+    renderImageStrip();
+  } else {
+    // Leave whatever existing/used/user-created Chat B is active 100% untouched and preserve A's full
+    // `(text, images)` atomically in an isolated fresh blank recovery draft chat!
+    const recoveryChat = makeBlankChat();
+    chats.unshift(recoveryChat);
+    chatDrafts.set(recoveryChat.id, { text: origPromptText, images: origImages.slice() });
+    renderSidebar();
+  }
+}
+async function sendOrStop(){
   if (activeRuns.has(activeChatId)){ activeRuns.get(activeChatId).ctrl.abort(); return; }
   if (pendingSaveChats.has(activeChatId)) return;
-  const text = promptEl.value.trim();
+  let text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
-  const origPromptText = promptEl.value;
-  const origImages = pendingImages.slice();
-  const targetChat = activeChat();
-  const origTargetChatId = targetChat.id;
+  let origPromptText = promptEl.value;
+  let origImages = pendingImages.slice();
+  let targetChat = activeChat();
+  let origTargetChatId = targetChat.id;
   let targetChatId = origTargetChatId;
   if (activeRuns.has(targetChatId) || pendingSaveChats.has(targetChatId)) return;
+  // R16 P0-6: Guard BEFORE clearing composer or mutating messages! Await authoritative IDB sync first
+  // without touching `promptEl.value` or `pendingImages`; only continue if THIS chat cleanly migrated
+  // onto its verified rescue chat, otherwise preserve/hold Send without clobbering new text/FileReader images!
+  const preDelMirrorTs = Number(readDelMirror()[targetChatId] || 0);
+  const preRescueEntry = readRescueMirrorEntries()[targetChatId];
+  const preTombHint = Math.max(preDelMirrorTs, Number(preRescueEntry && preRescueEntry.tombTs) || 0);
+  if (preTombHint > 0 && isBlockedByUnverifiedRescueState(targetChatId, preTombHint)){
+    const expectedRescueId = (preRescueEntry && preRescueEntry.id) ? String(preRescueEntry.id) : "";
+    await syncChatsFromStorage();
+    const postTarget = activeChat();
+    const migratedToVerifiedRescue = Boolean(
+      postTarget && expectedRescueId && postTarget.id === expectedRescueId && !readDelMirror()[postTarget.id]
+    );
+    if (!migratedToVerifiedRescue){
+      if (postTarget && postTarget.id === origTargetChatId){
+        postTarget.saveFailed = true;
+        postTarget.saveErrorMsg = t("storageFull");
+        refreshLoadBanner();
+      } else if (!chats.some(x => x.id === origTargetChatId)){
+        restoreDeletedDraftSafely(origTargetChatId, origPromptText, origImages, null);
+      }
+      return;
+    }
+    text = promptEl.value.trim();
+    if (!text && !pendingImages.length) return;
+    origPromptText = promptEl.value;
+    origImages = pendingImages.slice();
+    targetChat = postTarget;
+    origTargetChatId = targetChat.id;
+    targetChatId = origTargetChatId;
+    if (activeRuns.has(targetChatId) || pendingSaveChats.has(targetChatId)) return;
+  }
   const reqId = makeReqId();
   const reqStartedAt = Date.now();
   const hadMirrorAtStart = Boolean(readDelMirror()[targetChatId] || readRescueMirrorEntries()[targetChatId]);
@@ -3278,6 +3544,8 @@ async function runAssistantTurn(opts){
     hadMirrorAtStart,
     createdUserMsgId: "",
     parentUserMsgId: "",
+    deletedMsgIds: [],
+    archivedMsgs: [],
     baselineMsgIds
   };
   activeRuns.set(targetChatId, runToken);
@@ -3291,10 +3559,15 @@ async function runAssistantTurn(opts){
     let removedMsgs = [];
     let draftMessages;
     if (editingState && editingState.chatId === targetChatId){
-      // P0-3: Tombstone ONLY exact message IDs captured at edit start (NEVER newer Tab B messages)!
+      // P0-3 + R16 P0-2: Tombstone ONLY exact message IDs captured at edit start, AND attach their exact
+      // original `archivedMsgs` to `runToken` across the entire Edit lifetime!
       removedIds = (editingState.branchRemovedIds || []).slice();
       const delSet = new Set(removedIds);
-      removedMsgs = targetChat.messages.filter(m => delSet.has(m.id) || (m.parentUserMsgId && delSet.has(m.parentUserMsgId)));
+      removedMsgs = targetChat.messages
+        .filter(m => delSet.has(m.id) || (m.parentUserMsgId && delSet.has(m.parentUserMsgId)))
+        .map(m => Object.assign({}, m));
+      runToken.deletedMsgIds = removedIds.slice();
+      runToken.archivedMsgs = removedMsgs.slice();
       draftMessages = targetChat.messages.filter(m => !delSet.has(m.id) && !(m.parentUserMsgId && delSet.has(m.parentUserMsgId)));
       clearEditMode(false);
     } else {
@@ -3335,21 +3608,35 @@ async function runAssistantTurn(opts){
       targetChatId = runToken.chatId;
     }
     if (!saveRes.ok && saveRes.reason === "pending_rescue_sync"){
-      // R15 P0-5: Hold new inference while IDB is unreachable and unverified rescue/pre-delete state exists!
-      // Roll back uncommitted `uMsg`, preserve user's full `(text, images)` draft & unsaved turns cleanly!
+      // R15 P0-5 + R16 P0-6: Roll back uncommitted `uMsg` while NEVER overwriting new text (`Q5`) or newly
+      // completed `FileReader` images added to the composer during the async lock wait! If the composer
+      // already changed, keep live `Q5` + new images untouched AND park `Q4` in a separate draft chat!
       targetChat.messages = prevMessagesSnap;
       targetChat.title = prevTitleSnap;
       if (prevEditingSnap){ editingState = prevEditingSnap; renderEditBanner(); }
       targetChat.saveFailed = true;
       targetChat.saveErrorMsg = t("storageFull");
-      if (activeChatId === targetChatId){
-        promptEl.value = origPromptText;
-        promptEl.style.height = "auto";
-        promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
-        pendingImages = origImages.slice();
-        renderImageStrip();
-      } else {
-        chatDrafts.set(targetChatId, { text: origPromptText, images: origImages.slice() });
+      const curText = (activeChatId === targetChatId)
+        ? (promptEl.value || "")
+        : ((chatDrafts.get(targetChatId) && chatDrafts.get(targetChatId).text) || "");
+      const curImgs = (activeChatId === targetChatId)
+        ? pendingImages
+        : ((chatDrafts.get(targetChatId) && chatDrafts.get(targetChatId).images) || []);
+      const composerChanged = Boolean(curText.length > 0 || curImgs.length > 0);
+      if (!composerChanged){
+        if (activeChatId === targetChatId){
+          promptEl.value = origPromptText;
+          promptEl.style.height = "auto";
+          promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+          pendingImages = origImages.slice();
+          renderImageStrip();
+        } else {
+          chatDrafts.set(targetChatId, { text: origPromptText, images: origImages.slice() });
+        }
+      } else if ((origPromptText && origPromptText.length) || (origImages && origImages.length)){
+        const parked = makeBlankChat();
+        chats.push(parked);
+        chatDrafts.set(parked.id, { text: origPromptText, images: origImages.slice() });
       }
       refreshLoadBanner();
       renderSidebar();
@@ -3359,41 +3646,7 @@ async function runAssistantTurn(opts){
     renderSidebar();
     if (activeChatId === targetChatId) renderChat();
     if (!saveRes.ok && saveRes.reason === "deleted"){
-      // R12 P0-1 + R13 P0-1: Restore deleted Chat A's `(origPromptText, origImages)` into the active composer
-      // ONLY when the active chat is a strictly unused blank chat explicitly auto-created for THIS deleted
-      // `origTargetChatId` (0 messages, 0 saved history, 0 title, 0 draft, 0 pending images, 0 image reads)!
-      const hasOrigInput = Boolean((origPromptText && origPromptText.length) || (origImages && origImages.length));
-      if (hasOrigInput){
-        const curAfter = activeChat();
-        const curIsUnusedBlank = Boolean(
-          curAfter && curAfter.id === activeChatId &&
-          !curAfter.title &&
-          !(curAfter.messages && curAfter.messages.length) &&
-          !(curAfter.persistedIds && curAfter.persistedIds.length) &&
-          !promptEl.value && !pendingImages.length &&
-          !chatDrafts.has(curAfter.id) &&
-          !(inFlightImageReads.get(activeChatId) || 0)
-        );
-        const explicitAutoBlank = curIsUnusedBlank && (
-          Boolean(saveRes.createdBlank && saveRes.newChatId && activeChatId === saveRes.newChatId) ||
-          Boolean(curAfter._autoBlankOriginId && curAfter._autoBlankOriginId === origTargetChatId)
-        );
-        if (explicitAutoBlank){
-          curAfter._autoBlankOriginId = null;
-          promptEl.value = origPromptText;
-          promptEl.style.height = "auto";
-          promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
-          pendingImages = origImages.slice();
-          renderImageStrip();
-        } else {
-          // Leave whatever existing/used/user-created Chat B is active 100% untouched and preserve A's full
-          // `(text, images)` atomically in an isolated fresh blank recovery draft chat!
-          const recoveryChat = makeBlankChat();
-          chats.unshift(recoveryChat);
-          chatDrafts.set(recoveryChat.id, { text: origPromptText, images: origImages.slice() });
-          renderSidebar();
-        }
-      }
+      restoreDeletedDraftSafely(origTargetChatId, origPromptText, origImages, saveRes);
       return;
     }
     if (ctrl.signal.aborted) return;

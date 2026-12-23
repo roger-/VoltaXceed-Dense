@@ -740,6 +740,13 @@ inline int select_tp2_prefill_max_batch(int base_chunk,
   return max_batch;
 }
 
+// Shared mandatory SplitPlan residency invariant check (matches `hybrid_engine.cu` / `tp2_engine.cu` / `tp4_engine.cu`!).
+// Enforces full Attention + LM-head + requested drafter residency on ALL `tp_world`, plus 100% FFN VRAM on `tp_world > 1`.
+void validate_final_split_plan_or_fail(const model::DenseModelSpec& mspec,
+                                       const SplitPlan& splan,
+                                       const PlanOptions& popts,
+                                       std::string_view cmd_name);
+
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

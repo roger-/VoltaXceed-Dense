@@ -376,22 +376,9 @@ uint64_t estimate_drafter_vram_for_ctx(const PreparedCompanionDrafter& comp,
   return comp.drafter_vram_reserve;
 }
 
-// P1-3: Final SplitPlan residency invariant check (matches `hybrid_engine.cu` mandatory GPU residency!).
-void validate_final_split_plan_or_fail(const axd::model::DenseModelSpec& mspec,
-                                       const axd::plan::SplitPlan& splan,
-                                       const axd::plan::PlanOptions& popts,
-                                       std::string_view cmd_name) {
-  const uint64_t expected_df =
-      (popts.spec_window_m > 1 || popts.drafter_loaded) ? popts.drafter_vram_bytes : 0ull;
-  if (splan.attn_layers_in_vram != mspec.n_layer || !splan.head_in_vram ||
-      splan.drafter_vram_bytes < expected_df) {
-    vx::fail("{}: final SplitPlan violates mandatory VRAM residency (attn={}/{}, head={}, drafter={:.1f}/{:.1f} MiB, "
-             "usable={:.2f} GiB) at ctx={}, slots={}; reduce --ctx/--max-slots/--dflash-slots or use --kv-q8/--kv-q4",
-             cmd_name, splan.attn_layers_in_vram, mspec.n_layer, splan.head_in_vram ? "VRAM" : "HOST",
-             splan.drafter_vram_bytes / 1048576.0, expected_df / 1048576.0,
-             splan.usable_vram_budget / 1073741824.0, popts.max_context, popts.max_slots);
-  }
-}
+// P1-3 + R16 P1-2: Delegate to shared `axd::plan::validate_final_split_plan_or_fail()` so `plan`, `run`, `serve`,
+// and `chat` enforce the exact same mandatory GPU residency invariants!
+using axd::plan::validate_final_split_plan_or_fail;
 
 // Probes GPUs and resolves `--devices auto` (or multi-GPU candidate lists) using model VRAM fit + P2P/NVLink topology!
 // When user explicitly specifies 1, 2, or 4 GPUs (e.g. `0`, `2,3`, `2,3,4,5`), probes ONLY those GPUs (never touching busy peers).
@@ -1202,7 +1189,9 @@ int cmd_plan(int argc, char** argv) {
         }
         return vs.plans.rank0;
       }
-      return axd::plan::build_split_plan(mspec, hw, card_popts);
+      const auto sp = axd::plan::build_split_plan(mspec, hw, card_popts);
+      axd::plan::validate_final_split_plan_or_fail(mspec, sp, card_popts, "vxd plan");
+      return sp;
     };
     if (!multi_card) {
       if (auto_ctx) {

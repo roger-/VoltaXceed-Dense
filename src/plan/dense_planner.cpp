@@ -2565,4 +2565,23 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
   return out;
 }
 
+void validate_final_split_plan_or_fail(const model::DenseModelSpec& mspec,
+                                       const SplitPlan& splan,
+                                       const PlanOptions& popts,
+                                       std::string_view cmd_name) {
+  const uint64_t expected_df =
+      (popts.spec_window_m > 1 || popts.drafter_loaded) ? popts.drafter_vram_bytes : 0ull;
+  const bool need_full_ffn = (popts.tp_world > 1);
+  if (splan.attn_layers_in_vram != mspec.n_layer || !splan.head_in_vram ||
+      splan.drafter_vram_bytes < expected_df ||
+      (need_full_ffn && splan.ffn_vram_ratio < 0.999)) {
+    vx::fail("{}: final SplitPlan violates mandatory VRAM residency (attn={}/{}, head={}, ffn={:.1f}%, "
+             "drafter={:.1f}/{:.1f} MiB, usable={:.2f} GiB) at ctx={}, slots={}; "
+             "reduce --ctx/--max-slots/--dflash-slots or use --kv-q8/--kv-q4",
+             cmd_name, splan.attn_layers_in_vram, mspec.n_layer, splan.head_in_vram ? "VRAM" : "HOST",
+             splan.ffn_vram_ratio * 100.0, splan.drafter_vram_bytes / 1048576.0, expected_df / 1048576.0,
+             splan.usable_vram_budget / 1073741824.0, popts.max_context, popts.max_slots);
+  }
+}
+
 }  // namespace axd::plan

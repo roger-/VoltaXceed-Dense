@@ -8428,6 +8428,101 @@ void test_v020_codex_r15_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R15 Regressions (P1-1 full Rank-0 head, P1-2 --spec-m 1 drafter_loaded, P1-3 direct .gguf DFlash discovery, WebUI R15 markers)\n");
 }
 
+void test_v020_codex_r16_regressions() {
+  const auto q32 = axd::model::make_preset_spec("qwen3-32b");
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+
+  // [R16 P1-2] Single-GPU (`tp_world == 1`) & multi-GPU (`tp_world > 1`) mandatory VRAM residency validation
+  // via shared `axd::plan::validate_final_split_plan_or_fail()` (matching `cmd_plan()` + `run`/`serve`/`chat`!):
+  {
+    auto make_po = [](int slots, bool drafter_on) {
+      axd::plan::PlanOptions po;
+      po.tp_world = 1;
+      po.max_context = 8192;
+      po.max_slots = slots;
+      po.kv_fp8_or_q8 = false;
+      po.kv_q4_fwht = false;
+      po.spec_window_m = 1;
+      po.drafter_vram_bytes = drafter_on ? (1380ull * 1024 * 1024) : 0ull;
+      po.dflash_tap_layer_count = drafter_on ? 8 : 0;
+      po.drafter_loaded = drafter_on;
+      return po;
+    };
+
+    // Case A: slots=4 fits 64/64 attn + VRAM head + 1380 MiB drafter -> MUST PASS!
+    {
+      const auto po4 = make_po(4, true);
+      const auto sp4 = axd::plan::build_split_plan(q32, v100, po4);
+      bool ok4 = true;
+      try {
+        axd::plan::validate_final_split_plan_or_fail(q32, sp4, po4, "vxd plan");
+      } catch (const std::exception&) {
+        ok4 = false;
+      }
+      AXD_EXPECT(ok4 && sp4.attn_layers_in_vram == q32.n_layer && sp4.head_in_vram &&
+                     sp4.drafter_vram_bytes >= po4.drafter_vram_bytes,
+                 "[R16 P1-2a] TP=1 slots=4 meets full attn + head + 1380 MiB drafter residency");
+    }
+
+    // Case B: slots=5 drops attn to 63/64 -> MUST FAIL mandatory residency!
+    {
+      const auto po5 = make_po(5, true);
+      const auto sp5 = axd::plan::build_split_plan(q32, v100, po5);
+      bool threw5 = false;
+      try {
+        axd::plan::validate_final_split_plan_or_fail(q32, sp5, po5, "vxd plan");
+      } catch (const std::exception&) {
+        threw5 = true;
+      }
+      AXD_EXPECT(threw5, "[R16 P1-2b] TP=1 slots=5 (63/64 attn) rejected by validate_final_split_plan_or_fail");
+    }
+
+    // Case C (Exact Codex R16 repro): slots=7 evicts mandatory 1380 MiB drafter to 0 MiB & drops attn to 5/64 -> MUST FAIL!
+    {
+      const auto po7 = make_po(7, true);
+      const auto sp7 = axd::plan::build_split_plan(q32, v100, po7);
+      bool threw7 = false;
+      try {
+        axd::plan::validate_final_split_plan_or_fail(q32, sp7, po7, "vxd plan");
+      } catch (const std::exception&) {
+        threw7 = true;
+      }
+      AXD_EXPECT(sp7.drafter_vram_bytes == 0 && threw7,
+                 "[R16 P1-2c] TP=1 slots=7 evicted drafter (0 MiB) rejected by validate_final_split_plan_or_fail");
+    }
+
+    // Case D: TP=4 plan whose FFN spills (`ffn_vram_ratio < 0.999`) -> MUST FAIL!
+    {
+      axd::plan::PlanOptions po4tp;
+      po4tp.tp_world = 4;
+      po4tp.max_context = 8192;
+      po4tp.max_slots = 1;
+      axd::plan::SplitPlan fake_sp = axd::plan::build_split_plan(q32, v100, po4tp);
+      fake_sp.ffn_vram_ratio = 0.85;
+      bool threw_tp4 = false;
+      try {
+        axd::plan::validate_final_split_plan_or_fail(q32, fake_sp, po4tp, "vxd plan");
+      } catch (const std::exception&) {
+        threw_tp4 = true;
+      }
+      AXD_EXPECT(threw_tp4, "[R16 P1-2d] TP>1 plan with FFN spill (<99.9%) rejected by validate_final_split_plan_or_fail");
+    }
+  }
+
+  // [R16 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("buildRescuedChatRecord") != std::string::npos &&
+                   html.find("fallbackEntryHasPostDeleteEligibleReq") != std::string::npos &&
+                   html.find("restoreDeletedDraftSafely") != std::string::npos &&
+                   html.find("isCompletionSave") != std::string::npos &&
+                   html.find("isNewUserActionStart") != std::string::npos,
+               "[R16 WebUI] HTML embeds unified buildRescuedChatRecord, post-delete key preservation, completion-save distinction, and safe draft restore");
+  }
+
+  std::printf(" [PASS] v0.2.0 Codex R16 Regressions (P1-2 single/multi-GPU mandatory residency validation, WebUI R16 markers)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -8463,6 +8558,7 @@ int main() {
     test_v020_codex_r13_regressions();
     test_v020_codex_r14_regressions();
     test_v020_codex_r15_regressions();
+    test_v020_codex_r16_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
