@@ -6449,11 +6449,13 @@ void test_v020_codex_r6_regressions() {
         /*quiet=*/true,
         nullptr,
         [&]() {
-          callback_ran_under_lock = fs::exists(p14_dir / ".vxd_pull.lock", ec);
+          // Real OS lock exclusion probe (not merely `fs::exists`!) confirms lock is actively held:
+          callback_ran_under_lock = axd::cli::is_repo_pull_lock_held(p14_dir);
           const auto b = axd::cli::discover_model_bundle(p14_dir);
           bundle_consistent_inside_cb = axd::cli::cached_bundle_matches_requested_revision(b, "v1") &&
                                         axd::cli::cached_bundle_matches_requested_revision(b, "");
         });
+    const bool lock_released_after = !axd::cli::is_repo_pull_lock_held(p14_dir);
 
     std::ifstream min_in(vx::platform::utf8_path(vx::platform::path_to_utf8(main_p) + ".vxd_rev"));
     std::string main_rev((std::istreambuf_iterator<char>(min_in)), std::istreambuf_iterator<char>());
@@ -6461,7 +6463,7 @@ void test_v020_codex_r6_regressions() {
     std::string draft_rev((std::istreambuf_iterator<char>(din_in)), std::istreambuf_iterator<char>());
 
     AXD_EXPECT(st == axd::cli::RevPersistStatus::Persisted &&
-                   callback_ran_under_lock && bundle_consistent_inside_cb &&
+                   callback_ran_under_lock && lock_released_after && bundle_consistent_inside_cb &&
                    main_rev.find(commit_a) != std::string::npos &&
                    draft_rev.find(commit_a) != std::string::npos,
                "[R6 P0-4 + P1-4] RepoPullLock spans discovery AND lock-time sidecar re-eval updates BOTH main & drafter to commit A (no mixed .vxd_rev!)");
@@ -6579,6 +6581,163 @@ void test_v020_codex_r6_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R6 Regressions (P0-4, P1-2..P1-6 + WebUI markers verified)\n");
 }
 
+void test_v020_codex_r7_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r7_root = fs::temp_directory_path() / "vxd_codex_r7_regressions";
+  fs::remove_all(r7_root, ec);
+  fs::create_directories(r7_root, ec);
+
+  // [R7 P1-1] Failed `validate_before_commit` (`vxd pull hf:org/repo@v2:DFlash` with no main model) MUST NOT mutate
+  // existing `@v1` `.vxd_rev` sidecar on DFlash (preserving `@v1` offline bundle consistency)!
+  {
+    const fs::path p11_dir = r7_root / "p1_1_validate_before_commit";
+    fs::create_directories(p11_dir, ec);
+    const fs::path main_p = p11_dir / "Model-VTQ_T4.gguf";
+    const fs::path draft_p = p11_dir / "Model-DFlash-VTQ_T4.gguf";
+    write_min_gguf_for_test(main_p, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    write_min_gguf_for_test(draft_p, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 2u}});
+    const std::string sha_draft = axd::cli::sha256_file_hex(draft_p);
+    const uint64_t sz_draft = fs::file_size(draft_p, ec);
+    const std::string commit_v1 = "1111111111111111111111111111111111111111";
+    const std::string commit_v2 = "2222222222222222222222222222222222222222";
+    axd::cli::record_file_rev_ref(main_p, commit_v1 + "|oidM1|100", "v1");
+    axd::cli::record_file_rev_ref(draft_p, commit_v1 + "|" + sha_draft + "|" + std::to_string(sz_draft), "v1");
+
+    bool threw_validate = false;
+    bool after_cb_ran = false;
+    bool lock_held_in_validate = false;
+    try {
+      (void)axd::cli::try_persist_verified_rev_refs(
+          p11_dir,
+          {{draft_p, commit_v2 + "|" + sha_draft + "|" + std::to_string(sz_draft), "v2", sha_draft, sz_draft, true}},
+          /*quiet=*/true,
+          nullptr,
+          /*after_verified_under_lock=*/[&]() { after_cb_ran = true; },
+          /*validate_before_commit=*/[&]() {
+            lock_held_in_validate = axd::cli::is_repo_pull_lock_held(p11_dir);
+            vx::fail("files matching ':DFlash' do not include a main GGUF model");
+          });
+    } catch (const std::exception&) {
+      threw_validate = true;
+    }
+    const auto b_after = axd::cli::discover_model_bundle(p11_dir);
+    std::ifstream din(vx::platform::utf8_path(vx::platform::path_to_utf8(draft_p) + ".vxd_rev"));
+    std::string draft_rev((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+    AXD_EXPECT(threw_validate && !after_cb_ran && lock_held_in_validate &&
+                   !axd::cli::is_repo_pull_lock_held(p11_dir) &&
+                   draft_rev.find(commit_v1) != std::string::npos &&
+                   draft_rev.find(commit_v2) == std::string::npos &&
+                   axd::cli::cached_bundle_matches_requested_revision(b_after, "v1") &&
+                   axd::cli::cached_bundle_matches_requested_revision(b_after, ""),
+               "[R7 P1-1] Failed validate_before_commit leaves DFlash .vxd_rev untouched at @v1 preserving offline consistency");
+  }
+
+  // [R7 P0-4] Read-only `.vxd_pull.lock` acquires REAL OS Shared reader lock (`LOCK_SH` / `LockFileEx(0)`) blocking
+  // exclusive writer attempts during discovery!
+  {
+    const fs::path p04_dir = r7_root / "p0_4_shared_ro_lock";
+    fs::create_directories(p04_dir, ec);
+    const fs::path main_p = p04_dir / "Model-VTQ_T4.gguf";
+    write_min_gguf_for_test(main_p, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
+    const std::string sha_m = axd::cli::sha256_file_hex(main_p);
+    const uint64_t sz_m = fs::file_size(main_p, ec);
+    const std::string commit_v1 = "3333333333333333333333333333333333333333";
+    axd::cli::record_file_rev_ref(main_p, commit_v1 + "|" + sha_m + "|" + std::to_string(sz_m), "v1");
+
+    // Pre-create `.vxd_pull.lock` and set it read-only so exclusive `GENERIC_WRITE`/`O_RDWR` fails and
+    // `RepoPullLock::Mode::Shared` is exercised!
+    const fs::path lock_p = p04_dir / ".vxd_pull.lock";
+    { std::ofstream lf(lock_p, std::ios::binary | std::ios::trunc); }
+    fs::permissions(lock_p, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace, ec);
+
+    bool shared_lock_blocked_exclusive_probe = false;
+    std::string warn;
+    const auto st = axd::cli::try_persist_verified_rev_refs(
+        p04_dir,
+        {{main_p, commit_v1 + "|" + sha_m + "|" + std::to_string(sz_m), "v2", sha_m, sz_m, true}},
+        /*quiet=*/true,
+        &warn,
+        /*after_verified_under_lock=*/[&]() {
+          shared_lock_blocked_exclusive_probe = axd::cli::is_repo_pull_lock_held(p04_dir);
+        });
+
+    // Restore writable permissions for cleanup:
+    fs::permissions(lock_p, fs::perms::owner_all, fs::perm_options::replace, ec);
+    const bool lock_released = !axd::cli::is_repo_pull_lock_held(p04_dir);
+    AXD_EXPECT(st == axd::cli::RevPersistStatus::ReadOnlySkipped &&
+                   shared_lock_blocked_exclusive_probe && lock_released &&
+                   warn.find("shared reader lock") != std::string::npos,
+               "[R7 P0-4] Read-only .vxd_pull.lock acquires OS shared reader lock blocking concurrent writers across discovery");
+  }
+
+  // [R7 P1-2] Exact Codex R7 repro: Qwen3-32B, 2x V100 (14.625 / 11.375 GiB free), FP16 KV, ctx=8192, 4 slots,
+  // Rank-0 DFlash 2 GiB -> BOTH `select_optimal_gpu_topology()` AND final `build_tp2_rank_split_plans()` agree
+  // on 55% (4 KV heads, Rank 0 <= 14.375 GiB, Rank 1 <= 11.125 GiB, 100% Full-VRAM)!
+  {
+    const auto q32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T4));
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 4;
+    po.kv_fp8_or_q8 = false;  // FP16 KV
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    const uint64_t df_r0 = 2ull << 30;  // 2.0 GiB Rank-0 DFlash reserve
+    po.drafter_vram_bytes = df_r0;
+    auto mk_v100_free = [](int id, double free_gib) {
+      axd::plan::GpuCandidate c;
+      c.device_id = id;
+      c.name = "Tesla V100-SXM2-16GB";
+      c.cc_major = 7; c.cc_minor = 0; c.sm_count = 80;
+      c.vram_total_bytes = 16ull << 30;
+      c.vram_free_bytes = static_cast<uint64_t>(free_gib * 1073741824.0);
+      c.hbm_bw_gbs = 900.0;
+      return c;
+    };
+    const std::vector<axd::plan::GpuCandidate> asym = {mk_v100_free(0, 14.625), mk_v100_free(1, 11.375)};
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        q32, asym, {}, po, df_r0, df_r0, true, 0, axd::plan::DrafterTopologyKind::DFlashTp1,
+        false, df_r0, 0, 0, /*tensor_split=*/{}, /*auto_ctx=*/false, 0);
+
+    // Build final TP=2 rank plans using the EXACT propagated ratio (`sel.tp2_rank0_share`):
+    auto hw0 = axd::plan::make_preset_card("v100-16g");
+    hw0.vram_free_bytes = asym[0].vram_free_bytes;
+    auto hw1 = axd::plan::make_preset_card("v100-16g");
+    hw1.vram_free_bytes = asym[1].vram_free_bytes;
+    po.tp_world = 2;
+    po.tp_keep_full_head_on_rank0 = true;
+    const auto final_plans = axd::plan::build_tp2_rank_split_plans(
+        q32, hw0, hw1, po, sel.tp2_rank0_share, sel.tp2_asym_split, /*dflash_sharded_tp2=*/false);
+    AXD_EXPECT(sel.tp_world == 2 && sel.devices.size() == 2 && sel.devices[0] == 0 && sel.devices[1] == 1 &&
+                   sel.tp2_asym_split && std::abs(sel.tp2_rank0_share - 0.55) <= 0.015 &&
+                   final_plans.asymmetric &&
+                   final_plans.rank0.total_vram_used_bytes <= final_plans.rank0.usable_vram_budget &&
+                   final_plans.rank0.attn_layers_in_vram == q32.n_layer && final_plans.rank0.ffn_vram_ratio >= 0.999 &&
+                   final_plans.rank1.total_vram_used_bytes <= final_plans.rank1.usable_vram_budget &&
+                   final_plans.rank1.attn_layers_in_vram == q32.n_layer && final_plans.rank1.ffn_vram_ratio >= 0.999,
+               "[R7 P1-2] Propagated TP2 55:45 split passes BOTH select_optimal_gpu_topology() AND final build_tp2_rank_split_plans()");
+  }
+
+  // [R7 WebUI HTML static markers] Verify P0-1, P0-2, P0-3, P2 markers present
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("replayFallbackEntriesInIdbTx") != std::string::npos &&
+                   html.find("loadChatsAndIndexFromStorage") != std::string::npos &&
+                   html.find("inFlightImageReads") != std::string::npos &&
+                   html.find("isIdbOutageFallbackMode") == std::string::npos,
+               "[R7 WebUI] HTML embeds replayFallbackEntriesInIdbTx, loadChatsAndIndexFromStorage, inFlightImageReads, and unified fallback");
+  }
+
+  fs::remove_all(r7_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R7 Regressions (P0-4, P1-1, P1-2 + WebUI markers verified)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6605,6 +6764,7 @@ int main() {
     test_v020_codex_r4_regressions();
     test_v020_codex_r5_regressions();
     test_v020_codex_r6_regressions();
+    test_v020_codex_r7_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

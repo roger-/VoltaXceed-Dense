@@ -114,7 +114,12 @@ RevPersistStatus try_persist_verified_rev_refs(
     const std::vector<VerifiedRevUpdate>& updates,
     bool quiet = false,
     std::string* out_warning = nullptr,
-    const std::function<void()>& after_verified_under_lock = {});
+    const std::function<void()>& after_verified_under_lock = {},
+    const std::function<void()>& validate_before_commit = {});
+
+// Probes whether `.vxd_pull.lock` in `repo_dir` is currently locked by an active exclusive or shared
+// `RepoPullLock` handle (non-blocking OS lock test for diagnostics & concurrency tests).
+bool is_repo_pull_lock_held(const std::filesystem::path& repo_dir);
 
 // Formats the exact runnable `vxd serve ...` hint printed by `vxd pull`, quoting `b.main_path` (plus
 // explicit `--drafter` / `--mmproj` or `--drafter suffix` / `--no-vision` when companions are absent) (P1-10/P1-12).

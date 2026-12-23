@@ -1832,27 +1832,44 @@ namespace {
 
 class RepoPullLock {
  public:
-  explicit RepoPullLock(const fs::path& repo_dir) {
+  enum class Mode : uint8_t {
+    Exclusive = 0,
+    Shared = 1,
+  };
+
+  explicit RepoPullLock(const fs::path& repo_dir, Mode mode = Mode::Exclusive) : mode_(mode) {
     const fs::path lock_path = repo_dir / ".vxd_pull.lock";
 #if defined(_WIN32)
-    h_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
-                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-                     FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (mode == Mode::Exclusive) {
+      h_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, nullptr);
+    } else {
+      h_ = CreateFileW(lock_path.c_str(), GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (h_ == INVALID_HANDLE_VALUE) {
       vx::fail("vxd pull: failed opening repo lock '{}'", vx::platform::path_to_utf8(lock_path));
     }
     OVERLAPPED ov{};
-    if (!LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+    const DWORD flags = (mode == Mode::Exclusive) ? LOCKFILE_EXCLUSIVE_LOCK : 0u;
+    if (!LockFileEx(h_, flags, 0, MAXDWORD, MAXDWORD, &ov)) {
       CloseHandle(h_);
       h_ = INVALID_HANDLE_VALUE;
       vx::fail("vxd pull: failed acquiring repo lock '{}'", vx::platform::path_to_utf8(lock_path));
     }
 #else
-    fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (mode == Mode::Exclusive) {
+      fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    } else {
+      fd_ = ::open(lock_path.c_str(), O_RDONLY);
+    }
     if (fd_ < 0) {
       vx::fail("vxd pull: failed opening repo lock '{}'", vx::platform::path_to_utf8(lock_path));
     }
-    while (::flock(fd_, LOCK_EX) != 0) {
+    const int op = (mode == Mode::Exclusive) ? LOCK_EX : LOCK_SH;
+    while (::flock(fd_, op) != 0) {
       if (errno == EINTR) continue;
       ::close(fd_);
       fd_ = -1;
@@ -1876,10 +1893,13 @@ class RepoPullLock {
 #endif
   }
 
+  bool is_exclusive() const noexcept { return mode_ == Mode::Exclusive; }
+
   RepoPullLock(const RepoPullLock&) = delete;
   RepoPullLock& operator=(const RepoPullLock&) = delete;
 
  private:
+  Mode mode_ = Mode::Exclusive;
 #if defined(_WIN32)
   HANDLE h_ = INVALID_HANDLE_VALUE;
 #else
@@ -2116,16 +2136,84 @@ void require_verifiable_pull_identity(std::string_view expected_sha_hex,
   }
 }
 
+bool is_repo_pull_lock_held(const std::filesystem::path& repo_dir) {
+  const fs::path lock_path = repo_dir / ".vxd_pull.lock";
+  std::error_code ec;
+  if (!fs::exists(lock_path, ec)) return false;
+#if defined(_WIN32)
+  HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    // Try read-only handle probe (still detects conflicting exclusive lock when file is RO):
+    h = CreateFileW(lock_path.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return true;
+  }
+  OVERLAPPED ov{};
+  const BOOL got_ex = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov);
+  if (got_ex) {
+    OVERLAPPED uov{};
+    (void)UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &uov);
+  }
+  CloseHandle(h);
+  return !got_ex;
+#else
+  int fd = ::open(lock_path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  const int rc = ::flock(fd, LOCK_EX | LOCK_NB);
+  if (rc == 0) {
+    (void)::flock(fd, LOCK_UN);
+  }
+  ::close(fd);
+  return rc != 0;
+#endif
+}
+
 RevPersistStatus try_persist_verified_rev_refs(
     const std::filesystem::path& repo_dir,
     const std::vector<VerifiedRevUpdate>& updates,
     bool quiet,
     std::string* out_warning,
-    const std::function<void()>& after_verified_under_lock) {
+    const std::function<void()>& after_verified_under_lock,
+    const std::function<void()>& validate_before_commit) {
   if (updates.empty()) {
+    if (validate_before_commit) validate_before_commit();
     if (after_verified_under_lock) after_verified_under_lock();
     return RevPersistStatus::Persisted;
   }
+
+  struct FileStatSnap {
+    bool valid = false;
+    uint64_t size = 0;
+    fs::file_time_type mtime{};
+  };
+  auto capture_stats = [&]() -> std::vector<FileStatSnap> {
+    std::vector<FileStatSnap> snaps;
+    snaps.reserve(updates.size());
+    std::error_code ec;
+    for (const auto& u : updates) {
+      FileStatSnap s;
+      if (!u.file_path.empty() && fs::is_regular_file(u.file_path, ec)) {
+        s.size = fs::file_size(u.file_path, ec);
+        if (!ec) {
+          s.mtime = fs::last_write_time(u.file_path, ec);
+          s.valid = !ec;
+        }
+      }
+      snaps.push_back(s);
+    }
+    return snaps;
+  };
+  auto stats_match = [](const std::vector<FileStatSnap>& a, const std::vector<FileStatSnap>& b) -> bool {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (!a[i].valid || !b[i].valid || a[i].size != b[i].size || a[i].mtime != b[i].mtime) return false;
+    }
+    return true;
+  };
+
   auto verify_all_live = [&]() -> bool {
     std::error_code ec;
     for (const auto& u : updates) {
@@ -2166,30 +2254,41 @@ RevPersistStatus try_persist_verified_rev_refs(
     return false;
   };
 
-  // P0-4 & P1-4: Acquire `RepoPullLock` FIRST, then hold it continuously across:
-  //   (1) full SHA/size/provenance re-verification of EVERY selected file,
-  //   (2) lock-time re-evaluation & atomic write of ALL provenance `.vxd_rev` sidecars (never trusting stale pre-lock `needs_rev_write`!),
-  //   (3) `after_verified_under_lock()` (e.g. `discover_model_bundle_from_paths()`)!
+  // P0-4 & P1-1 & P1-4:
+  //   1. Prefer Exclusive `RepoPullLock`; if read-only permissions prevent exclusive lock, fall back to a
+  //      real OS Shared reader lock (`LOCK_SH` / `LockFileEx(0)`) on existing `.vxd_pull.lock` so concurrent
+  //      writers still block!
+  //   2. Run `verify_all_live()` AND `validate_before_commit()` (e.g. `check_filter_main_model()`) BEFORE
+  //      writing or committing ANY `.vxd_rev` sidecars (P1-1: failed pulls NEVER mutate existing `.vxd_rev`!).
+  //   3. Re-evaluate & commit `.vxd_rev` for ALL provenance files under the exclusive lock (P1-4).
+  //   4. Execute `after_verified_under_lock()` (e.g. `discover_model_bundle_from_paths()`) while STILL
+  //      holding the Exclusive or Shared lock (P0-4).
+  //   5. Only if neither Exclusive nor Shared lock can be acquired (e.g. no lock file on a read-only mount),
+  //      re-verify size + mtime + full SHA-256 BOTH BEFORE AND AFTER discovery!
   std::optional<RepoPullLock> lock;
   std::string ro_err;
   try {
-    lock.emplace(repo_dir);
+    lock.emplace(repo_dir, RepoPullLock::Mode::Exclusive);
   } catch (const std::exception& e) {
     ro_err = e.what();
+    try {
+      lock.emplace(repo_dir, RepoPullLock::Mode::Shared);
+    } catch (const std::exception&) {
+    }
   }
 
-  if (lock.has_value()) {
+  if (lock.has_value() && lock->is_exclusive()) {
     if (!verify_all_live()) {
       return RevPersistStatus::FilesChangedUnderLock;
     }
+    // P1-1: Validate filter/header invariants BEFORE mutating ANY `.vxd_rev` sidecar!
+    if (validate_before_commit) validate_before_commit();
 
     std::vector<fs::path> staged_tmps;
     bool write_failed = false;
     try {
       std::vector<std::pair<fs::path, fs::path>> swaps;
       swaps.reserve(updates.size());
-      // P1-4: Re-evaluate `build_merged_rev_sidecar_content()` UNDER `RepoPullLock` for EVERY selected file
-      // with provenance so two commits sharing identical file bytes can NEVER end up with mixed `.vxd_rev`!
       for (const auto& u : updates) {
         if (u.file_path.empty() || u.provenance_token.empty()) continue;
         fs::path prov_dst = u.file_path;
@@ -2242,16 +2341,36 @@ RevPersistStatus try_persist_verified_rev_refs(
       return RevPersistStatus::ReadOnlySkipped;
     }
 
-    // P0-4: Execute caller's post-verification discovery/check while STILL holding `RepoPullLock`!
     if (after_verified_under_lock) after_verified_under_lock();
     return RevPersistStatus::Persisted;
   }
 
-  // Read-only cache mount (could not create lock file): verify files haven't changed, emit non-fatal warning if
-  // any `.vxd_rev` needed updating, and execute discovery callback cleanly.
+  if (lock.has_value() && !lock->is_exclusive()) {
+    // P0-4: Holding real OS Shared reader lock against concurrent exclusive writers!
+    if (!verify_all_live()) {
+      return RevPersistStatus::FilesChangedUnderLock;
+    }
+    if (validate_before_commit) validate_before_commit();
+    if (any_sidecar_needs_update()) {
+      const std::string msg =
+          std::string("cache is read-only (shared reader lock held); verified cached bundle will be served without updating .vxd_rev (") +
+          ro_err + ")";
+      if (out_warning) *out_warning = msg;
+      if (!quiet) {
+        std::fprintf(stderr, "[HUB][WARN] %s\n", msg.c_str());
+      }
+    }
+    if (after_verified_under_lock) after_verified_under_lock();
+    return RevPersistStatus::ReadOnlySkipped;
+  }
+
+  // Truly unguarded read-only fallback (no `.vxd_pull.lock` file exists & dir is read-only):
+  // Snapshot `{size, mtime}` + verify SHA-256 BEFORE AND AFTER discovery so any concurrent replacement fails closed!
+  const auto pre_snaps = capture_stats();
   if (!verify_all_live()) {
     return RevPersistStatus::FilesChangedUnderLock;
   }
+  if (validate_before_commit) validate_before_commit();
   if (any_sidecar_needs_update()) {
     const std::string msg =
         std::string("cache appears read-only; verified cached bundle will be served without updating .vxd_rev (") +
@@ -2262,6 +2381,10 @@ RevPersistStatus try_persist_verified_rev_refs(
     }
   }
   if (after_verified_under_lock) after_verified_under_lock();
+  const auto post_snaps = capture_stats();
+  if (!stats_match(pre_snaps, post_snaps) || !verify_all_live()) {
+    return RevPersistStatus::FilesChangedUnderLock;
+  }
   return RevPersistStatus::ReadOnlySkipped;
 }
 
@@ -2602,20 +2725,26 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       all_selected_checks.push_back({dst, want_id, spec.revision, exp_sha, rf.size, needs_write});
     }
     if (all_cached) {
-      // P0-3, P0-4, P1-4: Hold `RepoPullLock` continuously across SHA/size re-verification of ALL selected files,
-      // lock-time re-evaluation & atomic update of ALL `.vxd_rev` sidecars, MainModel header check, AND
-      // `discover_model_bundle_from_paths()` so no concurrent pull can swap `@v1` -> `@v2` mid-discovery!
+      // P0-3, P0-4, P1-1, P1-4: Hold `RepoPullLock` (Exclusive or Shared reader lock) continuously across:
+      //   1. SHA/size re-verification of ALL selected files,
+      //   2. `validate_before_commit` (`check_filter_main_model()` BEFORE mutating ANY `.vxd_rev` sidecars!),
+      //   3. atomic `.vxd_rev` commit for ALL provenance files, AND
+      //   4. `discover_model_bundle_from_paths()`!
       DiscoveredBundle discovered;
       bool have_discovered = false;
       const RevPersistStatus pst = try_persist_verified_rev_refs(
           repo_dir, all_selected_checks, opts.quiet, nullptr,
+          /*after_verified_under_lock=*/
+          [&]() {
+            discovered = discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
+            have_discovered = true;
+          },
+          /*validate_before_commit=*/
           [&]() {
             if (!check_filter_main_model(cached_paths)) {
               vx::fail("vxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
                        spec.filter, spec.repo_id());
             }
-            discovered = discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
-            have_discovered = true;
           });
       if (pst != RevPersistStatus::FilesChangedUnderLock && have_discovered) {
         if (!opts.quiet) {

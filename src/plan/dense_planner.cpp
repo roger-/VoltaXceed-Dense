@@ -1198,6 +1198,8 @@ TopologySelection select_optimal_gpu_topology(
   GpuPairLink best_link{};
   bool best_eff_p2p = false;
   bool best_eff_nvlink = false;
+  bool best_pair_asym = false;
+  double best_pair_ratio0 = 0.5;
   uint64_t best_pair_spare = 0;
   double best_pair_score = -1e18;
   bool have_any_pair = false;
@@ -1235,6 +1237,7 @@ TopologySelection select_optimal_gpu_topology(
           const auto& gb = gpus[ib];
           int best_fit_ctx = 0;
           uint64_t best_est_gpu0 = 0, best_est_gpu1 = 0;
+          double cand_ratio0 = 0.5;
           for (int probe_ctx : ctx_probes) {
             const uint64_t df_ctx = eval_df_for_ctx(probe_ctx);
             const uint64_t g0_ex = compute_tp2_rank0_extra_vram_bytes(
@@ -1248,6 +1251,7 @@ TopologySelection select_optimal_gpu_topology(
               best_fit_ctx = probe_ctx;
               best_est_gpu0 = dec.est_gpu0_bytes;
               best_est_gpu1 = dec.est_gpu1_bytes;
+              cand_ratio0 = static_cast<double>(dec.ratio0);
               break;
             }
           }
@@ -1272,6 +1276,8 @@ TopologySelection select_optimal_gpu_topology(
             best_link = lk;
             best_eff_p2p = eff_p2p;
             best_eff_nvlink = eff_nvlink;
+            best_pair_asym = (std::abs(cand_ratio0 - 0.5) > 0.01);
+            best_pair_ratio0 = cand_ratio0;
             best_pair_spare = min_spare;
           }
         }
@@ -1304,6 +1310,8 @@ TopologySelection select_optimal_gpu_topology(
 
       int best_fit_ctx = 0;
       uint64_t best_spare = 0;
+      bool cand_asym = false;
+      double cand_ratio0 = 0.5;
       for (int probe_ctx : ctx_probes) {
         const uint64_t df_ctx = eval_df_for_ctx(probe_ctx);
         const uint64_t g0_ex = compute_tp2_rank0_extra_vram_bytes(
@@ -1314,10 +1322,8 @@ TopologySelection select_optimal_gpu_topology(
             ga.vram_free_bytes, ga.hbm_bw_gbs, gb.vram_free_bytes, gb.hbm_bw_gbs,
             {}, g0_ex, g1_ex, base_opts.kv_pool_tokens, need_full_head_rank0);
         if (!dec.fits_both_gpus) continue;
-        // P1-6: Match `axd_main.cpp`'s exact >3% free-VRAM asymmetry threshold!
-        // Evaluate symmetric GPU pairs (`|f0 - f1| / max(f0, f1) <= 3%`) with symmetric `env` (`tp_rank_share = 0`),
-        // and genuinely asymmetric pairs (`> 3%` free VRAM diff with `|dec.ratio0 - 0.5| > 0.01`) with their ACTUAL
-        // per-rank ratios (`dec.ratio0` on rank 0, `1 - dec.ratio0` on rank 1) against each rank's own VRAM budget!
+        // P1-2 & P1-6: Share ONE `build_tp2_rank_split_plans()` evaluator between GPU candidate selection
+        // and final serving plan validation! Preserve verified `dec.ratio0` on `TopologySelection`.
         bool full = false;
         uint64_t sp_try = 0;
         const double f0_b = static_cast<double>(ga.vram_free_bytes);
@@ -1335,41 +1341,21 @@ TopologySelection select_optimal_gpu_topology(
         if (lora_vram_tp2 > 0) probe_po.lora_vram_bytes = lora_vram_tp2;
         probe_po.tp_keep_full_head_on_rank0 = need_full_head_rank0;
         try {
-          if (is_asym_split) {
-            HardwareEnvelope env0 = make_env_single(ga);
-            HardwareEnvelope env1 = make_env_single(gb);
-            env0.gddr_bw_gbs = std::min(ga.hbm_bw_gbs, gb.hbm_bw_gbs);
-            env1.gddr_bw_gbs = env0.gddr_bw_gbs;
-            PlanOptions po0 = probe_po;
-            po0.tp_rank_share = static_cast<double>(dec.ratio0);
-            PlanOptions po1 = probe_po;
-            po1.tp_rank_share = 1.0 - static_cast<double>(dec.ratio0);
-            po1.drafter_vram_bytes = dflash_sharded ? df_ctx : 0ull;
-            po1.drafter_loaded = dflash_sharded && (po1.drafter_vram_bytes > 0);
-            po1.mmproj_vram_bytes = 0;
-            po1.mmproj_optional_vram_bytes = 0;
-            po1.mmproj_offload_activation_bytes = 0;
-            po1.mmproj_post_engine_reserve_bytes = 0;
-            po1.tp_keep_full_head_on_rank0 = false;
-            const auto sp0 = build_split_plan(model, env0, po0);
-            const auto sp1 = build_split_plan(model, env1, po1);
-            const bool f0 = (sp0.ffn_vram_ratio >= 0.999 && sp0.attn_layers_in_vram == model.n_layer && sp0.head_in_vram);
-            const bool f1 = (sp1.ffn_vram_ratio >= 0.999 && sp1.attn_layers_in_vram == model.n_layer && sp1.head_in_vram);
-            full = (f0 && f1);
-            const uint64_t s0 = (sp0.usable_vram_budget > sp0.total_vram_used_bytes)
-                                    ? (sp0.usable_vram_budget - sp0.total_vram_used_bytes)
-                                    : 0ull;
-            const uint64_t s1 = (sp1.usable_vram_budget > sp1.total_vram_used_bytes)
-                                    ? (sp1.usable_vram_budget - sp1.total_vram_used_bytes)
-                                    : 0ull;
-            sp_try = std::min(s0, s1);
-          } else {
-            const auto sp = build_split_plan(model, env, probe_po);
-            full = (sp.ffn_vram_ratio >= 0.999 && sp.attn_layers_in_vram == model.n_layer && sp.head_in_vram);
-            sp_try = (sp.usable_vram_budget > sp.total_vram_used_bytes)
-                         ? (sp.usable_vram_budget - sp.total_vram_used_bytes)
-                         : 0ull;
-          }
+          const auto plans = build_tp2_rank_split_plans(
+              model, make_env_single(ga), make_env_single(gb), probe_po,
+              static_cast<double>(dec.ratio0), is_asym_split, dflash_sharded);
+          const bool f0 = (plans.rank0.ffn_vram_ratio >= 0.999 &&
+                           plans.rank0.attn_layers_in_vram == model.n_layer && plans.rank0.head_in_vram);
+          const bool f1 = (plans.rank1.ffn_vram_ratio >= 0.999 &&
+                           plans.rank1.attn_layers_in_vram == model.n_layer && plans.rank1.head_in_vram);
+          full = (f0 && f1);
+          const uint64_t s0 = (plans.rank0.usable_vram_budget > plans.rank0.total_vram_used_bytes)
+                                  ? (plans.rank0.usable_vram_budget - plans.rank0.total_vram_used_bytes)
+                                  : 0ull;
+          const uint64_t s1 = (plans.rank1.usable_vram_budget > plans.rank1.total_vram_used_bytes)
+                                  ? (plans.rank1.usable_vram_budget - plans.rank1.total_vram_used_bytes)
+                                  : 0ull;
+          sp_try = std::min(s0, s1);
         } catch (...) {
           full = false;
         }
@@ -1381,7 +1367,9 @@ TopologySelection select_optimal_gpu_topology(
         const uint64_t spare1 = (u1 > dec.est_gpu1_bytes) ? (u1 - dec.est_gpu1_bytes) : 0ull;
         const uint64_t min_dec_spare = std::min(spare0, spare1);
         best_fit_ctx = probe_ctx;
-        best_spare = full ? std::min(sp_try, min_dec_spare) : min_dec_spare;
+        best_spare = std::min(sp_try, min_dec_spare);
+        cand_asym = is_asym_split;
+        cand_ratio0 = is_asym_split ? static_cast<double>(dec.ratio0) : 0.5;
         break;
       }
       if (best_fit_ctx <= 0) continue;
@@ -1402,6 +1390,8 @@ TopologySelection select_optimal_gpu_topology(
         best_link = lk;
         best_eff_p2p = eff_p2p;
         best_eff_nvlink = eff_nvlink;
+        best_pair_asym = cand_asym;
+        best_pair_ratio0 = cand_ratio0;
         best_pair_spare = best_spare;
       }
     }
@@ -1511,6 +1501,8 @@ TopologySelection select_optimal_gpu_topology(
     sel.tp_world = 2;
     sel.tp_p2p = p2p;
     sel.tp_nvlink = nvl;
+    sel.tp2_asym_split = have_valid_pair && best_pair_asym;
+    sel.tp2_rank0_share = have_valid_pair ? best_pair_ratio0 : 0.5;
     sel.link_label = nvl ? "NVLink-P2P" : (p2p ? "PCIe-P2P" : "PCIe-Host-LL8");
     sel.reason = std::format("2x TP=2 ({},{}) via {} (--tensor-split 2-GPU constraint)",
                              ga.device_id, gb.device_id, sel.link_label);
@@ -1571,6 +1563,8 @@ TopologySelection select_optimal_gpu_topology(
     sel.tp_world = 2;
     sel.tp_p2p = best_eff_p2p;
     sel.tp_nvlink = best_eff_nvlink;
+    sel.tp2_asym_split = best_pair_asym;
+    sel.tp2_rank0_share = best_pair_ratio0;
     sel.link_label = best_eff_nvlink
                          ? "NVLink-P2P"
                          : (best_eff_p2p ? "PCIe-P2P" : "PCIe-Host-LL8");
@@ -2113,6 +2107,58 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
     dec.fits_both_gpus = false;
   }
   return dec;
+}
+
+Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
+                                             const HardwareEnvelope& hw0,
+                                             const HardwareEnvelope& hw1,
+                                             const PlanOptions& rank0_opts,
+                                             double ratio0,
+                                             bool asymmetric,
+                                             bool dflash_sharded_tp2) {
+  Tp2RankSplitPlans out{};
+  const double min_bw = std::min(hw0.gddr_bw_gbs, hw1.gddr_bw_gbs);
+  if (!asymmetric || std::abs(ratio0 - 0.5) <= 0.01) {
+    HardwareEnvelope sym = hw0;
+    sym.vram_total_bytes = std::min(hw0.vram_total_bytes, hw1.vram_total_bytes);
+    sym.vram_free_bytes = std::min(hw0.vram_free_bytes, hw1.vram_free_bytes);
+    sym.gddr_bw_gbs = min_bw;
+    PlanOptions po_sym = rank0_opts;
+    po_sym.tp_world = 2;
+    po_sym.tp_rank_share = 0.0;
+    out.rank0 = build_split_plan(model, sym, po_sym);
+    out.rank1 = out.rank0;
+    out.ratio0 = 0.5;
+    out.asymmetric = false;
+    return out;
+  }
+
+  const double r0 = std::clamp(ratio0, 0.10, 0.90);
+  const double r1 = 1.0 - r0;
+  HardwareEnvelope env0 = hw0;
+  HardwareEnvelope env1 = hw1;
+  env0.gddr_bw_gbs = min_bw;
+  env1.gddr_bw_gbs = min_bw;
+
+  PlanOptions po0 = rank0_opts;
+  po0.tp_world = 2;
+  po0.tp_rank_share = r0;
+  out.rank0 = build_split_plan(model, env0, po0);
+
+  PlanOptions po1 = rank0_opts;
+  po1.tp_world = 2;
+  po1.tp_rank_share = r1;
+  po1.drafter_vram_bytes = dflash_sharded_tp2 ? rank0_opts.drafter_vram_bytes : 0ull;
+  po1.drafter_loaded = dflash_sharded_tp2 && (po1.drafter_vram_bytes > 0);
+  po1.mmproj_vram_bytes = 0;
+  po1.mmproj_optional_vram_bytes = 0;
+  po1.mmproj_offload_activation_bytes = 0;
+  po1.mmproj_post_engine_reserve_bytes = 0;
+  po1.tp_keep_full_head_on_rank0 = false;
+  out.rank1 = build_split_plan(model, env1, po1);
+  out.ratio0 = r0;
+  out.asymmetric = true;
+  return out;
 }
 
 }  // namespace axd::plan

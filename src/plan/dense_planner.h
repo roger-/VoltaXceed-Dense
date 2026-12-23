@@ -184,6 +184,8 @@ struct TopologySelection {
   int tp_world = 1;
   bool tp_p2p = false;
   bool tp_nvlink = false;
+  bool tp2_asym_split = false;             // True when TP=2 selected a verified asymmetric ratio via `resolve_tp2_asymmetric_split()`
+  double tp2_rank0_share = 0.5;            // Verified rank-0 weight/KV share (`dec.ratio0`) propagated to final serving plan (P1-2)
   std::string link_label = "single-gpu";   // "NVLink-P2P", "PCIe-P2P", "PCIe-Host-LL8", or "single-gpu"
   std::string reason;
 };
@@ -357,6 +359,25 @@ struct Tp2SplitDecision {
   uint64_t est_gpu1_bytes = 0;  // Estimated GPU1 total VRAM (sharded weights + KV + workspace + extra)
   bool fits_both_gpus = true;
 };
+
+struct Tp2RankSplitPlans {
+  SplitPlan rank0;
+  SplitPlan rank1;
+  double ratio0 = 0.5;
+  bool asymmetric = false;
+};
+
+// Single-source TP=2 per-rank `SplitPlan` builder shared between `select_optimal_gpu_topology()` and
+// final serving/run/chat validation (`axd_main.cpp`), ensuring both stages evaluate the EXACT verified
+// `ratio0` on Rank 0 (with Rank-0 drafter/vision/head reserves) and `1 - ratio0` on Rank 1 (with Rank-1
+// reserves only) rather than recomputing conflicting raw free-VRAM ratios (P1-2).
+Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
+                                             const HardwareEnvelope& hw0,
+                                             const HardwareEnvelope& hw1,
+                                             const PlanOptions& rank0_opts,
+                                             double ratio0,
+                                             bool asymmetric,
+                                             bool dflash_sharded_tp2);
 
 // Single source of truth for heterogeneous TP=2 asymmetric sharding shared by CLI planner and `tp2_engine.cu`.
 // Mirrors VoltaXceed-Dense's exact VTQ/FITQ/Q8_0 alignment, integer GQA sharding, 8-aligned LM head
