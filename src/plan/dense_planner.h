@@ -48,6 +48,7 @@ struct PlanOptions {
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   bool drafter_loaded = false;                         // True when a file drafter (DFlash/Companion) is loaded in VRAM regardless of spec_window_m
+  int dflash_tap_layer_count = 0;                      // Actual DFlash target_layer_ids count (> 0 reserves non-sharded TP=2 Rank-1 base tap buffer)
   uint64_t mmproj_vram_bytes = 0;                      // Mandatory pre-FFN Vision Encoder VRAM reserve
   uint64_t mmproj_optional_vram_bytes = 0;             // Optional Vision Encoder VRAM claimed from spare VRAM AFTER text FFN
   uint64_t mmproj_offload_activation_bytes = 0;        // Extra transient vision activation headroom reserved before FFN when text already offloads
@@ -262,10 +263,26 @@ inline uint64_t compute_tp2_rank0_extra_vram_bytes(uint64_t drafter_vram_bytes,
   return drafter_vram_bytes + std::max(mmproj_mandatory_bytes, mmproj_post_engine_reserve) + lora_vram_bytes;
 }
 
+// Mandatory base-chunk (`prefill_chunk_tokens`, typically 512) DFlash target tap buffer on TP=2 Rank 1
+// when using a NON-SHARDED DFlash drafter (`dflash_tap_layer_count > 0 && !dflash_sharded_tp2`):
+// `estimate_dflash_vram_bytes()` reserves the base tap buffer on Rank 0 (and on Rank 1 when sharded),
+// while `Tp2Impl::configure_target_taps()` allocates `d_tap_bf16` on BOTH ranks unconditionally (R14 P1-2).
+inline uint64_t compute_tp2_rank1_base_tap_vram_bytes(int n_embd,
+                                                      int dflash_tap_layer_count,
+                                                      int prefill_chunk_tokens,
+                                                      bool drafter_enabled,
+                                                      bool dflash_sharded_tp2) noexcept {
+  if (!drafter_enabled || dflash_sharded_tp2 || n_embd <= 0 || dflash_tap_layer_count <= 0) return 0ull;
+  return static_cast<uint64_t>(std::max(1, prefill_chunk_tokens)) *
+         static_cast<uint64_t>(dflash_tap_layer_count) *
+         static_cast<uint64_t>(n_embd) * sizeof(uint16_t);
+}
+
 inline uint64_t compute_tp2_rank1_extra_vram_bytes(uint64_t drafter_vram_bytes,
                                                    bool dflash_sharded_tp2,
-                                                   uint64_t lora_vram_bytes) noexcept {
-  return (dflash_sharded_tp2 ? drafter_vram_bytes : 0ull) + lora_vram_bytes;
+                                                   uint64_t lora_vram_bytes,
+                                                   uint64_t rank1_base_tap_bytes = 0ull) noexcept {
+  return (dflash_sharded_tp2 ? drafter_vram_bytes : rank1_base_tap_bytes) + lora_vram_bytes;
 }
 
 // Single-source TP=2 weight alignment + integer LM-head/attention/KV/FFN split shared identically by

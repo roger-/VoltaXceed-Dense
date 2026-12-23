@@ -2060,8 +2060,8 @@ bool search_tp2_intervals_lm_head_exact(const model::DenseModelSpec& model,
                                         float& out_ratio0,
                                         uint64_t& out_e0,
                                         uint64_t& out_e1) {
-  constexpr int kMinPpm = 100000;
-  constexpr int kMaxPpm = 900000;
+  static constexpr int kMinPpm = 100000;
+  static constexpr int kMaxPpm = 900000;
   auto ppm_to_ratio = [](int ppm) noexcept -> float {
     return canonical_tp2_ratio0(static_cast<double>(std::clamp(ppm, kMinPpm, kMaxPpm)) / 1000000.0);
   };
@@ -2392,12 +2392,18 @@ Tp2RankSplitPlans build_tp2_rank_split_plans(const model::DenseModelSpec& model,
   po0.tp_rank_share = r0;
   out.rank0 = build_split_plan(model, env0, po0);
 
+  const uint64_t exp_df0 =
+      (rank0_opts.spec_window_m > 1 || rank0_opts.drafter_loaded) ? rank0_opts.drafter_vram_bytes : 0ull;
+  const uint64_t r1_base_tap = compute_tp2_rank1_base_tap_vram_bytes(
+      model.n_embd, rank0_opts.dflash_tap_layer_count, rank0_opts.prefill_chunk_tokens,
+      exp_df0 > 0, dflash_sharded_tp2);
+
   PlanOptions po1 = rank0_opts;
   po1.tp_world = 2;
   po1.tp_rank_index = 1;
   po1.tp_rank_share = r1;
-  po1.drafter_vram_bytes = dflash_sharded_tp2 ? rank0_opts.drafter_vram_bytes : 0ull;
-  po1.drafter_loaded = dflash_sharded_tp2 && (po1.drafter_vram_bytes > 0);
+  po1.drafter_vram_bytes = dflash_sharded_tp2 ? exp_df0 : r1_base_tap;
+  po1.drafter_loaded = (po1.drafter_vram_bytes > 0);
   po1.mmproj_vram_bytes = 0;
   po1.mmproj_optional_vram_bytes = 0;
   po1.mmproj_offload_activation_bytes = 0;
@@ -2420,10 +2426,14 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
   const int slots = std::max(1, rank0_opts.max_slots);
   const uint64_t exp_df0 =
       (rank0_opts.spec_window_m > 1 || rank0_opts.drafter_loaded) ? rank0_opts.drafter_vram_bytes : 0ull;
-  const uint64_t exp_df1 = dflash_sharded_tp2 ? exp_df0 : 0ull;
+  const uint64_t r1_base_tap = compute_tp2_rank1_base_tap_vram_bytes(
+      model.n_embd, rank0_opts.dflash_tap_layer_count, rank0_opts.prefill_chunk_tokens,
+      exp_df0 > 0, dflash_sharded_tp2);
+  const uint64_t exp_df1 = dflash_sharded_tp2 ? exp_df0 : r1_base_tap;
   const uint64_t g0_ex = compute_tp2_rank0_extra_vram_bytes(
       exp_df0, rank0_opts.mmproj_vram_bytes, rank0_opts.mmproj_post_engine_reserve_bytes, rank0_opts.lora_vram_bytes);
-  const uint64_t g1_ex = compute_tp2_rank1_extra_vram_bytes(exp_df0, dflash_sharded_tp2, rank0_opts.lora_vram_bytes);
+  const uint64_t g1_ex = compute_tp2_rank1_extra_vram_bytes(
+      exp_df0, dflash_sharded_tp2, rank0_opts.lora_vram_bytes, r1_base_tap);
   // R11 P1-3: Compute PER-RANK effective VRAM margins independently (e.g. RTX 3090 WDDM 832 MiB vs T4 TCC 256 MiB)!
   const int64_t margin0_b = static_cast<int64_t>(compute_effective_vram_margin_bytes(hw0, rank0_opts));
   const int64_t margin1_b = static_cast<int64_t>(compute_effective_vram_margin_bytes(hw1, rank0_opts));

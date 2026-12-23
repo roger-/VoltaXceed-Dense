@@ -7974,9 +7974,9 @@ void test_v020_codex_r12_regressions() {
                    html.find("resolveBidirectionalDeleteTargets") != std::string::npos &&
                    html.find("activeImageReads") != std::string::npos &&
                    html.find("_autoBlankOriginId") != std::string::npos &&
-                   html.find("isUserInitiatedActionAfterTombstone") != std::string::npos &&
+                   html.find("evaluateRequestsAgainstTombstone") != std::string::npos &&
                    html.find("preSendOtherChatIds") == std::string::npos,
-               "[R12 WebUI] HTML embeds vxd_rescue_mirror, resolveBidirectionalDeleteTargets, activeImageReads, _autoBlankOriginId, isUserInitiatedActionAfterTombstone (and removes preSendOtherChatIds)");
+               "[R12 WebUI] HTML embeds vxd_rescue_mirror, resolveBidirectionalDeleteTargets, activeImageReads, _autoBlankOriginId, evaluateRequestsAgainstTombstone (and removes preSendOtherChatIds)");
   }
 
   fs::remove_all(r12_root, ec);
@@ -8148,19 +8148,162 @@ void test_v020_codex_r13_regressions() {
                "[R13 P1-3b] Bindable 2-shard dense model passes pre-commit, ModelFiles::open(), bind_dense_gguf(), and load_vocab_from_gguf()");
   }
 
-  // [R13 WebUI HTML static markers]
+  // [R13 WebUI HTML static markers — updated for R14 unified provenance/rescue engine]
   {
     const std::string& html = axd::server::webui_playground_html();
     AXD_EXPECT(html.find("_autoBlankOriginId") != std::string::npos &&
-                   html.find("shouldDeferOutageTombstone") != std::string::npos &&
-                   html.find("filterRescueMergeCandidates") != std::string::npos &&
-                   html.find("isUserInitiatedActionAfterTombstone") != std::string::npos &&
+                   html.find("outageStateByChatId") != std::string::npos &&
+                   html.find("evaluateRequestsAgainstTombstone") != std::string::npos &&
+                   html.find("filterMessagesForRescue") != std::string::npos &&
                    html.find("isRegenerate") != std::string::npos,
-               "[R13 WebUI] HTML embeds _autoBlankOriginId, shouldDeferOutageTombstone, filterRescueMergeCandidates, isUserInitiatedActionAfterTombstone, and isRegenerate");
+               "[R13 WebUI] HTML embeds _autoBlankOriginId, outageStateByChatId, evaluateRequestsAgainstTombstone, filterMessagesForRescue, and isRegenerate");
   }
 
   fs::remove_all(r13_root, ec);
   std::printf(" [PASS] v0.2.0 Codex R13 Regressions (P1-1, P1-2, P1-3 + WebUI markers verified)\n");
+}
+
+void test_v020_codex_r14_regressions() {
+  const auto q32 = axd::model::make_preset_spec("qwen3-32b");
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+
+  // [R14 P1-2a] Non-sharded 8-tap DFlash Rank 1 mandatory base 512-tok tap buffer (`512 * 8 * 5120 * 2 = 40 MiB`):
+  // On Qwen3-32B 2xV100-16GB ctx=8192 max_slots=3 kv=f16 drafter=512 MiB:
+  //   - `24.5,75.5` has only ~28.48 MiB Rank 1 spare BEFORE the 40 MiB base tap buffer -> MUST FAIL (`fits_both_gpus == false`)!
+  //   - `25,75` and `auto` MUST PASS with exact `40 MiB` reserved in `plans.rank1.drafter_vram_bytes` AND matching
+  //     `resolve_tp2_asymmetric_split(..., g1_ex)` byte-for-byte!
+  {
+    const uint64_t r1_tap_unsharded = axd::plan::compute_tp2_rank1_base_tap_vram_bytes(
+        q32.n_embd, 8, 512, /*drafter_enabled=*/true, /*dflash_sharded_tp2=*/false);
+    const uint64_t r1_tap_sharded = axd::plan::compute_tp2_rank1_base_tap_vram_bytes(
+        q32.n_embd, 8, 512, /*drafter_enabled=*/true, /*dflash_sharded_tp2=*/true);
+    AXD_EXPECT(r1_tap_unsharded == (512ull * 8ull * 5120ull * 2ull) && r1_tap_sharded == 0ull,
+               "[R14 P1-2a0] Non-sharded 8-tap Rank 1 base tap reserve is exactly 40 MiB (0 when sharded)");
+
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = 512ull * 1024 * 1024;
+    po.dflash_tap_layer_count = 8;
+    po.tp_world = 2;
+
+    const auto vs_bad = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {24.5f, 75.5f}, /*dflash_sharded=*/false);
+    const auto vs_ok = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {25.0f, 75.0f}, /*dflash_sharded=*/false);
+    const auto vs_auto = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {}, /*dflash_sharded=*/false);
+    const uint64_t m_v100 = axd::plan::compute_effective_vram_margin_bytes(v100, po);
+    const uint64_t g1_ex = axd::plan::compute_tp2_rank1_extra_vram_bytes(
+        po.drafter_vram_bytes, /*dflash_sharded=*/false, 0ull, r1_tap_unsharded);
+    const auto eng_bad = axd::plan::resolve_tp2_asymmetric_split(
+        q32, po.max_context, 0, po.max_slots, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        v100.vram_free_bytes, v100.gddr_bw_gbs, {24.5f, 75.5f}, po.drafter_vram_bytes, g1_ex,
+        0, false, static_cast<int64_t>(m_v100), static_cast<int64_t>(m_v100), po.prefill_chunk_tokens, po.spec_window_m);
+    const auto eng_ok = axd::plan::resolve_tp2_asymmetric_split(
+        q32, po.max_context, 0, po.max_slots, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        v100.vram_free_bytes, v100.gddr_bw_gbs, {25.0f, 75.0f}, po.drafter_vram_bytes, g1_ex,
+        0, false, static_cast<int64_t>(m_v100), static_cast<int64_t>(m_v100), po.prefill_chunk_tokens, po.spec_window_m);
+
+    AXD_EXPECT(!vs_bad.decision.fits_both_gpus && !vs_bad.has_plans && !eng_bad.fits_both_gpus,
+               "[R14 P1-2a1] Non-sharded 8-tap Qwen3-32B 24.5,75.5 MUST be rejected by BOTH planner & engine due to Rank 1 40 MiB base tap");
+    AXD_EXPECT(vs_ok.decision.fits_both_gpus && vs_ok.has_plans && eng_ok.fits_both_gpus &&
+                   vs_ok.plans.rank1.drafter_vram_bytes == r1_tap_unsharded &&
+                   vs_ok.plans.rank1.total_vram_used_bytes == eng_ok.est_gpu1_bytes,
+               "[R14 P1-2a2] Non-sharded 8-tap Qwen3-32B 25,75 succeeds with exact 40 MiB Rank 1 tap reserve & planner/engine byte parity");
+    AXD_EXPECT(vs_auto.decision.fits_both_gpus && vs_auto.has_plans &&
+                   vs_auto.plans.rank1.drafter_vram_bytes == r1_tap_unsharded,
+               "[R14 P1-2a3] Non-sharded 8-tap Qwen3-32B --tensor-split auto succeeds with 40 MiB Rank 1 tap reserve");
+  }
+
+  // [R14 P1-2b] `select_optimal_gpu_topology()` respects `dflash_tap_layer_count` BEFORE picking GPU candidates:
+  // Given 2xV100-16GB (NVLink!) + 1xV100-32GB (PCIe) with explicit `--tensor-split 24.5,75.5` and 8-tap non-sharded DFlash,
+  // over-budget 16GB+16GB NVLink is rejected in favor of fitting 16GB+32GB (with 32GB on Rank 1)!
+  {
+    const auto v100_32 = axd::plan::make_preset_card("v100-32g");
+    axd::plan::GpuCandidate g0{0, v100.gpu_name, 7, 0, 80, v100.vram_total_bytes, v100.vram_free_bytes, v100.gddr_bw_gbs, false};
+    axd::plan::GpuCandidate g1{1, v100.gpu_name, 7, 0, 80, v100.vram_total_bytes, v100.vram_free_bytes, v100.gddr_bw_gbs, false};
+    axd::plan::GpuCandidate g2{2, v100_32.gpu_name, 7, 0, 80, v100_32.vram_total_bytes, v100_32.vram_free_bytes, v100_32.gddr_bw_gbs, false};
+    axd::plan::GpuPairLink nv01{0, 1, true, true, true, 4, 100.0, vx::probe::PairTopo::NvLink};
+    axd::plan::GpuPairLink pc02{0, 2, true, false, false, 0, 12.0, vx::probe::PairTopo::Pix};
+    axd::plan::GpuPairLink pc12{1, 2, true, false, false, 0, 12.0, vx::probe::PairTopo::Pix};
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.dflash_tap_layer_count = 8;
+    const uint64_t df_512 = 512ull * 1024 * 1024;
+    const auto sel = axd::plan::select_optimal_gpu_topology(
+        q32, {g0, g1, g2}, {nv01, pc02, pc12}, po,
+        /*drafter_vram_tp1=*/df_512, /*drafter_vram_tp2=*/df_512,
+        /*allow_tp2=*/true, /*lora_vram_tp2=*/0, axd::plan::DrafterTopologyKind::DFlashTp1,
+        /*tp_link_force_p2p=*/false, /*drafter_vram_tp4=*/df_512, /*lora_vram_tp4=*/0,
+        /*required_tp_world=*/2, /*tensor_split=*/{24.5f, 75.5f});
+    AXD_EXPECT(sel.devices.size() == 2 && sel.devices[1] == 2,
+               "[R14 P1-2b] Topology selection rejects 16G+16G NVLink that overflows Rank 1 base 40 MiB tap and selects 32GB on Rank 1");
+  }
+
+  // [R14 P1-2c] Prefill batch promotion with `dflash_tap_layer_count = 8` deducts ONLY incremental `(cand - 512) * tap_bpt`
+  // (zero double-counting of base 40 MiB tap already inside `planned_used_bytes`!), while still blocking OOM 4096 promotion!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 2;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = 512ull * 1024 * 1024;
+    po.dflash_tap_layer_count = 8;
+    po.tp_world = 2;
+    const auto vs = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {25.0f, 75.0f}, /*dflash_sharded=*/false);
+    const uint64_t margin_v100 = axd::plan::compute_effective_vram_margin_bytes(v100, po);
+    const uint64_t tap_bpt = axd::plan::compute_tp2_tap_bytes_per_tok(q32.n_embd, 8, /*drafter_enabled=*/true);
+    const auto hs = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(vs.decision.ratio0));
+    auto make_rank_in = [&](const axd::plan::SplitPlan& sp, int mq, int mkv, int mff) {
+      axd::plan::Tp2PrefillBatchRankInputs in{};
+      in.planned_usable_bytes = sp.usable_vram_budget;
+      in.planned_used_bytes = sp.total_vram_used_bytes;  // Rank 1 ALREADY includes 40 MiB base tap!
+      in.live_free_bytes = v100.vram_free_bytes;
+      in.margin_bytes = margin_v100;
+      const int mk = std::max({q32.n_embd, mq, mff});
+      const uint64_t mnb128 = static_cast<uint64_t>((mk + 127) / 128);
+      in.act_bytes_per_tok =
+          4ull * static_cast<uint64_t>(q32.n_embd) * sizeof(float) +
+          2ull * static_cast<uint64_t>(mq) * sizeof(float) +
+          2ull * static_cast<uint64_t>(mkv) * sizeof(float) +
+          2ull * static_cast<uint64_t>(mff) * sizeof(float) +
+          2ull * sizeof(int32_t) +
+          mnb128 * 128ull * sizeof(uint16_t);
+      in.extra_wmma_unpack_bytes = static_cast<uint64_t>(mff) * static_cast<uint64_t>(q32.n_embd) * sizeof(uint16_t);
+      in.tap_bytes_per_tok = tap_bpt;
+      in.extra_post_reserve_bytes = 0ull;  // Zero double-counting when `dflash_tap_layer_count > 0`!
+      return in;
+    };
+    const auto r0_in = make_rank_in(vs.plans.rank0, hs.h0 * q32.layers[0].head_dim, hs.kv0 * q32.layers[0].head_dim, hs.ff0);
+    const auto r1_in = make_rank_in(vs.plans.rank1, hs.h1 * q32.layers[0].head_dim, hs.kv1 * q32.layers[0].head_dim, hs.ff1);
+    const int safe_batch = axd::plan::select_tp2_prefill_max_batch(512, 4096, 8192, r0_in, r1_in);
+    AXD_EXPECT(vs.decision.fits_both_gpus && safe_batch == 2048,
+               "[R14 P1-2c] Non-double-counted Rank 1 tap promotion blocks OOM 4096 and promotes cleanly to 2048");
+  }
+
+  // [R14 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("outageStateByChatId") != std::string::npos &&
+                   html.find("idbBaselineByChatId") != std::string::npos &&
+                   html.find("evaluateRequestsAgainstTombstone") != std::string::npos &&
+                   html.find("filterMessagesForRescue") != std::string::npos &&
+                   html.find("readRescueMirrorEntries") != std::string::npos &&
+                   html.find("upsertReqMetaList") != std::string::npos,
+               "[R14 WebUI] HTML embeds unified immutable per-request provenance and rescue-eligibility engine");
+  }
+
+  std::printf(" [PASS] v0.2.0 Codex R14 Regressions (P1-1 Clang static constexpr, P1-2 Rank-1 base tap reserve + topology + zero double-count, WebUI unified engine)\n");
 }
 
 }  // namespace
@@ -8196,6 +8339,7 @@ int main() {
     test_v020_codex_r11_regressions();
     test_v020_codex_r12_regressions();
     test_v020_codex_r13_regressions();
+    test_v020_codex_r14_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

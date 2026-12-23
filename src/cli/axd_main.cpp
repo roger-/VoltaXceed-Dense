@@ -272,6 +272,7 @@ struct PreparedCompanionDrafter {
   bool use_dflash = false;
   bool dflash_tp2_active = false;
   int dflash_tp_world = 1;
+  int dflash_tap_layers = 0;
   uint64_t drafter_vram_reserve = 0;
   uint64_t dflash_base_vram_bytes = 0;
   uint64_t dflash_kv_per_slot_bytes = 0;
@@ -292,6 +293,9 @@ PreparedCompanionDrafter prepare_companion_drafter(const std::string& drafter_ar
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
   if (axd::spec::is_dflash_gguf(*out.draft_mf)) {
     out.use_dflash = true;
+    if (const auto* tids = out.draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+      out.dflash_tap_layers = static_cast<int>(tids->ints.size());
+    }
     const int w = static_cast<int>(devices.size());
     const bool can_sh = axd::spec::should_shard_dflash_tp(*out.draft_mf, w, tp_p2p_active);
     out.dflash_tp2_active = can_sh;
@@ -523,7 +527,8 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   }
 
   // Estimate companion drafter VRAM for TP=1 / TP=2 / TP=4 without loading weights into GPU yet
-  // (using the exact same single-source reservation, explicit DFlash slot count & sharding rules as `prepare_companion_drafter()`):
+  // (using the exact same single-source reservation, explicit DFlash slot count, tap count & sharding rules as `prepare_companion_drafter()`):
+  axd::plan::PlanOptions topo_base_opts = base_opts;
   uint64_t df_vram_tp1 = 0, df_vram_tp2 = 0, df_vram_tp4 = 0;
   auto drafter_kind = axd::plan::DrafterTopologyKind::None;
   const int eff_df_slots = std::clamp(req_dflash_slots, 1, 16);
@@ -533,6 +538,9 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
       auto dmf = std::make_shared<vx::gguf::ModelFiles>(
           vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
       if (axd::spec::is_dflash_gguf(*dmf)) {
+        if (const auto* tids = dmf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+          topo_base_opts.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+        }
         const bool can_sh2 = axd::spec::should_shard_dflash_tp(*dmf, 2, /*tp_p2p_active=*/true);
         const bool can_sh4 = axd::spec::should_shard_dflash_tp(*dmf, 4, /*tp_p2p_active=*/true);
         df_vram_tp1 = axd::spec::estimate_dflash_vram_bytes(*dmf, max_ctx, 1, eff_df_slots);
@@ -561,7 +569,7 @@ ResolvedGpuTopology resolve_gpu_topology_for_model(const std::vector<int>& req_d
   const int required_tp_world = tensor_split.empty() ? 0 : static_cast<int>(tensor_split.size());
   while (true) {
     out.sel = axd::plan::select_optimal_gpu_topology(
-        mspec, topo_cands, pair_links, base_opts, df_vram_tp1, df_vram_tp2,
+        mspec, topo_cands, pair_links, topo_base_opts, df_vram_tp1, df_vram_tp2,
         /*allow_tp2=*/true, lora_vram_tp2, drafter_kind, tp_link_force_p2p, df_vram_tp4, lora_vram_tp4,
         required_tp_world, tensor_split, auto_ctx, min_required_ctx, drafter_vram_for_ctx_tp);
     out.devices = out.sel.devices;
@@ -670,9 +678,14 @@ axd::plan::SplitPlan build_and_validate_final_split_plan(const ResolvedGpuTopolo
   if (gtopo.devices.size() == 2 && gtopo.devices[0] != gtopo.devices[1]) {
     const auto& plans = tp2_vs.plans;
     validate_final_split_plan_or_fail(mspec, plans.rank0, popts, cmd_label);
+    const uint64_t exp_df0 =
+        (popts.spec_window_m > 1 || popts.drafter_loaded) ? popts.drafter_vram_bytes : 0ull;
+    const uint64_t r1_base_tap = axd::plan::compute_tp2_rank1_base_tap_vram_bytes(
+        mspec.n_embd, popts.dflash_tap_layer_count, popts.prefill_chunk_tokens,
+        exp_df0 > 0, dflash_tp2_active);
     axd::plan::PlanOptions po1 = popts;
-    po1.drafter_vram_bytes = dflash_tp2_active ? popts.drafter_vram_bytes : 0ull;
-    po1.drafter_loaded = dflash_tp2_active && (po1.drafter_vram_bytes > 0);
+    po1.drafter_vram_bytes = dflash_tp2_active ? exp_df0 : r1_base_tap;
+    po1.drafter_loaded = (po1.drafter_vram_bytes > 0);
     po1.mmproj_vram_bytes = 0;
     po1.mmproj_optional_vram_bytes = 0;
     po1.mmproj_offload_activation_bytes = 0;
@@ -980,7 +993,7 @@ int cmd_plan(int argc, char** argv) {
           "Usage: vxd plan [<model.gguf|dir>] [--model <path>] [--preset <slug>]\n"
           "                [--card live|v100-16g|v100-32g|t4-16g|all-volta|all-sm86|rtx3060-12g|rtx3090-24g]\n"
           "                [--ctx auto|32768] [--tp 1|2] [--tensor-split auto|75,25] [--max-slots 1..32]\n"
-          "                [--kv-pool-tokens <N>] [--spec-m 16] [--drafter-mib 1380] [--no-drafter]\n"
+          "                [--kv-pool-tokens <N>] [--spec-m 16] [--drafter-mib 1380] [--dflash-taps <N>] [--no-drafter]\n"
           "                [--mmproj <vision.gguf>] [--no-vision] [--vram-margin-mb 832] [--kv-q8|--kv-q4|--kv-f16]\n");
       return 0;
     }
@@ -997,8 +1010,11 @@ int cmd_plan(int argc, char** argv) {
       popts.spec_window_m = axd::cli::parse_int_flag(next(), "--spec-m", 1, 32);
     } else if (a == "--drafter-mib") {
       popts.drafter_vram_bytes = axd::cli::parse_u64_flag(next(), "--drafter-mib", 0, 1048576) * 1024ull * 1024ull;
+    } else if (a == "--dflash-taps") {
+      popts.dflash_tap_layer_count = axd::cli::parse_int_flag(next(), "--dflash-taps", 0, 64);
     } else if (a == "--no-drafter") {
       popts.drafter_vram_bytes = 0;
+      popts.dflash_tap_layer_count = 0;
     } else if (a == "--vram-margin-mb") {
       const int64_t mb = vx::cli::parse_strict_i64(next(), "--vram-margin-mb");
       if (mb < 0) vx::fail("vxd plan: --vram-margin-mb must be >= 0");
@@ -1033,7 +1049,7 @@ int cmd_plan(int argc, char** argv) {
     else {
       static const std::vector<std::string_view> kPlanFlags = {
           "--model", "--preset", "--card", "--attn-type", "--ffn-type", "--local-ffn-type",
-          "--global-ffn-type", "--head-type", "--ctx", "--spec-m", "--drafter-mib", "--no-drafter",
+          "--global-ffn-type", "--head-type", "--ctx", "--spec-m", "--drafter-mib", "--dflash-taps", "--no-drafter",
           "--vram-margin-mb", "--mmproj", "--no-vision", "--vision-mode", "--vision-vram-layers",
           "--geglu-skip", "--kv-q8", "--kv-q4", "--kv-f16", "--max-slots", "--kv-pool-tokens",
           "--tp", "--tensor-split", "--gpu-share", "--no-dma", "--no-cpu", "--help"};
@@ -1052,6 +1068,15 @@ int cmd_plan(int argc, char** argv) {
       model_path = vx::platform::path_to_utf8(db.main_path);
       if (mmproj_path.empty() && !no_vision && !db.mmproj_path.empty()) {
         mmproj_path = vx::platform::path_to_utf8(db.mmproj_path);
+      }
+      if (popts.dflash_tap_layer_count == 0 && popts.drafter_vram_bytes > 0 && !db.drafter_path.empty()) {
+        try {
+          auto dmf = vx::gguf::ModelFiles::open(db.drafter_path);
+          if (const auto* tids = dmf.kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+            popts.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+          }
+        } catch (...) {
+        }
       }
     }
     auto mf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path));
@@ -2195,6 +2220,7 @@ int cmd_run(int argc, char** argv) {
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.drafter_loaded = use_companion;
+  popts.dflash_tap_layer_count = comp.dflash_tap_layers;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.tp_rank_share = gtopo.tp_rank_share;
@@ -2309,15 +2335,14 @@ int cmd_run(int argc, char** argv) {
         }
       }
       ecfg.tp2_dflash_sharded = dflash_tp2_active;
+      const uint64_t r1_base_tap_run = axd::plan::compute_tp2_rank1_base_tap_vram_bytes(
+          bound.spec.n_embd, comp.dflash_tap_layers, popts.prefill_chunk_tokens,
+          drafter_vram_reserve > 0, dflash_tp2_active);
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-          drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
+          drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes, r1_base_tap_run);
       ecfg.tp2_rank1_extra_vram_explicit = true;
     }
-    if (use_dflash && draft_mf) {
-      if (const auto* tids = draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
-        ecfg.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
-      }
-    }
+    ecfg.dflash_tap_layer_count = comp.dflash_tap_layers;
   }
   ecfg.max_context = max_ctx;
   ecfg.max_slots = eff_slots;
@@ -3184,6 +3209,7 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.drafter_loaded = use_companion;
+  popts.dflash_tap_layer_count = comp.dflash_tap_layers;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.tp_rank_share = gtopo.tp_rank_share;
@@ -3298,15 +3324,14 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
         }
       }
       ecfg.tp2_dflash_sharded = dflash_tp2_active;
+      const uint64_t r1_base_tap_srv = axd::plan::compute_tp2_rank1_base_tap_vram_bytes(
+          bound.spec.n_embd, comp.dflash_tap_layers, popts.prefill_chunk_tokens,
+          drafter_vram_reserve > 0, dflash_tp2_active);
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-          drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
+          drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes, r1_base_tap_srv);
       ecfg.tp2_rank1_extra_vram_explicit = true;
     }
-    if (use_dflash && draft_mf) {
-      if (const auto* tids = draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
-        ecfg.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
-      }
-    }
+    ecfg.dflash_tap_layer_count = comp.dflash_tap_layers;
   }
   ecfg.max_context = max_ctx;
   ecfg.max_slots = eff_slots;
@@ -3941,6 +3966,7 @@ int cmd_chat(int argc, char** argv) {
   axd::plan::PlanOptions popts = base_popts;
   popts.drafter_vram_bytes = comp.drafter_vram_reserve;
   popts.drafter_loaded = (comp.draft_mf != nullptr);
+  popts.dflash_tap_layer_count = comp.dflash_tap_layers;
   popts.tp_world = static_cast<int>(devices.size());
   popts.tp_nvlink = tp_nvlink;
   popts.tp_rank_share = gtopo.tp_rank_share;
@@ -4009,15 +4035,14 @@ int cmd_chat(int argc, char** argv) {
         }
       }
       ecfg.tp2_dflash_sharded = comp.dflash_tp2_active;
+      const uint64_t r1_base_tap_chat = axd::plan::compute_tp2_rank1_base_tap_vram_bytes(
+          bound.spec.n_embd, comp.dflash_tap_layers, popts.prefill_chunk_tokens,
+          popts.drafter_vram_bytes > 0, comp.dflash_tp2_active);
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
-          popts.drafter_vram_bytes, comp.dflash_tp2_active, popts.lora_vram_bytes);
+          popts.drafter_vram_bytes, comp.dflash_tp2_active, popts.lora_vram_bytes, r1_base_tap_chat);
       ecfg.tp2_rank1_extra_vram_explicit = true;
     }
-    if (comp.use_dflash && comp.draft_mf) {
-      if (const auto* tids = comp.draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
-        ecfg.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
-      }
-    }
+    ecfg.dflash_tap_layer_count = comp.dflash_tap_layers;
   }
   ecfg.max_context = max_ctx;
   ecfg.max_slots = 1;

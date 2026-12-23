@@ -1104,10 +1104,14 @@ struct HybridDenseEngine::Tp2Impl::State {
         cfg.lora_stack ? cfg.lora_stack->estimate_vram_bytes(world, 512, &spec) : 0ull;
     const uint64_t gpu0_extra_res = plan::compute_tp2_rank0_extra_vram_bytes(
         plan.drafter_vram_bytes, plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine, lora_res);
+    const uint64_t r1_base_tap = plan::compute_tp2_rank1_base_tap_vram_bytes(
+        spec.n_embd, cfg.dflash_tap_layer_count, plan.opts.prefill_chunk_tokens,
+        plan.drafter_vram_bytes > 0, cfg.tp2_dflash_sharded);
     const uint64_t gpu1_extra_res =
         cfg.tp2_rank1_extra_vram_explicit
-            ? cfg.tp2_rank1_extra_vram_bytes
-            : plan::compute_tp2_rank1_extra_vram_bytes(plan.drafter_vram_bytes, cfg.tp2_dflash_sharded, lora_res);
+            ? std::max(cfg.tp2_rank1_extra_vram_bytes, r1_base_tap + lora_res)
+            : plan::compute_tp2_rank1_extra_vram_bytes(
+                  plan.drafter_vram_bytes, cfg.tp2_dflash_sharded, lora_res, r1_base_tap);
     const int64_t margin0_b =
         static_cast<int64_t>(plan::compute_effective_vram_margin_bytes(plan.hw, plan.opts));
     const int64_t margin1_b =
@@ -1422,12 +1426,17 @@ struct HybridDenseEngine::Tp2Impl::State {
         r1_in.planned_usable_bytes = cfg.tp2_rank1_usable_vram_budget;
         r1_in.planned_used_bytes =
             (cfg.tp2_rank1_total_vram_used_bytes > 0)
-                ? cfg.tp2_rank1_total_vram_used_bytes
+                ? std::max(cfg.tp2_rank1_total_vram_used_bytes, tp2_dec_est_gpu1_bytes)
                 : ((tp2_dec_est_gpu1_bytes > 0) ? tp2_dec_est_gpu1_bytes : plan.total_vram_used_bytes);
         r1_in.live_free_bytes = static_cast<uint64_t>(live_free_r[1]);
         r1_in.margin_bytes = static_cast<uint64_t>(std::max<int64_t>(0, eff_margin1_b));
+        // R14 P1-2: When `cfg.dflash_tap_layer_count > 0` (real DFlash), the base `kPrefillChunkSize`
+        // tap buffer is ALREADY included in Rank 1's mandatory `planned_used_bytes` / `gpu1_extra_res`;
+        // deduct ONLY the incremental `(cand - base_chunk) * tap_bytes_per_tok` during promotion (zero double-counting!).
+        const bool r1_base_tap_already_reserved =
+            cfg.tp2_dflash_sharded || (cfg.dflash_tap_layer_count > 0);
         r1_in.extra_post_reserve_bytes =
-            cfg.tp2_dflash_sharded ? 0ull : (static_cast<uint64_t>(kPrefillChunkSize) * tap_bytes_per_tok);
+            r1_base_tap_already_reserved ? 0ull : (static_cast<uint64_t>(kPrefillChunkSize) * tap_bytes_per_tok);
         r1_in.tap_bytes_per_tok = tap_bytes_per_tok;
         build_rank_act_bytes(1, wmma_r[1], r1_in.act_bytes_per_tok, r1_in.extra_wmma_unpack_bytes);
 
