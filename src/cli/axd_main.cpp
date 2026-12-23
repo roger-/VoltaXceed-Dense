@@ -2313,6 +2313,11 @@ int cmd_run(int argc, char** argv) {
           drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
       ecfg.tp2_rank1_extra_vram_explicit = true;
     }
+    if (use_dflash && draft_mf) {
+      if (const auto* tids = draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+        ecfg.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+      }
+    }
   }
   ecfg.max_context = max_ctx;
   ecfg.max_slots = eff_slots;
@@ -3297,6 +3302,11 @@ axd::server::LoadedModelRuntime load_owned_server_bundle(
           drafter_vram_reserve, dflash_tp2_active, popts.lora_vram_bytes);
       ecfg.tp2_rank1_extra_vram_explicit = true;
     }
+    if (use_dflash && draft_mf) {
+      if (const auto* tids = draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+        ecfg.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+      }
+    }
   }
   ecfg.max_context = max_ctx;
   ecfg.max_slots = eff_slots;
@@ -4002,6 +4012,11 @@ int cmd_chat(int argc, char** argv) {
       ecfg.tp2_rank1_extra_vram_bytes = axd::plan::compute_tp2_rank1_extra_vram_bytes(
           popts.drafter_vram_bytes, comp.dflash_tp2_active, popts.lora_vram_bytes);
       ecfg.tp2_rank1_extra_vram_explicit = true;
+    }
+    if (comp.use_dflash && comp.draft_mf) {
+      if (const auto* tids = comp.draft_mf->kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+        ecfg.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+      }
     }
   }
   ecfg.max_context = max_ctx;

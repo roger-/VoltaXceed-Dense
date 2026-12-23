@@ -1327,6 +1327,10 @@ struct HybridDenseEngine::Tp2Impl::State {
       }
     }
     max_batch = std::min(kPrefillChunkSize, max_batch_cap);
+    // R13 P1-2: `configure_target_taps()` allocates `d_tap_bf16` on ALL ranks via `run_both()` regardless of
+    // `tp2_dflash_sharded`, so BOTH Rank 0 and Rank 1 MUST account for `tap_bytes_per_tok`!
+    const uint64_t tap_bytes_per_tok =
+        plan::compute_tp2_tap_bytes_per_tok(spec.n_embd, cfg.dflash_tap_layer_count, plan.drafter_vram_bytes > 0);
     {
       const uint64_t extra_post_reserve0 =
           (cfg.reserved_vram_after_engine > plan.mmproj_vram_bytes)
@@ -1386,8 +1390,6 @@ struct HybridDenseEngine::Tp2Impl::State {
         out_wmma_unpack =
             wmma_r ? (static_cast<uint64_t>(mff) * static_cast<uint64_t>(spec.n_embd) * sizeof(__half)) : 0ull;
       };
-      const uint64_t tap_bytes_per_tok =
-          (plan.drafter_vram_bytes > 0) ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t)) : 0ull;
       // `OPT-7` Tp2DeviceArena eliminates per-layer 2 MiB VMM rounding; 256 MiB cushion preserves full 4096 promotion.
       constexpr uint64_t kPromoteSafetyCushion = 256ull * 1024 * 1024;
 
@@ -1403,9 +1405,9 @@ struct HybridDenseEngine::Tp2Impl::State {
         }
         AXD_TP2_CK(cudaSetDevice(rk[0].dev));
 
-        // R12 P1-3: Evaluate Rank 0 AND Rank 1 INDEPENDENTLY using each rank's OWN verified VRAM budget,
-        // planned usage, live free VRAM, per-rank margin, activation width, and SWA expansion so an
-        // asymmetric split (e.g. `24.5:75.5` where Rank 1 only has 28 MiB spare) NEVER expands into OOM!
+        // R12 P1-3 + R13 P1-2: Evaluate Rank 0 AND Rank 1 INDEPENDENTLY using each rank's OWN verified VRAM budget,
+        // planned usage, live free VRAM, per-rank margin, activation width, SWA expansion, AND actual `d_tap_bf16`
+        // allocation on BOTH ranks (including base `kPrefillChunkSize` tap reserve on Rank 1 when non-sharded)!
         plan::Tp2PrefillBatchRankInputs r0_in{};
         r0_in.planned_usable_bytes = plan.usable_vram_budget;
         r0_in.planned_used_bytes =
@@ -1424,8 +1426,9 @@ struct HybridDenseEngine::Tp2Impl::State {
                 : ((tp2_dec_est_gpu1_bytes > 0) ? tp2_dec_est_gpu1_bytes : plan.total_vram_used_bytes);
         r1_in.live_free_bytes = static_cast<uint64_t>(live_free_r[1]);
         r1_in.margin_bytes = static_cast<uint64_t>(std::max<int64_t>(0, eff_margin1_b));
-        r1_in.extra_post_reserve_bytes = 0ull;
-        r1_in.tap_bytes_per_tok = cfg.tp2_dflash_sharded ? tap_bytes_per_tok : 0ull;
+        r1_in.extra_post_reserve_bytes =
+            cfg.tp2_dflash_sharded ? 0ull : (static_cast<uint64_t>(kPrefillChunkSize) * tap_bytes_per_tok);
+        r1_in.tap_bytes_per_tok = tap_bytes_per_tok;
         build_rank_act_bytes(1, wmma_r[1], r1_in.act_bytes_per_tok, r1_in.extra_wmma_unpack_bytes);
 
         if (rk[0].dev == rk[1].dev) {
@@ -2034,9 +2037,10 @@ struct HybridDenseEngine::Tp2Impl::State {
         if (rs.max_ff_local > 0) {
           size_t free_b = 0, total_b = 0;
           if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t rank_tap_total = static_cast<uint64_t>(max_batch) * tap_bytes_per_tok;
             const uint64_t post_init_reserve =
-                (r == 0) ? (plan.drafter_vram_bytes + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine))
-                         : (cfg.tp2_dflash_sharded ? plan.drafter_vram_bytes : 0ull);
+                (r == 0) ? (plan.drafter_vram_bytes + rank_tap_total + std::max(plan.mmproj_vram_bytes, cfg.reserved_vram_after_engine))
+                         : ((cfg.tp2_dflash_sharded ? plan.drafter_vram_bytes : 0ull) + rank_tap_total);
             const uint64_t avail_after = (static_cast<uint64_t>(free_b) > post_init_reserve)
                                              ? (static_cast<uint64_t>(free_b) - post_init_reserve)
                                              : 0ull;

@@ -18,6 +18,7 @@
 
 #include "core/error.h"
 #include "gguf/gguf.h"
+#include "model/dense_model.h"
 #include "platform/platform.h"
 #include "server/openai_server.h"
 #include "tokenizer/tokenizer.h"
@@ -2296,6 +2297,15 @@ DiscoveredBundle discover_model_bundle_from_staged_map(
         }
       } catch (const std::exception& ex) {
         vx::fail("vxd pull: model '{}' lacks an embedded GGUF tokenizer required by VoltaXceed-Dense runtime ({})",
+                 vx::platform::path_to_utf8(e.path.filename()), ex.what());
+      }
+      // R13 P1-3: Bind every `MainModel` through `axd::model::bind_dense_gguf(mf)` BEFORE commit so a
+      // `@v2` bundle missing required weights (`token_embd.weight`, `output_norm.weight`, or layer tensors)
+      // is rejected cleanly and NEVER overwrites a working `@v1` cache!
+      try {
+        (void)axd::model::bind_dense_gguf(mf);
+      } catch (const std::exception& ex) {
+        vx::fail("vxd pull: model '{}' failed dense GGUF binding validation before commit ({})",
                  vx::platform::path_to_utf8(e.path.filename()), ex.what());
       }
     }

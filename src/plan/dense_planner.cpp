@@ -2046,11 +2046,13 @@ std::vector<float> enumerate_exhaustive_tp2_candidate_ratios(const model::DenseM
   return filtered;
 }
 
-// Phase-2 exact LM-head monotonicity search over all `(lo, hi)` transition intervals ordered by distance from
-// `target_r`: because `(kv0, h0, blk0)` are strictly constant on `(lo, hi)` while `v0` is monotonic, checking
-// endpoints `(lo + eps, hi - eps)` + 16-step binary search is 100% mathematically complete across `[0.10, 0.90]`!
+// Phase-2 exact integer-ppm (`1e-6`, matching `canonical_tp2_ratio0()`) LM-head monotonicity search over all
+// `(lo, hi)` transition intervals ordered by distance from `target_r`: tests exact integer boundary ppm values
+// (`floor(lo*1e6)..ceil(hi*1e6)` with ZERO fixed `1e-5` exclusion gap!) and runs exact integer binary search
+// across every constant-`(kv0, h0, blk0)` interior plateau -> 100% mathematically complete over `[100000..900000]` ppm (R13 P1-1)!
 template <typename EvalPairFn>
-bool search_tp2_intervals_lm_head_exact(const std::vector<double>& uniq_bounds,
+bool search_tp2_intervals_lm_head_exact(const model::DenseModelSpec& model,
+                                        const std::vector<double>& uniq_bounds,
                                         double target_r,
                                         uint64_t usable0,
                                         uint64_t usable1,
@@ -2058,6 +2060,51 @@ bool search_tp2_intervals_lm_head_exact(const std::vector<double>& uniq_bounds,
                                         float& out_ratio0,
                                         uint64_t& out_e0,
                                         uint64_t& out_e1) {
+  constexpr int kMinPpm = 100000;
+  constexpr int kMaxPpm = 900000;
+  auto ppm_to_ratio = [](int ppm) noexcept -> float {
+    return canonical_tp2_ratio0(static_cast<double>(std::clamp(ppm, kMinPpm, kMaxPpm)) / 1000000.0);
+  };
+
+  std::vector<int> repr_layers;
+  for (int l = 0; l < model.n_layer; ++l) {
+    const auto& ls = model.layers[static_cast<size_t>(l)];
+    bool dup_shape = false;
+    for (int rl : repr_layers) {
+      const auto& rs = model.layers[static_cast<size_t>(rl)];
+      if (rs.n_head == ls.n_head && rs.n_head_kv == ls.n_head_kv && rs.head_dim == ls.head_dim &&
+          rs.n_ff == ls.n_ff && rs.layer_attn_type == ls.layer_attn_type && rs.layer_ffn_type == ls.layer_ffn_type) {
+        dup_shape = true;
+        break;
+      }
+    }
+    if (!dup_shape) repr_layers.push_back(l);
+  }
+  auto geom_sig = [&](float r0_f) -> std::vector<int> {
+    std::vector<int> sig;
+    sig.reserve(repr_layers.size() * 3);
+    for (int rl : repr_layers) {
+      const auto hs = compute_tp2_layer_head_split(model.layers[static_cast<size_t>(rl)], static_cast<double>(r0_f));
+      sig.push_back(hs.kv0);
+      sig.push_back(hs.h0);
+      sig.push_back(hs.blk0);
+    }
+    return sig;
+  };
+  auto try_ppm = [&](int ppm, uint64_t& e0_out, uint64_t& e1_out) -> bool {
+    const float rf = ppm_to_ratio(ppm);
+    const auto [e0, e1] = eval_pair(rf);
+    e0_out = e0;
+    e1_out = e1;
+    if (e0 <= usable0 && e1 <= usable1) {
+      out_ratio0 = rf;
+      out_e0 = e0;
+      out_e1 = e1;
+      return true;
+    }
+    return false;
+  };
+
   std::vector<size_t> order;
   order.reserve(uniq_bounds.size());
   for (size_t i = 0; i + 1 < uniq_bounds.size(); ++i) order.push_back(i);
@@ -2069,39 +2116,38 @@ bool search_tp2_intervals_lm_head_exact(const std::vector<double>& uniq_bounds,
   for (size_t idx : order) {
     const double lo = uniq_bounds[idx];
     const double hi = uniq_bounds[idx + 1];
-    const double eps = std::min(1e-5, 0.25 * (hi - lo));
-    const float r_lo = canonical_tp2_ratio0((idx == 0) ? lo : (lo + eps));
-    const float r_hi = canonical_tp2_ratio0((idx + 2 == uniq_bounds.size()) ? hi : (hi - eps));
-    const auto [lo0, lo1] = eval_pair(r_lo);
-    if (lo0 <= usable0 && lo1 <= usable1) {
-      out_ratio0 = r_lo;
-      out_e0 = lo0;
-      out_e1 = lo1;
-      return true;
+    int p_lo = std::clamp(static_cast<int>(std::floor(lo * 1000000.0)), kMinPpm, kMaxPpm);
+    int p_hi = std::clamp(static_cast<int>(std::ceil(hi * 1000000.0)), kMinPpm, kMaxPpm);
+    uint64_t tmp0 = 0, tmp1 = 0;
+    if (p_hi - p_lo <= 4) {
+      for (int p = p_lo; p <= p_hi; ++p) {
+        if (try_ppm(p, tmp0, tmp1)) return true;
+      }
+      continue;
     }
-    const auto [hi0, hi1] = eval_pair(r_hi);
-    if (hi0 <= usable0 && hi1 <= usable1) {
-      out_ratio0 = r_hi;
-      out_e0 = hi0;
-      out_e1 = hi1;
-      return true;
+    // Pin `[p_lo, p_hi]` strictly onto the interior `(kv0, h0, blk0)` plateau while testing every boundary ppm directly:
+    const auto mid_sig = geom_sig(ppm_to_ratio(p_lo + (p_hi - p_lo) / 2));
+    for (int step = 0; step < 3 && p_lo < p_hi && geom_sig(ppm_to_ratio(p_lo)) != mid_sig; ++step) {
+      if (try_ppm(p_lo, tmp0, tmp1)) return true;
+      ++p_lo;
     }
-    // If `r_lo` fits Rank 0 (too heavy on Rank 1) and `r_hi` fits Rank 1 (too heavy on Rank 0),
-    // bisect monotonic `v0(r)` inside `(r_lo, r_hi)` to find any exact 8-row aligned sweet spot:
-    if (lo0 <= usable0 && hi1 <= usable1) {
-      double a = static_cast<double>(r_lo);
-      double b = static_cast<double>(r_hi);
-      for (int it = 0; it < 16 && (b - a) > 1e-6; ++it) {
-        const float mid_f = canonical_tp2_ratio0(0.5 * (a + b));
-        const auto [m0, m1] = eval_pair(mid_f);
-        if (m0 <= usable0 && m1 <= usable1) {
-          out_ratio0 = mid_f;
-          out_e0 = m0;
-          out_e1 = m1;
-          return true;
-        }
-        if (m0 <= usable0) a = static_cast<double>(mid_f);
-        else b = static_cast<double>(mid_f);
+    for (int step = 0; step < 3 && p_hi > p_lo && geom_sig(ppm_to_ratio(p_hi)) != mid_sig; ++step) {
+      if (try_ppm(p_hi, tmp0, tmp1)) return true;
+      --p_hi;
+    }
+    uint64_t lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
+    if (try_ppm(p_lo, lo0, lo1)) return true;
+    if (p_hi > p_lo && try_ppm(p_hi, hi0, hi1)) return true;
+    // Exact integer-ppm binary search on monotonic `v0(p)` across `[p_lo, p_hi]`:
+    if (lo0 <= usable0 && hi1 <= usable1 && p_hi - p_lo > 1) {
+      int a = p_lo;
+      int b = p_hi;
+      while (b - a > 1) {
+        const int m = a + (b - a) / 2;
+        uint64_t m0 = 0, m1 = 0;
+        if (try_ppm(m, m0, m1)) return true;
+        if (m0 <= usable0) a = m;
+        else b = m;
       }
     }
   }
@@ -2302,7 +2348,7 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
   }
   if (!found_feasible) {
     found_feasible = search_tp2_intervals_lm_head_exact(
-        uniq_bounds, target_r, usable0, usable1,
+        m, uniq_bounds, target_r, usable0, usable1,
         [&](float r_f) { return estimate_pair(static_cast<double>(r_f)); },
         best_feas_r, best_feas_e0, best_feas_e1);
   }
@@ -2478,7 +2524,7 @@ Tp2VerifiedSplit resolve_tp2_verified_split(const model::DenseModelSpec& model,
     float exact_r = 0.5f;
     uint64_t ex_e0 = 0, ex_e1 = 0;
     if (search_tp2_intervals_lm_head_exact(
-            uniq_bounds, target_r, usable0_est, usable1_est,
+            model, uniq_bounds, target_r, usable0_est, usable1_est,
             [&](float r_f) {
               return compute_tp2_pair_vram_bytes(
                   model, rank0_opts.max_context, kv_fmt, slots, static_cast<double>(r_f),

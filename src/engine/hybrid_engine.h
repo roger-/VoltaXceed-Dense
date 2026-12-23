@@ -63,6 +63,7 @@ struct EngineConfig {
   int64_t tp2_rank1_vram_margin_bytes = -1;      // Per-rank VRAM margin for Rank 1 (`-1` = auto / use Rank 0's margin, R11 P1-3)
   uint64_t tp2_rank1_usable_vram_budget = 0;     // Verified Rank-1 usable VRAM budget from planner (0 = live query, R12 P1-3)
   uint64_t tp2_rank1_total_vram_used_bytes = 0;  // Verified Rank-1 planned total VRAM used from planner (0 = estimator, R12 P1-3)
+  int dflash_tap_layer_count = 0;                // Exact DFlash `target_layer_ids.size()` (0 = conservative default 8 when drafter reserved, R13 P1-2)
   int max_context = 4096;
   int max_slots = 1;            // Concurrent KV slots in [1, kMaxBatchSlots] for multi-request continuous batching
   int cpu_threads = 0;          // 0 = auto memory-controller NUMA physical cores

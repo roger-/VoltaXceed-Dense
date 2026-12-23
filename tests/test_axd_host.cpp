@@ -3619,6 +3619,113 @@ void write_min_gguf_with_tensors_for_test(
   out.flush();
 }
 
+void write_gguf_shaped_tensors_for_test(
+    const std::filesystem::path& path,
+    const std::vector<std::pair<std::string, std::string>>& str_kvs,
+    const std::vector<std::pair<std::string, uint32_t>>& u32_kvs,
+    const std::vector<std::pair<std::string, std::vector<std::string>>>& str_arr_kvs,
+    const std::vector<std::pair<std::string, std::vector<uint64_t>>>& f32_tensors) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  AXD_EXPECT(out.good(), "write_gguf_shaped_tensors_for_test: open file");
+  auto put_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto put_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+  auto put_str = [&](const std::string& s) {
+    put_u64(static_cast<uint64_t>(s.size()));
+    if (!s.empty()) out.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+  put_u32(0x46554747u);  // "GGUF"
+  put_u32(3u);           // version 3
+  put_u64(static_cast<uint64_t>(f32_tensors.size()));
+  put_u64(static_cast<uint64_t>(str_kvs.size() + u32_kvs.size() + str_arr_kvs.size()));
+  for (const auto& [k, v] : str_kvs) { put_str(k); put_u32(8u); put_str(v); }
+  for (const auto& [k, v] : u32_kvs) { put_str(k); put_u32(4u); put_u32(v); }
+  for (const auto& [k, arr] : str_arr_kvs) {
+    put_str(k); put_u32(9u); put_u32(8u); put_u64(static_cast<uint64_t>(arr.size()));
+    for (const auto& s : arr) put_str(s);
+  }
+  uint64_t cur_off = 0;
+  for (const auto& [name, shape] : f32_tensors) {
+    put_str(name);
+    put_u32(static_cast<uint32_t>(shape.size()));
+    uint64_t ne = 1;
+    for (uint64_t d : shape) { put_u64(d); ne *= d; }
+    put_u32(0u);  // GGML_TYPE_F32
+    put_u64(cur_off);
+    const uint64_t nb = ne * 4ull;
+    cur_off += ((nb + 31ull) / 32ull) * 32ull;
+  }
+  if (!f32_tensors.empty()) {
+    const uint64_t pos = static_cast<uint64_t>(out.tellp());
+    const uint64_t pad = (32ull - (pos % 32ull)) % 32ull;
+    if (pad > 0) {
+      const std::string zp(static_cast<size_t>(pad), '\0');
+      out.write(zp.data(), static_cast<std::streamsize>(zp.size()));
+    }
+    const std::string data(static_cast<size_t>(cur_off), '\0');
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+  out.flush();
+}
+
+void write_bindable_dense_gguf_for_test(
+    const std::filesystem::path& path,
+    const std::vector<std::string>& tokens = {"<pad>", "hello", "world", "!"},
+    size_t extra_pad_bytes = 0) {
+  const std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors = {
+      {"token_embd.weight", {4ull, static_cast<uint64_t>(std::max<size_t>(1, tokens.size()))}},
+      {"output_norm.weight", {4ull}},
+      {"blk.0.attn_norm.weight", {4ull}},
+      {"blk.0.attn_q.weight", {4ull, 4ull}},
+      {"blk.0.attn_k.weight", {4ull, 4ull}},
+      {"blk.0.attn_output.weight", {4ull, 4ull}},
+      {"blk.0.ffn_norm.weight", {4ull}},
+      {"blk.0.ffn_gate.weight", {4ull, 4ull}},
+      {"blk.0.ffn_up.weight", {4ull, 4ull}},
+      {"blk.0.ffn_down.weight", {4ull, 4ull}},
+  };
+  write_gguf_shaped_tensors_for_test(
+      path,
+      {{"general.architecture", "qwen3"}},
+      {{"qwen3.block_count", 1u}, {"qwen3.embedding_length", 4u}, {"qwen3.attention.head_count", 1u}},
+      {{"tokenizer.ggml.tokens", tokens}},
+      tensors);
+  if (extra_pad_bytes > 0) {
+    std::ofstream pad(path, std::ios::binary | std::ios::app);
+    const std::string zeros(extra_pad_bytes, '\0');
+    pad.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  }
+}
+
+void write_bindable_2shard_dense_gguf_for_test(
+    const std::filesystem::path& sh1,
+    const std::filesystem::path& sh2,
+    const std::vector<std::string>& tokens = {"<pad>", "hello", "world", "!"}) {
+  write_gguf_shaped_tensors_for_test(
+      sh1,
+      {{"general.architecture", "qwen3"}},
+      {{"qwen3.block_count", 1u}, {"qwen3.embedding_length", 4u}, {"qwen3.attention.head_count", 1u}},
+      {{"tokenizer.ggml.tokens", tokens}},
+      {
+          {"token_embd.weight", {4ull, static_cast<uint64_t>(std::max<size_t>(1, tokens.size()))}},
+          {"output_norm.weight", {4ull}},
+          {"blk.0.attn_norm.weight", {4ull}},
+          {"blk.0.attn_q.weight", {4ull, 4ull}},
+          {"blk.0.attn_k.weight", {4ull, 4ull}},
+          {"blk.0.attn_output.weight", {4ull, 4ull}},
+      });
+  write_gguf_shaped_tensors_for_test(
+      sh2,
+      {{"general.architecture", "qwen3"}},
+      {},
+      {},
+      {
+          {"blk.0.ffn_norm.weight", {4ull}},
+          {"blk.0.ffn_gate.weight", {4ull, 4ull}},
+          {"blk.0.ffn_up.weight", {4ull, 4ull}},
+          {"blk.0.ffn_down.weight", {4ull, 4ull}},
+      });
+}
+
 void test_v020_usability_hub_protocols_and_webui() {
   // 1) JsonWriter::raw helper
   {
@@ -7124,8 +7231,7 @@ void test_v020_codex_r9_regressions() {
 
     // Positive check: staged MainModel + staged DFlash `.vxd_dl` validates pre-commit and returns final logical paths!
     const fs::path main_v2_tmp = p12_dir / "MainV2-VTQ_T4.gguf.vxd_dl";
-    write_min_gguf_for_test(main_v2_tmp, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}}, {},
-                            {{"tokenizer.ggml.tokens", {"<pad>", "hello"}}});
+    write_bindable_dense_gguf_for_test(main_v2_tmp);
     write_min_gguf_for_test(draft_v2_tmp, {{"general.architecture", "dflash"}}, {{"dflash.block_count", 6u}});
     const fs::path main_v2_dst = p12_dir / "MainV2-VTQ_T4.gguf";
     const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
@@ -7460,14 +7566,14 @@ void test_v020_codex_r10_regressions() {
                "[R10 P1-5a / R12 P1-4] FITQ @v2 lacking embedded tokenizer.ggml.tokens fails pre-commit even when tokenizer.json is staged");
 
     const fs::path fitq_v2_embedded = p15_dir / "Muse-FITQ_T4.embedded.vxd_dl";
-    write_min_gguf_for_test(fitq_v2_embedded, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}}, {},
-                            {{"tokenizer.ggml.tokens", {"<pad>", "hello", "world"}}});
+    write_bindable_dense_gguf_for_test(fitq_v2_embedded, {"<pad>", "hello", "world"});
     const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
         p15_dir, {{fitq_v1, fitq_v2_embedded}}, "");
     const auto mf_ok = vx::gguf::ModelFiles::open_shards({fitq_v2_embedded});
     const auto voc_ok = axd::tok::load_vocab_from_gguf(mf_ok);
-    AXD_EXPECT(b_ok.main_path == fitq_v1 && voc_ok.tokens.size() == 3,
-               "[R10 P1-5b / R12 P1-4] FITQ @v2 with embedded tokenizer.ggml.tokens passes pre-commit AND real load_vocab_from_gguf()");
+    const auto bound_ok = axd::model::bind_dense_gguf(mf_ok);
+    AXD_EXPECT(b_ok.main_path == fitq_v1 && voc_ok.tokens.size() == 3 && bound_ok.spec.n_layer == 1,
+               "[R10 P1-5b / R12 P1-4 / R13 P1-3] FITQ @v2 with embedded tokens + bindable tensors passes pre-commit, load_vocab_from_gguf(), and bind_dense_gguf()");
   }
 
   // [R10 P1-6] Corrupt / unsupported-version GGUF `@v2` MUST fail strict header validation in pre-commit
@@ -7638,17 +7744,10 @@ void test_v020_codex_r11_regressions() {
     const fs::path small_fitq_with_tok = p14_dir / "SmallModelOk-FITQ_T3.fitq";
     const fs::path small_bad = p14_dir / "SmallBroken-VTQ_T3.gguf";
     const fs::path tok_v1 = p14_dir / "tokenizer.json";
-    // Write a larger valid T5 GGUF (pad tail with 4 KiB) so `pick_best_main_model()` picks `BigModel-VTQ_T5.gguf`:
-    write_min_gguf_for_test(big_t5, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}}, {},
-                            {{"tokenizer.ggml.tokens", {"<pad>", "hello"}}});
-    {
-      std::ofstream pad(big_t5, std::ios::binary | std::ios::app);
-      std::string zeros(4096, '\0');
-      pad.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
-    }
+    // Write a larger valid bindable T5 GGUF (pad tail with 4 KiB) so `pick_best_main_model()` picks `BigModel-VTQ_T5.gguf`:
+    write_bindable_dense_gguf_for_test(big_t5, {"<pad>", "hello"}, 4096);
     write_min_gguf_for_test(small_fitq_no_tok, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}});
-    write_min_gguf_for_test(small_fitq_with_tok, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}}, {},
-                            {{"tokenizer.ggml.tokens", {"<pad>", "fitq_tok"}}});
+    write_bindable_dense_gguf_for_test(small_fitq_with_tok, {"<pad>", "fitq_tok"});
     { std::ofstream tf(tok_v1); tf << "{\"version\":\"1.0\"}"; }
 
     // Case A: `@v2` has valid BigModel-VTQ_T5.gguf + SmallModel-FITQ_T3.fitq lacking embedded `tokenizer.ggml.tokens`
@@ -7693,10 +7792,10 @@ void test_v020_codex_r11_regressions() {
   {
     const std::string& html = axd::server::webui_playground_html();
     AXD_EXPECT(html.find("migrateChatIdInMemory") != std::string::npos &&
-                   html.find("_autoBlankFromDelete") != std::string::npos &&
+                   html.find("_autoBlankOriginId") != std::string::npos &&
                    html.find("resolveBidirectionalDeleteTargets") != std::string::npos &&
                    html.find("curTargetId") != std::string::npos,
-               "[R11 WebUI] HTML embeds migrateChatIdInMemory, _autoBlankFromDelete, resolveBidirectionalDeleteTargets, and curTargetId");
+               "[R11 WebUI] HTML embeds migrateChatIdInMemory, _autoBlankOriginId, resolveBidirectionalDeleteTargets, and curTargetId");
   }
 
   fs::remove_all(r11_root, ec);
@@ -7807,19 +7906,16 @@ void test_v020_codex_r12_regressions() {
                "[R12 P1-3c] Symmetric low-context with ample headroom on BOTH ranks promotes max_batch to 4096");
   }
 
-  // [R12 P1-5] Cross-shard duplicate tensor name validation BEFORE commit (`ModelFiles::open_shards` in
-  // `discover_model_bundle_from_staged_map`): two individually valid shards that BOTH define `"blk.0.attn_q.weight"`
-  // MUST be rejected before commit so `@v1` stays intact, whereas disjoint tensors pass BOTH discovery & `ModelFiles::open()`!
+  // [R12 P1-5 + R13 P1-3] Cross-shard duplicate tensor name & bind_dense_gguf validation BEFORE commit:
+  // two individually valid shards that BOTH define `"blk.0.attn_q.weight"` MUST be rejected before commit so `@v1`
+  // stays intact, whereas a genuinely bindable disjoint-tensor 2-shard bundle passes pre-commit, `ModelFiles::open()`,
+  // `load_vocab_from_gguf()`, AND `bind_dense_gguf()`!
   {
     const fs::path p15_dir = r12_root / "p15_dup_tensor_shards";
     fs::create_directories(p15_dir, ec);
     const fs::path sh1_dst = p15_dir / "Model-VTQ_T4-00001-of-00002.gguf";
     const fs::path sh2_dst = p15_dir / "Model-VTQ_T4-00002-of-00002.gguf";
-    write_min_gguf_with_tensors_for_test(
-        sh1_dst, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 8u}},
-        {{"tokenizer.ggml.tokens", {"<pad>", "hello"}}}, {"blk.0.attn_q.weight"});
-    write_min_gguf_with_tensors_for_test(
-        sh2_dst, {{"general.architecture", "qwen3"}}, {}, {}, {"blk.0.attn_k.weight"});
+    write_bindable_2shard_dense_gguf_for_test(sh1_dst, sh2_dst, {"<pad>", "hello"});
     const std::string v1_sh1_sha = axd::cli::sha256_file_hex(sh1_dst);
     const std::string v1_sh2_sha = axd::cli::sha256_file_hex(sh2_dst);
 
@@ -7859,14 +7955,16 @@ void test_v020_codex_r12_regressions() {
     AXD_EXPECT(threw_incomplete,
                "[R12 P1-5b] Incomplete split shard set (1 of 2 shards) fails pre-commit validation");
 
-    // Valid `@v1` disjoint-tensor 2-shard bundle passes BOTH pre-commit discovery AND real `ModelFiles::open()` + `load_vocab_from_gguf()`!
+    // Valid `@v1` genuinely bindable 2-shard bundle passes pre-commit, `ModelFiles::open()`, `load_vocab_from_gguf()`, AND `bind_dense_gguf()`!
     const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
         p15_dir, {{sh1_dst, sh1_dst}, {sh2_dst, sh2_dst}}, "");
     const auto mf_ok = vx::gguf::ModelFiles::open(b_ok.main_path);
     const auto voc_ok = axd::tok::load_vocab_from_gguf(mf_ok);
-    AXD_EXPECT(b_ok.main_path == sh1_dst && mf_ok.tensor("blk.0.attn_q.weight") != nullptr &&
-                   mf_ok.tensor("blk.0.attn_k.weight") != nullptr && voc_ok.tokens.size() == 2,
-               "[R12 P1-5c] Valid disjoint-tensor 2-shard bundle passes pre-commit, ModelFiles::open(), and load_vocab_from_gguf()");
+    const auto bm_ok = axd::model::bind_dense_gguf(mf_ok);
+    AXD_EXPECT(b_ok.main_path == sh1_dst && mf_ok.tensor("token_embd.weight") != nullptr &&
+                   mf_ok.tensor("output_norm.weight") != nullptr && mf_ok.tensor("blk.0.ffn_down.weight") != nullptr &&
+                   voc_ok.tokens.size() == 2 && bm_ok.spec.n_layer == 1,
+               "[R12 P1-5c / R13 P1-3] Valid bindable 2-shard bundle passes pre-commit, ModelFiles::open(), load_vocab_from_gguf(), and bind_dense_gguf()");
   }
 
   // [R12 WebUI HTML static markers]
@@ -7875,14 +7973,194 @@ void test_v020_codex_r12_regressions() {
     AXD_EXPECT(html.find("vxd_rescue_mirror") != std::string::npos &&
                    html.find("resolveBidirectionalDeleteTargets") != std::string::npos &&
                    html.find("activeImageReads") != std::string::npos &&
-                   html.find("_autoBlankFromDelete") != std::string::npos &&
-                   html.find("isNewUserTurnFallbackEntry") != std::string::npos &&
+                   html.find("_autoBlankOriginId") != std::string::npos &&
+                   html.find("isUserInitiatedActionAfterTombstone") != std::string::npos &&
                    html.find("preSendOtherChatIds") == std::string::npos,
-               "[R12 WebUI] HTML embeds vxd_rescue_mirror, resolveBidirectionalDeleteTargets, activeImageReads, _autoBlankFromDelete, isNewUserTurnFallbackEntry (and removes preSendOtherChatIds)");
+               "[R12 WebUI] HTML embeds vxd_rescue_mirror, resolveBidirectionalDeleteTargets, activeImageReads, _autoBlankOriginId, isUserInitiatedActionAfterTombstone (and removes preSendOtherChatIds)");
   }
 
   fs::remove_all(r12_root, ec);
   std::printf(" [PASS] v0.2.0 Codex R12 Regressions (P1-2, P1-3, P1-4, P1-5 + WebUI markers verified)\n");
+}
+
+void test_v020_codex_r13_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r13_root = fs::temp_directory_path() / "vxd_r13_regressions";
+  fs::remove_all(r13_root, ec);
+  fs::create_directories(r13_root, ec);
+
+  const auto gemma31 = axd::model::make_preset_spec(
+      "gemma4-31b",
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+  const auto q32 = axd::model::make_preset_spec(
+      "qwen3-32b",
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+
+  // [R13 P1-1] Exact integer-ppm interval boundary search (NO fixed `1e-5` exclusion gap!):
+  // BOTH exact Codex R13 Gemma4-31B V100-16G repros MUST succeed with `--tensor-split auto` and agree with engine!
+  {
+    // Repro A: ctx=8192, max_slots=17, drafter=249 MiB (boundary 81.5/168 = 485119.05 ppm -> 48.512% fits, 48.513% fails)
+    axd::plan::PlanOptions poA;
+    poA.max_context = 8192;
+    poA.max_slots = 17;
+    poA.kv_fp8_or_q8 = true;
+    poA.kv_q4_fwht = false;
+    poA.drafter_vram_bytes = 249ull * 1024 * 1024;
+    poA.tp_world = 2;
+    const auto vsA_auto = axd::plan::resolve_tp2_verified_split(gemma31, v100, v100, poA, {}, false);
+    const auto vsA_ok = axd::plan::resolve_tp2_verified_split(gemma31, v100, v100, poA, {48.512f, 51.488f}, false);
+    const auto vsA_bad = axd::plan::resolve_tp2_verified_split(gemma31, v100, v100, poA, {48.513f, 51.487f}, false);
+    const int64_t m_v100 = static_cast<int64_t>(axd::plan::compute_effective_vram_margin_bytes(v100, poA));
+    const auto engA = axd::plan::resolve_tp2_asymmetric_split(
+        gemma31, 8192, 1, 17, v100.vram_free_bytes, v100.gddr_bw_gbs, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        axd::plan::make_verified_tp2_engine_tensor_split(vsA_auto.decision.ratio0),
+        poA.drafter_vram_bytes, 0, 0, false, m_v100, m_v100, poA.prefill_chunk_tokens, poA.spec_window_m);
+    AXD_EXPECT(vsA_ok.decision.fits_both_gpus && !vsA_bad.decision.fits_both_gpus &&
+                   vsA_auto.decision.fits_both_gpus && vsA_auto.has_plans && engA.fits_both_gpus &&
+                   engA.est_gpu0_bytes == vsA_auto.plans.rank0.total_vram_used_bytes &&
+                   engA.est_gpu1_bytes == vsA_auto.plans.rank1.total_vram_used_bytes,
+               "[R13 P1-1a] Gemma4-31B ctx=8192 slots=17 drafter=249MiB --tensor-split auto discovers exact 1ppm boundary split");
+
+    // Repro B: ctx=36864, max_slots=7, drafter=1806 MiB (boundary 76.5/168 = 455357.14 ppm -> 45.536% fits)
+    axd::plan::PlanOptions poB = poA;
+    poB.max_context = 36864;
+    poB.max_slots = 7;
+    poB.drafter_vram_bytes = 1806ull * 1024 * 1024;
+    const auto vsB_auto = axd::plan::resolve_tp2_verified_split(gemma31, v100, v100, poB, {}, false);
+    const auto vsB_ok = axd::plan::resolve_tp2_verified_split(gemma31, v100, v100, poB, {45.536f, 54.464f}, false);
+    const auto engB = axd::plan::resolve_tp2_asymmetric_split(
+        gemma31, 36864, 1, 7, v100.vram_free_bytes, v100.gddr_bw_gbs, v100.vram_free_bytes, v100.gddr_bw_gbs,
+        axd::plan::make_verified_tp2_engine_tensor_split(vsB_auto.decision.ratio0),
+        poB.drafter_vram_bytes, 0, 0, false, m_v100, m_v100, poB.prefill_chunk_tokens, poB.spec_window_m);
+    AXD_EXPECT(vsB_ok.decision.fits_both_gpus && vsB_auto.decision.fits_both_gpus && vsB_auto.has_plans &&
+                   engB.fits_both_gpus &&
+                   engB.est_gpu0_bytes == vsB_auto.plans.rank0.total_vram_used_bytes &&
+                   engB.est_gpu1_bytes == vsB_auto.plans.rank1.total_vram_used_bytes,
+               "[R13 P1-1b] Gemma4-31B ctx=36864 slots=7 drafter=1806MiB --tensor-split auto discovers exact 1ppm boundary split");
+  }
+
+  // [R13 P1-2] Non-sharded DFlash STILL allocates `d_tap_bf16` on Rank 1 via `configure_target_taps()`:
+  // Exact Codex R13 Qwen3-32B 2xV100-16G 25,75 FP16 KV ctx=8192 2-slot non-sharded 8-tap WMMA scenario:
+  // Rank 1 has ~1,620 MiB spare; without Rank 1 tap accounting 4096 would pass (~1,569 MiB), but with real
+  // 8-tap Rank 1 delta (+280 MiB) + base 512-tok tap (+40 MiB), 4096 (~1,849 MiB) MUST be rejected!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 2;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_loaded = true;
+    po.drafter_vram_bytes = 512ull * 1024 * 1024;
+    po.tp_world = 2;
+    const auto vs = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {25.0f, 75.0f}, /*dflash_sharded=*/false);
+    const uint64_t margin_v100 = axd::plan::compute_effective_vram_margin_bytes(v100, po);
+    const uint64_t tap_bpt = axd::plan::compute_tp2_tap_bytes_per_tok(q32.n_embd, 8, /*drafter_enabled=*/true);
+    AXD_EXPECT(vs.decision.fits_both_gpus && vs.has_plans && tap_bpt == (8ull * 5120ull * 2ull),
+               "[R13 P1-2a] Qwen3-32B 25,75 non-sharded DFlash baseline plan fits and 8-tap size is 80 KiB/tok");
+
+    // Reconstruct exact Rank 0 and Rank 1 WMMA activation + unpack + tap bytes matching `tp2_engine.cu`:
+    const auto hs = axd::plan::compute_tp2_layer_head_split(q32.layers[0], static_cast<double>(vs.decision.ratio0));
+    auto make_rank_in = [&](const axd::plan::SplitPlan& sp, int mq, int mkv, int mff, bool is_rank1_unsharded) {
+      axd::plan::Tp2PrefillBatchRankInputs in{};
+      in.planned_usable_bytes = sp.usable_vram_budget;
+      in.planned_used_bytes = sp.total_vram_used_bytes;
+      in.live_free_bytes = v100.vram_free_bytes;
+      in.margin_bytes = margin_v100;
+      const int mk = std::max({q32.n_embd, mq, mff});
+      const uint64_t mnb128 = static_cast<uint64_t>((mk + 127) / 128);
+      in.act_bytes_per_tok =
+          4ull * static_cast<uint64_t>(q32.n_embd) * sizeof(float) +
+          2ull * static_cast<uint64_t>(mq) * sizeof(float) +
+          2ull * static_cast<uint64_t>(mkv) * sizeof(float) +
+          2ull * static_cast<uint64_t>(mff) * sizeof(float) +
+          2ull * sizeof(int32_t) +
+          mnb128 * 128ull * sizeof(uint16_t);  // WMMA FP16 d_x_rot_f16
+      in.extra_wmma_unpack_bytes = static_cast<uint64_t>(mff) * static_cast<uint64_t>(q32.n_embd) * sizeof(uint16_t);
+      in.tap_bytes_per_tok = tap_bpt;
+      in.extra_post_reserve_bytes = is_rank1_unsharded ? (512ull * tap_bpt) : 0ull;
+      return in;
+    };
+    const auto r0_in = make_rank_in(
+        vs.plans.rank0, hs.h0 * q32.layers[0].head_dim, hs.kv0 * q32.layers[0].head_dim, hs.ff0, false);
+    const auto r1_in = make_rank_in(
+        vs.plans.rank1, hs.h1 * q32.layers[0].head_dim, hs.kv1 * q32.layers[0].head_dim, hs.ff1, true);
+    const int safe_batch = axd::plan::select_tp2_prefill_max_batch(512, 4096, 8192, r0_in, r1_in);
+    AXD_EXPECT(safe_batch <= 2048 && safe_batch >= 1024,
+               "[R13 P1-2b] Non-sharded 8-tap Rank 1 tap budget blocks OOM 4096 promotion and selects safe <=2048 batch");
+  }
+
+  // [R13 P1-3] HF pre-commit validation runs `axd::model::bind_dense_gguf(mf)` on every `MainModel`:
+  // A 2-shard `@v2` with valid shard headers, disjoint tensors (`blk.0.attn_q.weight`, `blk.0.attn_k.weight`),
+  // AND embedded `tokenizer.ggml.tokens` — but missing required `token_embd.weight` / `output_norm.weight` —
+  // MUST be rejected BEFORE commit so working `@v1` stays 100% untouched!
+  {
+    const fs::path p13_dir = r13_root / "p13_bind_dense_precommit";
+    fs::create_directories(p13_dir, ec);
+    const fs::path sh1_dst = p13_dir / "Target-VTQ_T4-00001-of-00002.gguf";
+    const fs::path sh2_dst = p13_dir / "Target-VTQ_T4-00002-of-00002.gguf";
+    write_bindable_2shard_dense_gguf_for_test(sh1_dst, sh2_dst);
+    const std::string v1_sh1_sha = axd::cli::sha256_file_hex(sh1_dst);
+    const std::string v1_sh2_sha = axd::cli::sha256_file_hex(sh2_dst);
+
+    // Stage broken `@v2` that passes `ModelFiles::open_shards()` AND `load_vocab_from_gguf()` but misses `token_embd.weight`/`output_norm.weight`:
+    const fs::path sh1_missing_tmp = p13_dir / "Target-VTQ_T4-00001-of-00002.gguf.vxd_dl";
+    const fs::path sh2_missing_tmp = p13_dir / "Target-VTQ_T4-00002-of-00002.gguf.vxd_dl";
+    write_min_gguf_with_tensors_for_test(
+        sh1_missing_tmp, {{"general.architecture", "qwen3"}}, {{"qwen3.block_count", 1u}},
+        {{"tokenizer.ggml.tokens", {"<pad>", "hello"}}}, {"blk.0.attn_q.weight"});
+    write_min_gguf_with_tensors_for_test(
+        sh2_missing_tmp, {{"general.architecture", "qwen3"}}, {}, {}, {"blk.0.attn_k.weight"});
+    // Verify `open_shards` & `load_vocab_from_gguf` alone would have passed (confirming `bind_dense_gguf` is what blocks it!):
+    {
+      const auto mf_chk = vx::gguf::ModelFiles::open_shards({sh1_missing_tmp, sh2_missing_tmp});
+      const auto voc_chk = axd::tok::load_vocab_from_gguf(mf_chk);
+      AXD_EXPECT(voc_chk.tokens.size() == 2, "[R13 P1-3pre] Broken @v2 has valid shards + tokenizer but misses required weights");
+    }
+
+    bool threw_missing_required = false;
+    try {
+      (void)axd::cli::discover_model_bundle_from_staged_map(
+          p13_dir, {{sh1_dst, sh1_missing_tmp}, {sh2_dst, sh2_missing_tmp}}, "");
+    } catch (const std::exception& ex) {
+      const std::string msg = ex.what();
+      threw_missing_required = (msg.find("token_embd.weight") != std::string::npos ||
+                                msg.find("binding validation") != std::string::npos);
+    }
+    AXD_EXPECT(threw_missing_required &&
+                   axd::cli::sha256_file_hex(sh1_dst) == v1_sh1_sha &&
+                   axd::cli::sha256_file_hex(sh2_dst) == v1_sh2_sha,
+               "[R13 P1-3a] 2-shard @v2 missing token_embd.weight/output_norm.weight is rejected before commit preserving @v1");
+
+    // Positive check: bindable `@v1` passes pre-commit discovery, `ModelFiles::open()`, `load_vocab_from_gguf()`, AND `bind_dense_gguf()`!
+    const auto b_ok = axd::cli::discover_model_bundle_from_staged_map(
+        p13_dir, {{sh1_dst, sh1_dst}, {sh2_dst, sh2_dst}}, "");
+    const auto mf_ok = vx::gguf::ModelFiles::open(b_ok.main_path);
+    const auto bm_ok = axd::model::bind_dense_gguf(mf_ok);
+    const auto voc_ok = axd::tok::load_vocab_from_gguf(mf_ok);
+    AXD_EXPECT(b_ok.main_path == sh1_dst && bm_ok.spec.n_layer == 1 && voc_ok.tokens.size() == 4,
+               "[R13 P1-3b] Bindable 2-shard dense model passes pre-commit, ModelFiles::open(), bind_dense_gguf(), and load_vocab_from_gguf()");
+  }
+
+  // [R13 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("_autoBlankOriginId") != std::string::npos &&
+                   html.find("shouldDeferOutageTombstone") != std::string::npos &&
+                   html.find("filterRescueMergeCandidates") != std::string::npos &&
+                   html.find("isUserInitiatedActionAfterTombstone") != std::string::npos &&
+                   html.find("isRegenerate") != std::string::npos,
+               "[R13 WebUI] HTML embeds _autoBlankOriginId, shouldDeferOutageTombstone, filterRescueMergeCandidates, isUserInitiatedActionAfterTombstone, and isRegenerate");
+  }
+
+  fs::remove_all(r13_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R13 Regressions (P1-1, P1-2, P1-3 + WebUI markers verified)\n");
 }
 
 }  // namespace
@@ -7917,6 +8195,7 @@ int main() {
     test_v020_codex_r10_regressions();
     test_v020_codex_r11_regressions();
     test_v020_codex_r12_regressions();
+    test_v020_codex_r13_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

@@ -650,6 +650,17 @@ inline uint64_t compute_dense_base_workspace_bytes(int n_embd,
          tp_p2p_ws + ple_ws_bytes;
 }
 
+// Single-source per-token DFlash target tap buffer size (`target_layer_ids.size() * n_embd * sizeof(bf16)`):
+// `Tp2Impl::configure_target_taps()` allocates `d_tap_bf16` on ALL TP ranks regardless of `tp2_dflash_sharded`,
+// so BOTH Rank 0 and Rank 1 MUST include this exact tap footprint during prefill batch promotion (R13 P1-2).
+inline uint64_t compute_tp2_tap_bytes_per_tok(int n_embd,
+                                              int tap_layer_count,
+                                              bool drafter_enabled) noexcept {
+  if (!drafter_enabled || n_embd <= 0) return 0ull;
+  const uint64_t n_taps = static_cast<uint64_t>((tap_layer_count > 0) ? tap_layer_count : 8);
+  return n_taps * static_cast<uint64_t>(n_embd) * sizeof(uint16_t);
+}
+
 // Single-source per-rank TP=2 prefill batch promotion calculator shared by `tp2_engine.cu` and host unit tests
 // (R12 P1-3): checks EACH rank independently against THAT rank's own planned + live VRAM headroom & margin so
 // an asymmetric split like `24.5:75.5` (where Rank 0 has 10.3 GiB free but Rank 1 only has 28 MiB free) NEVER
