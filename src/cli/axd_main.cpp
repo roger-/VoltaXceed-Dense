@@ -978,6 +978,12 @@ int cmd_plan(int argc, char** argv) {
   int vision_vram_layers = -1;
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
+  bool explicit_drafter_mib = false;
+  bool explicit_dflash_taps = false;
+  bool explicit_dflash_taps_set = false;
+  bool no_drafter = false;
+  bool discovered_dflash = false;
+  bool discovered_companion = false;
   bool auto_ctx = false;
   std::vector<float> tensor_split;
   bool tensor_split_auto = true;
@@ -1010,11 +1016,27 @@ int cmd_plan(int argc, char** argv) {
       popts.spec_window_m = axd::cli::parse_int_flag(next(), "--spec-m", 1, 32);
     } else if (a == "--drafter-mib") {
       popts.drafter_vram_bytes = axd::cli::parse_u64_flag(next(), "--drafter-mib", 0, 1048576) * 1024ull * 1024ull;
+      explicit_drafter_mib = (popts.drafter_vram_bytes > 0);
+      no_drafter = (popts.drafter_vram_bytes == 0);
+      if (no_drafter) {
+        explicit_dflash_taps = false;
+        explicit_dflash_taps_set = false;
+        popts.dflash_tap_layer_count = 0;
+      }
     } else if (a == "--dflash-taps") {
       popts.dflash_tap_layer_count = axd::cli::parse_int_flag(next(), "--dflash-taps", 0, 64);
+      explicit_dflash_taps_set = true;
+      explicit_dflash_taps = (popts.dflash_tap_layer_count > 0);
+      if (explicit_dflash_taps && popts.drafter_vram_bytes > 0) no_drafter = false;
     } else if (a == "--no-drafter") {
+      no_drafter = true;
+      explicit_drafter_mib = false;
+      explicit_dflash_taps = false;
+      explicit_dflash_taps_set = false;
       popts.drafter_vram_bytes = 0;
       popts.dflash_tap_layer_count = 0;
+      popts.drafter_loaded = false;
+      popts.tp_keep_full_head_on_rank0 = false;
     } else if (a == "--vram-margin-mb") {
       const int64_t mb = vx::cli::parse_strict_i64(next(), "--vram-margin-mb");
       if (mb < 0) vx::fail("vxd plan: --vram-margin-mb must be >= 0");
@@ -1063,17 +1085,32 @@ int cmd_plan(int argc, char** argv) {
   if (!model_path.empty()) {
     const auto lp = vx::platform::utf8_path(model_path);
     std::error_code ec;
-    if (std::filesystem::is_directory(lp, ec)) {
-      const auto db = axd::cli::discover_model_bundle(lp, 0, "", /*auto_drafter=*/true, /*auto_vision=*/!no_vision);
-      model_path = vx::platform::path_to_utf8(db.main_path);
+    if (std::filesystem::exists(lp, ec)) {
+      // R15 P1-3: Auto-discover companion DFlash & vision mmproj for BOTH directory AND direct `.gguf`/`.fitq`
+      // file inputs identically to `resolve_cli_model_input()`, preserving the user's explicit main model path!
+      const bool was_dir = std::filesystem::is_directory(lp, ec);
+      const auto db = axd::cli::discover_model_bundle(
+          lp, 0, "", /*auto_drafter=*/!no_drafter, /*auto_vision=*/!no_vision);
+      if (was_dir || db.num_shards > 1) {
+        model_path = vx::platform::path_to_utf8(db.main_path);
+      }
       if (mmproj_path.empty() && !no_vision && !db.mmproj_path.empty()) {
         mmproj_path = vx::platform::path_to_utf8(db.mmproj_path);
       }
-      if (popts.dflash_tap_layer_count == 0 && popts.drafter_vram_bytes > 0 && !db.drafter_path.empty()) {
+      if (!no_drafter && !db.drafter_path.empty()) {
         try {
           auto dmf = vx::gguf::ModelFiles::open(db.drafter_path);
           if (const auto* tids = dmf.kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
-            popts.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+            discovered_dflash = true;
+            if (!explicit_dflash_taps_set) {
+              popts.dflash_tap_layer_count = static_cast<int>(tids->ints.size());
+            }
+          } else {
+            discovered_companion = true;
+            if (!explicit_drafter_mib) {
+              const auto db_comp = axd::model::bind_dense_gguf(dmf);
+              popts.drafter_vram_bytes = axd::plan::estimate_companion_drafter_vram_bytes(db_comp.spec);
+            }
           }
         } catch (...) {
         }
@@ -1084,6 +1121,16 @@ int cmd_plan(int argc, char** argv) {
   } else {
     mspec = axd::model::make_preset_spec(preset, attn_type, ffn_type, head_type, global_ffn_type);
   }
+  // R15 P1-1 & P1-2: Match runtime `run`/`serve`/`chat` DFlash/companion parity in `cmd_plan()`:
+  //   - Explicit `--drafter-mib`, `--dflash-taps`, or auto-discovered companion/DFlash GGUF sets `drafter_loaded`
+  //     so `--spec-m 1` does NOT erase mandatory drafter + Rank 1 tap budgets unless `--no-drafter` is specified.
+  //   - Non-sharded TP>1 DFlash (`dflash_tap_layer_count > 0 || discovered_dflash`) reserves the full LM head on Rank 0!
+  const bool has_drafter_vram = (popts.drafter_vram_bytes > 0);
+  popts.drafter_loaded =
+      (!no_drafter) && has_drafter_vram &&
+      (explicit_drafter_mib || explicit_dflash_taps || discovered_dflash || discovered_companion);
+  popts.tp_keep_full_head_on_rank0 =
+      (!no_drafter) && has_drafter_vram && (popts.tp_world > 1) && (popts.dflash_tap_layer_count > 0);
   if (!mmproj_path.empty()) {
     const auto mm_budget = estimate_mmproj_vram_budget(mmproj_path, vision_mode, vision_vram_layers);
     popts.mmproj_vram_bytes = mm_budget.mandatory_vram_bytes;

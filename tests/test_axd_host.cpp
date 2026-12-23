@@ -8306,6 +8306,128 @@ void test_v020_codex_r14_regressions() {
   std::printf(" [PASS] v0.2.0 Codex R14 Regressions (P1-1 Clang static constexpr, P1-2 Rank-1 base tap reserve + topology + zero double-count, WebUI unified engine)\n");
 }
 
+void test_v020_codex_r15_regressions() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path r15_root = fs::temp_directory_path() / "vxd_r15_regressions";
+  fs::remove_all(r15_root, ec);
+  fs::create_directories(r15_root, ec);
+  const auto q32 = axd::model::make_preset_spec("qwen3-32b");
+  const auto v100 = axd::plan::make_preset_card("v100-16g");
+
+  // [R15 P1-1] Non-sharded TP=2 DFlash (`--dflash-taps 8`) MUST set `tp_keep_full_head_on_rank0 = true`
+  // identically to runtime `run`/`serve`/`chat`:
+  // On Qwen3-32B 2xV100-16GB ctx=16384 max_slots=3 kv=f16 split=50,50 drafter=1380 MiB margin=832 MiB:
+  //   - Without full Rank 0 LM head, Rank 0 looks like ~14.62 GiB <= 14.76 GiB (false positive!).
+  //   - With `tp_keep_full_head_on_rank0 = true` (+191.26 MiB full LM head on Rank 0), Rank 0 is ~14.80 GiB > 14.76 GiB -> REJECTED!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 16;
+    po.drafter_vram_bytes = 1380ull * 1024 * 1024;
+    po.drafter_loaded = true;
+    po.dflash_tap_layer_count = 8;
+    po.vram_margin_mb_override = 832;
+    po.tp_world = 2;
+    po.tp_keep_full_head_on_rank0 = true;
+    const auto vs_full_head = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {50.0f, 50.0f}, /*dflash_sharded=*/false);
+    AXD_EXPECT(!vs_full_head.decision.fits_both_gpus && !vs_full_head.has_plans,
+               "[R15 P1-1] Non-sharded 8-tap DFlash with tp_keep_full_head_on_rank0=true rejects 50,50 (14.80 > 14.76 GiB)");
+  }
+
+  // [R15 P1-2] Explicit `--drafter-mib 512 --dflash-taps 8` with `--spec-m 1` (without `--no-drafter`)
+  // sets `drafter_loaded = true` matching runtime -> preserves Rank 0 drafter + Rank 1 40 MiB base tap -> rejects 24.5,75.5!
+  {
+    axd::plan::PlanOptions po;
+    po.max_context = 8192;
+    po.max_slots = 3;
+    po.kv_fp8_or_q8 = false;
+    po.kv_q4_fwht = false;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 512ull * 1024 * 1024;
+    po.drafter_loaded = true;
+    po.dflash_tap_layer_count = 8;
+    po.tp_world = 2;
+    po.tp_keep_full_head_on_rank0 = true;
+    const auto vs_m1_loaded = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {24.5f, 75.5f}, /*dflash_sharded=*/false);
+    AXD_EXPECT(!vs_m1_loaded.decision.fits_both_gpus && !vs_m1_loaded.has_plans,
+               "[R15 P1-2a] --spec-m 1 with drafter_loaded=true preserves Rank 0 drafter + Rank 1 tap budget and rejects 24.5,75.5");
+
+    po.drafter_vram_bytes = 0;
+    po.drafter_loaded = false;
+    po.dflash_tap_layer_count = 0;
+    po.tp_keep_full_head_on_rank0 = false;
+    const auto vs_m1_nodraft = axd::plan::resolve_tp2_verified_split(q32, v100, v100, po, {24.5f, 75.5f}, /*dflash_sharded=*/false);
+    AXD_EXPECT(vs_m1_nodraft.decision.fits_both_gpus && vs_m1_nodraft.has_plans,
+               "[R15 P1-2b] --spec-m 1 --no-drafter clears drafter + tap + full-head reservations cleanly");
+  }
+
+  // [R15 P1-3] `discover_model_bundle()` auto-discovers sibling 8-tap DFlash GGUF identically for BOTH
+  // bundle directory AND direct `main.gguf` file path (preserving exact main path and reading 8 target_layer_ids)!
+  {
+    const fs::path bdir = r15_root / "qwen3_dflash8_bundle";
+    fs::create_directories(bdir, ec);
+    const fs::path main_p = bdir / "Qwen3-32B-VTQ_T4.gguf";
+    const fs::path draft_p = bdir / "Qwen3-32B-DFlash-8tap.gguf";
+    {
+      std::vector<std::pair<std::string, std::vector<uint64_t>>> main_tensors = {
+          {"token_embd.weight", {4ull, 4ull}},
+          {"output.weight", {4ull, 4ull}},
+          {"output_norm.weight", {4ull}},
+      };
+      for (int l = 0; l < 8; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        main_tensors.push_back({p + "attn_norm.weight", {4ull}});
+        main_tensors.push_back({p + "attn_q.weight", {4ull, 4ull}});
+        main_tensors.push_back({p + "attn_k.weight", {4ull, 4ull}});
+        main_tensors.push_back({p + "attn_output.weight", {4ull, 4ull}});
+        main_tensors.push_back({p + "ffn_norm.weight", {4ull}});
+        main_tensors.push_back({p + "ffn_gate.weight", {4ull, 4ull}});
+        main_tensors.push_back({p + "ffn_up.weight", {4ull, 4ull}});
+        main_tensors.push_back({p + "ffn_down.weight", {4ull, 4ull}});
+      }
+      write_gguf_shaped_tensors_for_test(
+          main_p,
+          {{"general.architecture", "qwen3"}},
+          {{"qwen3.block_count", 8u}, {"qwen3.embedding_length", 4u}, {"qwen3.attention.head_count", 1u}},
+          {{"tokenizer.ggml.tokens", {"<pad>", "hello", "world", "!"}}},
+          main_tensors);
+    }
+    write_min_gguf_for_test(
+        draft_p,
+        {{"general.architecture", "dflash"}, {"general.name", "Qwen3-32B-DFlash"}, {"dflash.target_arch", "qwen3"}},
+        {{"dflash.block_count", 5u}, {"dflash.embedding_length", 4u}},
+        {{"dflash.target_layer_ids", {0, 1, 2, 3, 4, 5, 6, 7}}});
+    const auto b_from_dir = axd::cli::discover_model_bundle(bdir, 0, "", /*auto_drafter=*/true, /*auto_vision=*/false);
+    const auto b_from_file = axd::cli::discover_model_bundle(main_p, 0, "", /*auto_drafter=*/true, /*auto_vision=*/false);
+    AXD_EXPECT(b_from_dir.main_path == main_p && b_from_file.main_path == main_p &&
+                   b_from_dir.drafter_path == draft_p && b_from_file.drafter_path == draft_p,
+               "[R15 P1-3a] discover_model_bundle finds sibling DFlash identically for bundle dir AND direct main.gguf");
+    const auto dmf_dir = vx::gguf::ModelFiles::open(b_from_dir.drafter_path);
+    const auto dmf_file = vx::gguf::ModelFiles::open(b_from_file.drafter_path);
+    const auto* tids_dir = dmf_dir.kv("dflash.target_layer_ids");
+    const auto* tids_file = dmf_file.kv("dflash.target_layer_ids");
+    AXD_EXPECT(tids_dir && tids_file && tids_dir->ints.size() == 8 && tids_file->ints.size() == 8,
+               "[R15 P1-3b] Direct main.gguf and bundle dir both read exact 8 target_layer_ids from companion DFlash GGUF");
+  }
+
+  // [R15 WebUI HTML static markers]
+  {
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("rehydrateNonDeletedArchivedMsgs") != std::string::npos &&
+                   html.find("isBlockedByUnverifiedRescueState") != std::string::npos &&
+                   html.find("pending_rescue_sync") != std::string::npos &&
+                   html.find("mergeArchivedMsgs") != std::string::npos,
+               "[R15 WebUI] HTML embeds archived-msg rehydration, unverified-rescue-state hold guard, and unified eligibility");
+  }
+
+  fs::remove_all(r15_root, ec);
+  std::printf(" [PASS] v0.2.0 Codex R15 Regressions (P1-1 full Rank-0 head, P1-2 --spec-m 1 drafter_loaded, P1-3 direct .gguf DFlash discovery, WebUI R15 markers)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -8340,6 +8462,7 @@ int main() {
     test_v020_codex_r12_regressions();
     test_v020_codex_r13_regressions();
     test_v020_codex_r14_regressions();
+    test_v020_codex_r15_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
