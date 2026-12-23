@@ -680,7 +680,7 @@ function clearOutageState(cid){
   if (!cid) return;
   outageStateByChatId.delete(String(cid));
 }
-function synthesizeLegacyReqMeta(e){
+function synthesizeLegacyReqMeta(e, storedRec){
   if (!e) return [];
   if (Array.isArray(e.requests) && e.requests.length){
     return e.requests.map(r => {
@@ -694,14 +694,42 @@ function synthesizeLegacyReqMeta(e){
   const msgs = (e.rec && Array.isArray(e.rec.messages)) ? e.rec.messages : [];
   const msgById = new Map();
   for (const m of msgs) if (m && m.id) msgById.set(String(m.id), m);
+  const storedMsgs = (storedRec && Array.isArray(storedRec.messages)) ? storedRec.messages : [];
+  const storedIds = new Set(storedMsgs.map(m => m && m.id).filter(Boolean));
   const keyBase = "leg_" + String(e.key || e.seq || "0");
   const recDelIds = normalizeIdArr(e.deletedMsgIds);
+  const recDelSet = new Set(recDelIds);
   const recReqTs = Number(e.requestStartedAt) || 0;
   const recUserTs = Number(e.lastUserTurnTs) || 0;
 
-  // R15 P0-7 + R16 P0-5: Partition compacted legacy (`7f67d27`) fallback entries into INDEPENDENT per-request
-  // turn groups (each owned user turn + its paired owned assistant(s), plus any standalone owned assistant turns)
-  // so a pre-delete turn's timestamp NEVER taints an independent proven post-delete turn in the same legacy key!
+  // R17 P0-6: Match verified replacement target IDs in `e.deletedMsgIds` against existing saved/archived
+  // assistant messages sharing the exact same `parentUserMsgId` so multi-group legacy Regenerates cleanly
+  // delete ONLY their verified target (never leaving duplicate `[A1-new, A1]` and never tarring other turns!).
+  const findMatchedDeletedTargets = (asstId, pid, aTs) => {
+    if (!pid || !recDelSet.size) return [];
+    const matched = [];
+    const seen = new Set();
+    const scanArr = arr => {
+      let prevUid = "";
+      for (const m of (Array.isArray(arr) ? arr : [])){
+        if (!m || !m.id) continue;
+        if (m.role === "user"){ prevUid = String(m.id); continue; }
+        if (m.role !== "assistant" || m.id === asstId || !recDelSet.has(m.id) || seen.has(m.id)) continue;
+        const mPid = m.parentUserMsgId ? String(m.parentUserMsgId) : prevUid;
+        if (mPid !== pid) continue;
+        const mTs = (typeof m.createdAt === "number" && m.createdAt > 0) ? m.createdAt : 0;
+        if (aTs > 0 && mTs > 0 && aTs < mTs) continue;
+        seen.add(m.id);
+        matched.push(String(m.id));
+      }
+    };
+    scanArr(storedMsgs);
+    scanArr(e.archivedMsgs);
+    return matched;
+  };
+
+  // R15 P0-7 + R16 P0-5 + R17 P0-5/P0-6: Partition compacted legacy (`7f67d27`) fallback entries into
+  // INDEPENDENT per-request turn groups (each owned user turn + paired assistant(s), plus standalone owned assistants)!
   const ownedUsers = [];
   const ownedAsstsByParent = new Map();
   const standaloneOwnedAssts = [];
@@ -769,7 +797,20 @@ function synthesizeLegacyReqMeta(e){
     const pMsg = pid ? msgById.get(pid) : null;
     const aTs = (typeof a.createdAt === "number" && a.createdAt > 0) ? a.createdAt : 0;
     const pTs = (pMsg && typeof pMsg.createdAt === "number" && pMsg.createdAt > 0) ? pMsg.createdAt : 0;
-    const isRegen = Boolean(e.isRegenerate);
+    const matchedDel = findMatchedDeletedTargets(aid, pid, aTs);
+    // R17 P0-5: In real `7f67d27` mixed fallbacks where pre-delete Q2's initial key was invalidated on delete,
+    // `Q2` is absent from `ownedIds` while `Q2.createdAt === A2.createdAt === reqStartedAt`! Pair `Q2` into
+    // `A2`'s request group when it is a same-request non-Regenerate turn absent from `storedRec` so rejecting
+    // pre-delete `A2` ALSO rejects its pre-delete parent `Q2` (keeping Regenerate parent preservation intact!).
+    const hasOtherNonOwnedAsstForPid = Boolean(pid && (
+      msgs.some(m => m && m.id !== aid && m.role === "assistant" && m.parentUserMsgId === pid && !ownedSet.has(m.id)) ||
+      storedMsgs.some(m => m && m.id !== aid && m.role === "assistant" && m.parentUserMsgId === pid)
+    ));
+    const isSameReqLegacyPair = Boolean(
+      !matchedDel.length && pMsg && !storedIds.has(pid) && !hasOtherNonOwnedAsstForPid &&
+      pTs > 0 && aTs > 0 && Math.abs(aTs - pTs) <= 2000
+    );
+    const isRegen = Boolean(matchedDel.length > 0 || (Boolean(e.isRegenerate) && !isSameReqLegacyPair));
     let startTs = 0;
     if (isRegen){
       if (aTs > 0){
@@ -778,16 +819,18 @@ function synthesizeLegacyReqMeta(e){
     } else {
       startTs = (pTs > 0 && aTs > 0) ? Math.min(pTs, aTs) : (pTs || aTs || 0);
     }
+    const gOwned = (!isRegen && isSameReqLegacyPair) ? [pid, aid] : [aid];
+    const gDelIds = isRegen ? (matchedDel.length ? matchedDel : (totalGroups === 1 ? recDelIds : [])) : [];
     out.push(cloneReqMeta({
       reqId: keyBase + "_a_" + aid,
       requestStartedAt: startTs,
       isUserInitiated: isRegen,
       isRegenerate: isRegen,
       hadMirrorAtStart: false,
-      createdUserMsgId: "",
+      createdUserMsgId: (!isRegen && isSameReqLegacyPair) ? pid : "",
       parentUserMsgId: pid,
-      ownedIds: [aid],
-      deletedMsgIds: (isRegen && totalGroups === 1) ? recDelIds : [],
+      ownedIds: gOwned,
+      deletedMsgIds: gDelIds,
       baselineMsgIds: [],
       fromOutage: true,
       isLegacy: true
@@ -949,6 +992,7 @@ function buildActiveRunReqMeta(run){
     eligible,
     canCreateNewRescue,
     eligibleReqs,
+    eligibleReqIds: new Set(eligibleReqs.map(r => r.reqId)),
     ineligibleReqIds,
     ineligibleMsgIds,
     eligibleOwnedIds: Array.from(eligibleOwnedIds),
@@ -1375,7 +1419,6 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
       const existingRescue = curIdx.rescuedFrom && curIdx.rescuedFrom[e.chatId];
       const hasActiveRescue = Boolean(existingRescue && !curIdx.tombstones[existingRescue]);
       const tombTs = Number(curIdx.tombstones[e.chatId]) || 0;
-      const reqs = synthesizeLegacyReqMeta(e);
       const hasSavedTurns = Array.isArray(e.rec.messages) && e.rec.messages.length > 0;
       if (!hasSavedTurns){
         committedKeys.push(e.key);
@@ -1387,9 +1430,10 @@ function replayFallbackEntriesInIdbTx(chatStore, metaStore, curIdx, entries, onD
       gRec.onerror = () => failTx(gRec.error);
       gRec.onsuccess = () => {
         const storedRec = gRec.result ? serializeChatRecord(gRec.result) : null;
-        // R14 P0-1/P0-2 + R15 P0-1: Evaluate EVERY per-request provenance entry independently against `tombTs`,
-        // clear global compacted `srcRec.deletedMsgIds`, rehydrate any archived message whose deleting request was
-        // INELIGIBLE (e.g. pre-delete Regenerate!), and apply ONLY `evalRes.eligibleDeletedIds`!
+        // R14 P0-1/P0-2 + R15 P0-1 + R17 P0-5/P0-6: Synthesize legacy per-request provenance WITH `storedRec`
+        // so standalone non-Regen pre-delete assistants pair their missing parent `Q2` AND multi-group legacy
+        // Regenerates match ONLY their verified replacement target IDs from `storedRec`!
+        const reqs = synthesizeLegacyReqMeta(e, storedRec);
         const evalRes = evaluateRequestsAgainstTombstone(reqs, tombTs, storedRec, Boolean(hasActiveRescue || storedRec));
         const rescued = buildRescuedChatRecord({
           rescueId,
@@ -1891,7 +1935,7 @@ function removeDeletedChatFromUi(chatId, opts){
   const o = opts || {};
   const wasActive = (activeChatId === chatId);
   const run = activeRuns.get(chatId);
-  if (run){ run.ctrl.abort(); activeRuns.delete(chatId); }
+  if (run){ run.abortedByTombstone = true; activeRuns.delete(chatId); try { run.ctrl.abort(); } catch {} }
   if (editingState && editingState.chatId === chatId) clearEditMode(true);
   if (wasActive){
     chatGen++;
@@ -1924,14 +1968,22 @@ function removeDeletedChatFromUi(chatId, opts){
   }
   return { createdBlank, newChatId };
 }
-// R11 P0-2 + R12 P1-1: Migrate live in-memory chat state (`activeRuns`, `pendingSaveChats`, `editingState`,
-// `chatDrafts`, `inFlightImageReads`, `activeImageReads`, `activeChatId`) cleanly from `origCid` to `rescueId`!
-function migrateChatIdInMemory(origCid, rescueId){
+// R11 P0-2 + R12 P1-1 + R17 P0-1: Migrate live in-memory chat state cleanly from `origCid` to `rescueId`,
+// migrating ONLY active streams whose `runToken.reqId` is verified in `eligibleReqIds` and aborting any
+// ineligible pre-delete Regenerate/Edit/Send stream so it can NEVER overwrite the rescued chat!
+function migrateChatIdInMemory(origCid, rescueId, eligibleReqIds){
   const run = activeRuns.get(origCid);
   if (run){
+    const runEligible = !eligibleReqIds || (run.reqId && eligibleReqIds.has(run.reqId));
     activeRuns.delete(origCid);
-    run.chatId = rescueId;
-    activeRuns.set(rescueId, run);
+    if (runEligible){
+      run.chatId = rescueId;
+      activeRuns.set(rescueId, run);
+    } else {
+      run.abortedByTombstone = true;
+      if (run.reqId) removeOutageReq(origCid, run.reqId);
+      try { run.ctrl.abort(); } catch {}
+    }
   }
   if (pendingSaveChats.has(origCid)){
     pendingSaveChats.delete(origCid);
@@ -1954,9 +2006,9 @@ function migrateChatIdInMemory(origCid, rescueId){
   migrateOutageState(origCid, rescueId);
   if (activeChatId === origCid) activeChatId = rescueId;
 }
-function applyRedirectedRescueSave(origChat, origCid, rec){
+function applyRedirectedRescueSave(origChat, origCid, rec, eligibleReqIds){
   const rescueId = String(rec.id);
-  migrateChatIdInMemory(origCid, rescueId);
+  migrateChatIdInMemory(origCid, rescueId, eligibleReqIds);
   origChat.id = rescueId;
   origChat.title = rec.title;
   origChat.messages = rec.messages;
@@ -2058,7 +2110,15 @@ function applyTombstonedChat(chatId){
               idxAfterFb.ids = nextIds;
               const pIdx = metaStore.put(idxAfterFb);
               pIdx.onerror = () => failTx(pIdx.error);
-              pIdx.onsuccess = () => setRes({ deleted: false, redirected: true, rec: mergedRec, committedKeys, rescuedFrom: idxAfterFb.rescuedFrom, tombstones: idxAfterFb.tombstones });
+              pIdx.onsuccess = () => setRes({
+                deleted: false,
+                redirected: true,
+                rec: mergedRec,
+                eligibleReqIds: Array.from(evalRes.eligibleReqIds || []),
+                committedKeys,
+                rescuedFrom: idxAfterFb.rescuedFrom,
+                tombstones: idxAfterFb.tombstones
+              });
             };
           };
           if (existingRescueId){
@@ -2096,7 +2156,10 @@ function applyTombstonedChat(chatId){
       }
       if (txRes.value && txRes.value.rescuedFrom) syncRescueMirror(txRes.value.rescuedFrom, txRes.value.tombstones);
       if (txRes.value && txRes.value.deleted) return applyTombstonedChat(cid);
-      if (txRes.value && txRes.value.redirected) return applyRedirectedRescueSave(chat, cid, txRes.value.rec);
+      if (txRes.value && txRes.value.redirected){
+        const eligSet = Array.isArray(txRes.value.eligibleReqIds) ? new Set(txRes.value.eligibleReqIds) : null;
+        return applyRedirectedRescueSave(chat, cid, txRes.value.rec, eligSet);
+      }
       return applySaveSuccess(chat, txRes.value.rec, true);
     }
     return applySaveQuotaFailure(chat, o);
@@ -2335,6 +2398,7 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
 
     static constexpr std::string_view kPart2b = R"HTML(function syncChatsFromStorage(){
   const pendingFlushRescued = [];
+  const migratedChats = new Map();
   const p = withChatStoreLock(async () => {
     const loaded = await loadChatsFromStoreAsync();
     const idx = loaded.idx;
@@ -2349,6 +2413,7 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
         const rescueId = (idx.rescuedFrom && idx.rescuedFrom[c.id]) || null;
         const hasActiveRescue = Boolean(rescueId && !idx.tombstones[rescueId]);
         const rc = hasActiveRescue ? remoteById.get(rescueId) : null;
+        let keptTombChat = false;
         if (!loaded.fromPartialFallback && hasActiveRescue && rc){
           // R14 P0-5: ONLY migrate `origId -> rescueId` AFTER authoritative `rc` is loaded from IDB and
           // local outage/active requests pass the unified eligibility & parent-membership check!
@@ -2370,7 +2435,8 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
               tombTs,
               reqs: localReqs
             });
-            migrateChatIdInMemory(origId, rescueId);
+            migrateChatIdInMemory(origId, rescueId, evalRes.eligibleReqIds);
+            migratedChats.set(origId, rescueId);
             c.id = rescueId;
             c._autoBlankOriginId = null;
             if (mergedRec){
@@ -2404,11 +2470,20 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
               clearOutageState(rescueId);
             }
             byId.set(rescueId, c);
+            keptTombChat = true;
           }
-        } else if (!loaded.fromPartialFallback && activeRuns.has(c.id) && hasEligibleNonMirrorWork(c.id, tombTs, true)){
-          // R14 P0-3: Protect an active post-delete user action (e.g. post-delete Regenerate whose IDB recovered
-          // right before SSE finishes) until its `saveChat()` creates/commits the rescue chat!
-          byId.set(c.id, c);
+        } else if (!loaded.fromPartialFallback && activeRuns.has(c.id)){
+          // R14 P0-3 + R17 P0-1: Protect an active stream ONLY when THIS active run itself is eligible!
+          const aRun = activeRuns.get(c.id);
+          const aMeta = aRun ? buildActiveRunReqMeta(aRun) : null;
+          const aEval = aMeta ? evaluateRequestsAgainstTombstone([aMeta], tombTs, null, false, {
+            isDirectIdbSave: true,
+            hasDelMirrorNow: Boolean(readDelMirror()[c.id])
+          }) : null;
+          if (aEval && aEval.eligible && aEval.canCreateNewRescue){
+            byId.set(c.id, c);
+            keptTombChat = true;
+          }
         } else if (!loaded.fromPartialFallback && !hasActiveRescue &&
                    ((c.unsavedIds && c.unsavedIds.length) || (c.pendingEditDeleteIds && c.pendingEditDeleteIds.length)) &&
                    !pendingSaveChats.has(c.id)){
@@ -2424,11 +2499,21 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
           if (evalRes.eligible && evalRes.canCreateNewRescue){
             byId.set(origId, c);
             pendingFlushRescued.push(c);
+            keptTombChat = true;
           }
         } else if (loaded.fromPartialFallback && hasEligibleNonMirrorWork(c.id, tombTs, true)){
           // R13 P0-2 + R14 P0-4 + R14 P0-5: During IDB outage (`rc` unreadable), keep `c` isolated under `origId`
           // (NEVER mutating `c.id = rescueId` early!) iff THIS tab has eligible post-delete outage work!
           byId.set(c.id, c);
+          keptTombChat = true;
+        }
+        if (!keptTombChat){
+          const bgRun = activeRuns.get(c.id);
+          if (bgRun){ bgRun.abortedByTombstone = true; activeRuns.delete(c.id); try { bgRun.ctrl.abort(); } catch {} }
+          if (c.id !== activeChatId){
+            chatDrafts.delete(c.id);
+            clearOutageState(c.id);
+          }
         }
         continue;
       }
@@ -2501,6 +2586,7 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
     for (const fc of pendingFlushRescued){
       if (fc && ((fc.unsavedIds && fc.unsavedIds.length) || (fc.pendingEditDeleteIds && fc.pendingEditDeleteIds.length)) &&
           !activeRuns.has(fc.id) && !pendingSaveChats.has(fc.id)){
+        const origFcId = fc.id;
         const stReqs = getOutageReqs(fc.id);
         const sv = await saveChat(fc, {
           candidateMessages: fc.messages,
@@ -2511,11 +2597,13 @@ function saveChats(opts){ return saveChat(activeChat(), opts); }
           requests: stReqs
         });
         if (sv && sv.ok){
+          if (sv.redirectedChatId) migratedChats.set(origFcId, sv.redirectedChatId);
           renderSidebar();
           if (activeChatId === fc.id) renderChat();
         }
       }
     }
+    return { migratedChats };
   });
 }
 window.addEventListener("storage", e => {
@@ -3338,16 +3426,17 @@ async function runAssistantTurn(opts){
     try {
       targetChatId = curTargetId();
       const liveChat = chats.find(x => x.id === targetChatId);
-      if (liveChat){
+      // R17 P0-1: Re-verify request ownership & tombstone-abort state BEFORE writing anything to memory or IDB!
+      const isStillOwned = Boolean(!runToken.abortedByTombstone && !aborted && activeRuns.get(targetChatId) === runToken);
+      if (liveChat && !runToken.abortedByTombstone){
         if (regenOldMsgId){
-          // CX R4 P0-1 + R5 Strict Regen Guard: REQUIRE a non-empty final answer (`text` or `tool_calls`)
-          // and reject `error` / `content_filter` / reasoning-only (even on `stop` or `length`)!
+          // CX R4 P0-1 + R5 Strict Regen Guard + R17 P0-1: REQUIRE active ownership & non-empty final answer!
           const hasFinalAnswer = Boolean(
             (aMsg.text && aMsg.text.trim()) || (aMsg.tool_calls && aMsg.tool_calls.length)
           );
           const badFinishReason = (lastFinishReason === "error" || lastFinishReason === "content_filter");
           const truncatedReasoningOnly = !hasFinalAnswer && Boolean(aMsg.reasoning && aMsg.reasoning.trim());
-          const regenSucceeded = !turnFailed && !aborted && sawDone && sawFinishReason &&
+          const regenSucceeded = isStillOwned && !turnFailed && sawDone && sawFinishReason &&
                                  !badFinishReason && !truncatedReasoningOnly && hasFinalAnswer;
           if (regenSucceeded){
             const curIdx = liveChat.messages.findIndex(m => m.id === aMsg.id);
@@ -3404,7 +3493,7 @@ async function runAssistantTurn(opts){
               }
             }
           }
-        } else if (!aborted){
+        } else if (isStillOwned){
           const curIdx = liveChat.messages.findIndex(m => m.id === aMsg.id);
           if (curIdx >= 0){
             liveChat.messages[curIdx] = aMsg;
@@ -3486,26 +3575,31 @@ async function runAssistantTurn(opts){
 async function sendOrStop(){
   if (activeRuns.has(activeChatId)){ activeRuns.get(activeChatId).ctrl.abort(); return; }
   if (pendingSaveChats.has(activeChatId)) return;
-  let text = promptEl.value.trim();
-  if (!text && !pendingImages.length) return;
-  let origPromptText = promptEl.value;
-  let origImages = pendingImages.slice();
+  const origPromptText = promptEl.value;
+  const text = origPromptText.trim();
+  const origImages = pendingImages.slice();
+  if (!text && !origImages.length) return;
   let targetChat = activeChat();
   let origTargetChatId = targetChat.id;
   let targetChatId = origTargetChatId;
   if (activeRuns.has(targetChatId) || pendingSaveChats.has(targetChatId)) return;
-  // R16 P0-6: Guard BEFORE clearing composer or mutating messages! Await authoritative IDB sync first
-  // without touching `promptEl.value` or `pendingImages`; only continue if THIS chat cleanly migrated
-  // onto its verified rescue chat, otherwise preserve/hold Send without clobbering new text/FileReader images!
+  const origEditingAtClick = (editingState && editingState.chatId === origTargetChatId)
+    ? Object.assign({}, editingState, { branchRemovedIds: (editingState.branchRemovedIds || []).slice() })
+    : null;
+  // R16 P0-6 + R17 P0-2/P0-3: Guard BEFORE clearing composer or mutating messages! Keep click-time
+  // `origPromptText` & `origImages` STRICTLY IMMUTABLE across `await syncChatsFromStorage()`:
+  //   - Verify explicit `migratedChats.get(origTargetChatId)` (NOT mere auto-selection of rescue chat!).
+  //   - If user edited composer (`Q5`) or `FileReader` added images during the sync wait, NEVER send
+  //     unapproved `Q5`/images and NEVER overwrite live composer; park `Q4` & clear Edit mode cleanly!
   const preDelMirrorTs = Number(readDelMirror()[targetChatId] || 0);
   const preRescueEntry = readRescueMirrorEntries()[targetChatId];
   const preTombHint = Math.max(preDelMirrorTs, Number(preRescueEntry && preRescueEntry.tombTs) || 0);
   if (preTombHint > 0 && isBlockedByUnverifiedRescueState(targetChatId, preTombHint)){
-    const expectedRescueId = (preRescueEntry && preRescueEntry.id) ? String(preRescueEntry.id) : "";
-    await syncChatsFromStorage();
+    const syncRes = await syncChatsFromStorage();
+    const actualMigratedId = (syncRes && syncRes.migratedChats && syncRes.migratedChats.get(origTargetChatId)) || "";
     const postTarget = activeChat();
     const migratedToVerifiedRescue = Boolean(
-      postTarget && expectedRescueId && postTarget.id === expectedRescueId && !readDelMirror()[postTarget.id]
+      actualMigratedId && postTarget && postTarget.id === actualMigratedId && !readDelMirror()[postTarget.id]
     );
     if (!migratedToVerifiedRescue){
       if (postTarget && postTarget.id === origTargetChatId){
@@ -3517,10 +3611,25 @@ async function sendOrStop(){
       }
       return;
     }
-    text = promptEl.value.trim();
-    if (!text && !pendingImages.length) return;
-    origPromptText = promptEl.value;
-    origImages = pendingImages.slice();
+    const liveTextNow = promptEl.value || "";
+    const liveImgsNow = pendingImages.slice();
+    const sameImgs = (liveImgsNow.length === origImages.length) &&
+      liveImgsNow.every((v, i) => v === origImages[i]);
+    const composerModifiedDuringSync = (liveTextNow !== origPromptText) || !sameImgs;
+    if (composerModifiedDuringSync){
+      // R17 P0-3: Do NOT send unapproved `Q5` / newly completed `FileReader` image, and do NOT touch live composer!
+      if (origEditingAtClick && liveTextNow !== origPromptText && editingState){
+        clearEditMode(false);
+      }
+      const needParkOrig = (liveTextNow !== origPromptText) || !origImages.every(x => liveImgsNow.includes(x));
+      if (needParkOrig && ((origPromptText && origPromptText.length) || origImages.length)){
+        const parked = makeBlankChat();
+        chats.push(parked);
+        chatDrafts.set(parked.id, { text: origPromptText, images: origImages.slice() });
+        renderSidebar();
+      }
+      return;
+    }
     targetChat = postTarget;
     origTargetChatId = targetChat.id;
     targetChatId = origTargetChatId;
@@ -3608,12 +3717,12 @@ async function sendOrStop(){
       targetChatId = runToken.chatId;
     }
     if (!saveRes.ok && saveRes.reason === "pending_rescue_sync"){
-      // R15 P0-5 + R16 P0-6: Roll back uncommitted `uMsg` while NEVER overwriting new text (`Q5`) or newly
-      // completed `FileReader` images added to the composer during the async lock wait! If the composer
-      // already changed, keep live `Q5` + new images untouched AND park `Q4` in a separate draft chat!
+      // R15 P0-5 + R16 P0-6 + R17 P0-4: Roll back uncommitted `uMsg` while NEVER overwriting new text (`Q5`)
+      // or newly completed `FileReader` images added during the async lock wait! Restore `prevEditingSnap` ONLY
+      // when `Q4` is restored back to the SAME live composer — if `Q4` is parked separately, clear Edit mode so
+      // `Q5` sends as a normal turn preserving existing messages!
       targetChat.messages = prevMessagesSnap;
       targetChat.title = prevTitleSnap;
-      if (prevEditingSnap){ editingState = prevEditingSnap; renderEditBanner(); }
       targetChat.saveFailed = true;
       targetChat.saveErrorMsg = t("storageFull");
       const curText = (activeChatId === targetChatId)
@@ -3625,18 +3734,23 @@ async function sendOrStop(){
       const composerChanged = Boolean(curText.length > 0 || curImgs.length > 0);
       if (!composerChanged){
         if (activeChatId === targetChatId){
+          if (prevEditingSnap){ editingState = prevEditingSnap; renderEditBanner(); }
           promptEl.value = origPromptText;
           promptEl.style.height = "auto";
           promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
           pendingImages = origImages.slice();
           renderImageStrip();
         } else {
+          if (editingState) clearEditMode(false);
           chatDrafts.set(targetChatId, { text: origPromptText, images: origImages.slice() });
         }
-      } else if ((origPromptText && origPromptText.length) || (origImages && origImages.length)){
-        const parked = makeBlankChat();
-        chats.push(parked);
-        chatDrafts.set(parked.id, { text: origPromptText, images: origImages.slice() });
+      } else {
+        if (editingState) clearEditMode(false);
+        if ((origPromptText && origPromptText.length) || (origImages && origImages.length)){
+          const parked = makeBlankChat();
+          chats.push(parked);
+          chatDrafts.set(parked.id, { text: origPromptText, images: origImages.slice() });
+        }
       }
       refreshLoadBanner();
       renderSidebar();

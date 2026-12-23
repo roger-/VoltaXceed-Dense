@@ -8509,15 +8509,21 @@ void test_v020_codex_r16_regressions() {
     }
   }
 
-  // [R16 WebUI HTML static markers]
+  // [R16 & R17 WebUI HTML static markers]
   {
     const std::string& html = axd::server::webui_playground_html();
     AXD_EXPECT(html.find("buildRescuedChatRecord") != std::string::npos &&
                    html.find("fallbackEntryHasPostDeleteEligibleReq") != std::string::npos &&
                    html.find("restoreDeletedDraftSafely") != std::string::npos &&
                    html.find("isCompletionSave") != std::string::npos &&
-                   html.find("isNewUserActionStart") != std::string::npos,
-               "[R16 WebUI] HTML embeds unified buildRescuedChatRecord, post-delete key preservation, completion-save distinction, and safe draft restore");
+                   html.find("isNewUserActionStart") != std::string::npos &&
+                   html.find("eligibleReqIds") != std::string::npos &&
+                   html.find("abortedByTombstone") != std::string::npos &&
+                   html.find("migratedChats") != std::string::npos &&
+                   html.find("composerModifiedDuringSync") != std::string::npos &&
+                   html.find("findMatchedDeletedTargets") != std::string::npos &&
+                   html.find("isSameReqLegacyPair") != std::string::npos,
+               "[R16/R17 WebUI] HTML embeds unified buildRescuedChatRecord, per-run eligibility migration, explicit migratedChats, immutable send snapshot, and legacy P0-5/P0-6 fixes");
   }
 
   std::printf(" [PASS] v0.2.0 Codex R16 Regressions (P1-2 single/multi-GPU mandatory residency validation, WebUI R16 markers)\n");
