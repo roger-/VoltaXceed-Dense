@@ -1035,7 +1035,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
   // Split-K flash-decoding: blockIdx.z selects a 1/split_S slice of the KV history.
   // split_S==1 (default) collapses to the full [hist_begin, hist_end) range -> identical to release.
   const int s_split = static_cast<int>(blockIdx.z);
-  const int hist_len = hist_end - hist_begin;
+  const int hist_len = max(0, hist_end - hist_begin);
   const int split_chunk = (hist_len + split_S - 1) / split_S;
   const int range_begin = hist_begin + s_split * split_chunk;
   const int range_end = min(range_begin + split_chunk, hist_end);
@@ -1105,8 +1105,12 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
 
     if (split_meta != nullptr) {
       // Split-K partial: unnormalized numerator + (g_max, g_sum) for k_flash_decode_reduce.
-      const int vm_base = ((s_split * M + m) * n_head + h) * HEAD_DIM;
-      const int meta_base = ((s_split * M + m) * n_head + h) * 2;
+      const size_t split_head_idx =
+          (static_cast<size_t>(s_split) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+              static_cast<size_t>(n_head) +
+          static_cast<size_t>(h);
+      const size_t vm_base = split_head_idx * static_cast<size_t>(HEAD_DIM);
+      const size_t meta_base = split_head_idx * 2u;
       if (lane == 0) {
         split_meta[meta_base] = g_max;
         split_meta[meta_base + 1] = g_sum;
@@ -1117,7 +1121,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_fast(
         float val = 0.0f;
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], w_scale[w], val);
-        split_val[vm_base + d] = val;
+        split_val[vm_base + static_cast<size_t>(d)] = val;
       }
     } else if constexpr (KV_FMT == kKvFmtQ4Fwht) {
 #pragma unroll
@@ -1186,18 +1190,26 @@ static __global__ void __launch_bounds__(128) k_flash_decode_reduce(
   const int d = static_cast<int>(threadIdx.x);
   float g_max = -1e30f;
   for (int s = 0; s < split_S; ++s) {
-    const int meta_base = ((s * M + m) * n_head + h) * 2;
+    const size_t meta_base =
+        ((static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+             static_cast<size_t>(n_head) +
+         static_cast<size_t>(h)) *
+        2u;
     if (split_meta[meta_base + 1] > 0.0f) g_max = fmaxf(g_max, split_meta[meta_base]);
   }
   float g_sum = 0.0f;
   float acc = 0.0f;
   for (int s = 0; s < split_S; ++s) {
-    const int meta_base = ((s * M + m) * n_head + h) * 2;
+    const size_t split_head_idx =
+        (static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+            static_cast<size_t>(n_head) +
+        static_cast<size_t>(h);
+    const size_t meta_base = split_head_idx * 2u;
     const float gs = split_meta[meta_base + 1];
     if (gs > 0.0f) {
       const float scale = __expf(split_meta[meta_base] - g_max);
       g_sum += gs * scale;
-      acc += split_val[((s * M + m) * n_head + h) * HEAD_DIM + d] * scale;
+      acc += split_val[split_head_idx * static_cast<size_t>(HEAD_DIM) + static_cast<size_t>(d)] * scale;
     }
   }
   attn_out[(static_cast<size_t>(m) * n_head + h) * HEAD_DIM + d] = (g_sum > 0.0f) ? (acc / g_sum) : 0.0f;

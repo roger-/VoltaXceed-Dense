@@ -899,7 +899,7 @@ struct HybridDenseEngine::Tp2Impl::State {
   bool cuda_graph_disabled = false;
   bool pf_prof_enabled = false;
   bool dec_prof_enabled = false;
-  int decode_split_S = 0;  // VXD_DECODE_SPLIT: split-K flash-decoding split factor (>0 = enabled).
+  int decode_split_S = 0;  // VXD_DECODE_SPLIT: split-K flash-decoding split factor (>1 = enabled).
   int pf_prof_chunks = 0;
   int pf_prof_tokens = 0;
   int dec_prof_steps = 0;
@@ -1178,8 +1178,8 @@ struct HybridDenseEngine::Tp2Impl::State {
       errno = 0;
       char* endp = nullptr;
       const long v = std::strtol(ds, &endp, 10);
-      if (errno != ERANGE && endp && endp != ds && *endp == '\0' && v > 0) {
-        decode_split_S = static_cast<int>(std::clamp<long>(v, 1, 64));
+      if (errno != ERANGE && endp && endp != ds && *endp == '\0' && v > 1) {
+        decode_split_S = static_cast<int>(std::clamp<long>(v, 2, 64));
       }
     }
 
@@ -1696,7 +1696,7 @@ struct HybridDenseEngine::Tp2Impl::State {
       if (any_attn_gate) {
         AXD_TP2_CK(cudaMalloc(&rs.d_attn_gate, mb * rs.max_q_local * sizeof(float)));
       }
-      if (decode_split_S > 0) {
+      if (decode_split_S > 1) {
         const size_t split_m_max = static_cast<size_t>(kMaxSpecWindow);
         AXD_TP2_CK(cudaMalloc(&rs.d_split_val, static_cast<size_t>(decode_split_S) * split_m_max *
                                                    rs.max_q_local * sizeof(float)));
@@ -1929,6 +1929,7 @@ struct HybridDenseEngine::Tp2Impl::State {
         cf(rs.d_output_norm); cf(rs.d_output_head);
         cf(rs.d_kv_commit_descs); cf(rs.d_all_tree_slots_swa);
         cf(rs.d_x); cf(rs.d_x_norm); cf(rs.d_q); cf(rs.d_k_raw); cf(rs.d_v_raw); cf(rs.d_attn_gate);
+        cf(rs.d_split_val); cf(rs.d_split_meta);
         cf(rs.d_proj_tmp); cf(rs.d_gate_buf); cf(rs.d_ffn_accum); cf(rs.d_logits);
         cf(rs.d_argmax); cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
         cf(rs.d_top20_s1_val); cf(rs.d_top20_s1_idx); cf(rs.d_top20_val); cf(rs.d_top20_idx);
@@ -3264,8 +3265,9 @@ struct HybridDenseEngine::Tp2Impl::State {
             } else {
               bool did_split = false;
               if constexpr (KVF == kern::gpu::kKvFmtInt8) {
-                const bool split_ok = (decode_split_S > 0) && !is_prefill_chunk && ls.head_dim == 128 &&
-                                      !can_fuse_attn_vtq;
+                const bool split_ok = (decode_split_S > 1) && !is_prefill_chunk && !ls.is_sliding &&
+                                      M > 0 && M <= kMaxSpecWindow && ls.head_dim == 128 &&
+                                      !can_fuse_attn_vtq && rs.d_split_val && rs.d_split_meta;
                 if (split_ok) {
                   kern::gpu::launch_flash_decode_split(
                       rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
